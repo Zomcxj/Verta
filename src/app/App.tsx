@@ -40,6 +40,7 @@ import {
   openTabForSession,
   planSessionOpen,
   planSessionResume,
+  workspaceForSession,
 } from "@/modules/launcher";
 import { setLspNavigator } from "@/modules/lsp";
 import type { PreviewPaneHandle } from "@/modules/preview";
@@ -57,7 +58,7 @@ import {
 } from "@/modules/projects";
 import { newSessionCommand } from "@/modules/launcher/lib/resumeCommand";
 import { folderSessionTarget } from "@/modules/explorer/lib/agentActions";
-import { screenShowsLaunchLine } from "@/modules/terminal/lib/launchLine";
+import { launchLineDisplayed } from "@/modules/terminal/lib/launchLine";
 import { tabAgentIcon } from "@/modules/tabs/lib/tabAgentIcon";
 import { decideCwd, rememberCwd } from "@/modules/terminal/lib/spelledCwd";
 import type { AgentTool } from "@/modules/launcher";
@@ -268,7 +269,7 @@ async function paintsWithoutLaunchLine(
 ): Promise<boolean> {
   await whenLeafPaints(leafId, 1_500, sinceFrame);
   const after = leafScreenTail(leafId);
-  return after === null || !screenShowsLaunchLine(after, command);
+  return !launchLineDisplayed(after, command, leafUsesAlternateScreen(leafId));
 }
 
 async function waitForAgentUi(
@@ -309,13 +310,12 @@ async function waitForAgentUi(
     const elapsed = Date.now() - startedAt;
     const silentFor = Date.now() - lastGrowthAt;
     const screen = leafScreenTail(leafId);
-    const showsLaunch =
-      screen !== null && screenShowsLaunchLine(screen, command);
+    const alt = leafUsesAlternateScreen(leafId);
+    const showsLaunch = launchLineDisplayed(screen, command, alt);
     // The agent's own screen has to be there: an empty one is an agent that has just
     // cleared or switched buffers and has not painted yet, and lifting onto that trades
     // a visible command line for a blank pane.
     const hasOwnScreen = screen !== null && screen.trim().length > 0;
-    const alt = leafUsesAlternateScreen(leafId);
     trace?.push({
       t: elapsed,
       bytes,
@@ -578,6 +578,7 @@ export default function App() {
   }, []);
 
   const activeTab = tabs.find((t) => t.id === activeId);
+
   const isTerminalTab = activeTab?.kind === "terminal";
   const isBlockTab = activeTerminalTab?.blocks === true;
   const isEditorTab = activeTab?.kind === "editor";
@@ -929,12 +930,19 @@ export default function App() {
   >([]);
   /** Set by every start, so a slower earlier start cannot lift a newer one's layer. */
   const sessionOpeningToken = useRef(0);
-  const sessionOpeningTimer = useRef<number | null>(null);
-  const clearSessionOpeningTimer = useCallback(() => {
-    if (sessionOpeningTimer.current !== null) {
-      window.clearTimeout(sessionOpeningTimer.current);
-      sessionOpeningTimer.current = null;
-    }
+  /**
+   * One fallback timer per leaf, not one for the window.
+   *
+   * Several sessions can be starting at once - a restore does exactly that - and a single timer meant
+   * the newer start cancelled the older one's last resort, so that cover had nothing left that could
+   * take it down and stayed up over a terminal that was already running.
+   */
+  const sessionOpeningTimers = useRef(new Map<number, number>());
+  const clearSessionOpeningTimer = useCallback((leafId: number) => {
+    const timer = sessionOpeningTimers.current.get(leafId);
+    if (timer === undefined) return;
+    window.clearTimeout(timer);
+    sessionOpeningTimers.current.delete(leafId);
   }, []);
   const showSessionOpening = useCallback(
     (leafId: number, tool: string | null): number => {
@@ -945,12 +953,15 @@ export default function App() {
       noteSessionOpeningShown(token, leafId, tool);
       // The timer is the last resort: a session that never reports its UI up must not
       // cover a terminal indefinitely.
-      clearSessionOpeningTimer();
-      sessionOpeningTimer.current = window.setTimeout(() => {
-        sessionOpeningTimer.current = null;
-        noteSessionOpeningLifted(token, "fallback-timer", null, null);
-        setSessionOpenings((starts) => dropSessionOpening(starts, leafId));
-      }, SESSION_OPENING_FALLBACK_MS);
+      clearSessionOpeningTimer(leafId);
+      sessionOpeningTimers.current.set(
+        leafId,
+        window.setTimeout(() => {
+          sessionOpeningTimers.current.delete(leafId);
+          noteSessionOpeningLifted(token, "fallback-timer", null, null);
+          setSessionOpenings((starts) => dropSessionOpening(starts, leafId));
+        }, SESSION_OPENING_FALLBACK_MS),
+      );
       return token;
     },
     [clearSessionOpeningTimer],
@@ -985,7 +996,13 @@ export default function App() {
     },
     [],
   );
-  useEffect(() => clearSessionOpeningTimer, [clearSessionOpeningTimer]);
+  useEffect(() => {
+    const timers = sessionOpeningTimers.current;
+    return () => {
+      for (const timer of timers.values()) window.clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
   /**
    * Whether the layer belongs to the tab on screen right now (`sessionOpeningVisible`):
    * a leaf lives in exactly one tab, and a session start is not tied to what the user is
@@ -1095,6 +1112,83 @@ export default function App() {
       })();
     },
     [newAgentTab, showSessionOpening, hideSessionOpening, setActiveId],
+  );
+
+  /**
+   * Open a session in a worktree that already exists.
+   *
+   * The creation is the source-control dialog's job (`AddWorktreeDialog`, reached from the
+   * session row's menu too), so this starts where that ends: the directory is there, and what
+   * is left is the same as `handleOpenSession` - one agent per session, one tab, the resume
+   * command written once the terminal is ready. A sentence returned here is shown inside that
+   * dialog, because the worktree exists by now and closing it would leave the reader without
+   * the one thing they can act on.
+   */
+  const handleOpenWorktree = useCallback(
+    async (
+      session: AgentSession,
+      worktreePath: string,
+    ): Promise<string | null> => {
+      // Two agents on one session file overwrite each other's turns, so a session that is
+      // already open is returned to instead of started again.
+      const open = openTabForSession(tabsRef.current, session.id);
+      if (open) {
+        setActiveId(open.id);
+        setActiveSessionId(session.id);
+        discoverRepositoriesRef.current(
+          session.cwd,
+          workspaceForSession(session),
+        );
+        return t("launcher.worktreeAlreadyOpen");
+      }
+      const workspace = workspaceForSession(session);
+      const plan = planSessionResume(
+        session.tool,
+        session.id,
+        worktreePath,
+        workspace,
+      );
+      if (!plan) {
+        return t("launcher.resumeBadId", { id: session.id });
+      }
+      const { leafId } = newAgentTab(
+        worktreePath,
+        session.title,
+        workspace,
+        session.tool,
+        session.id,
+      );
+      setActiveSessionId(session.id);
+      discoverRepositoriesRef.current(worktreePath, workspace);
+      const opening = showSessionOpening(leafId, session.tool);
+      void (async () => {
+        await whenSessionReady(leafId);
+        const baseBytes = leafOutputBytes(leafId);
+        const baseFrame = leafFrameCount(leafId);
+        if (!writeToSession(leafId, `${plan.command}\r`)) {
+          hideSessionOpening(opening, "write-failed");
+          toast.error(
+            t("launcher.worktreeCreatedNoTerminal", { path: worktreePath }),
+          );
+          return;
+        }
+        const wait = await waitForAgentUi(
+          leafId,
+          baseBytes,
+          plan.command,
+          baseFrame,
+        );
+        hideSessionOpening(opening, "ui-painted", wait);
+      })();
+      return null;
+    },
+    [
+      newAgentTab,
+      showSessionOpening,
+      hideSessionOpening,
+      setActiveId,
+      t,
+    ],
   );
 
   /**
@@ -2159,6 +2253,7 @@ export default function App() {
                         <LauncherPanel
                           activeSessionId={activeSessionId}
                           onOpenSession={handleOpenSession}
+                          onOpenWorktree={handleOpenWorktree}
                           tabs={tabs}
                           workspaceRoot={explorerRoot}
                         />
