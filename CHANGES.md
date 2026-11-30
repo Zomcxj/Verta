@@ -13,6 +13,16 @@ fine as plain text. **The newest day is `open` by default**; when a new day star
 swap in the new date, and drop the `open` from the day before.
 
 <details open>
+<summary><strong>2026-11-30</strong></summary>
+
+**A session inside WSL can be deleted**
+
+- `src-tauri/src/modules/agent_sessions/wsl.rs`, `src-tauri/src/modules/agent_sessions/delete.rs`: deleting a session listed from a distro answered "WSL 会话的删除尚未实现（Ubuntu-22.04）" and removed nothing. The row lives in that distro's own `~/.local/share/opencode/opencode.db`, so the delete is asked of the distro: a small python program, run by the distro's own python3, removes the session, its child sessions and their `session_message`/`message`/`part` rows in one transaction. Running `opencode session delete` there is what the local delete does and is not available here - `opencode` inside a distro is very often the Windows executable (WSL interop), which resolves `$HOME` from its own filesystem and would delete from this machine's store instead. The id is validated before it is passed and bound as a query parameter, never interpolated. The answer is checked the same way the local delete checks it: the distro's store is read again afterwards, and only a store that no longer has the row counts as deleted - a store that cannot be read, or one with no session table, is "could not tell" rather than "gone". A `pi` target in a distro says its sessions are on this machine (WSL resolves the platform's `pi` to the Windows binary), and Claude Code in a distro still says the delete is not implemented rather than pretending.
+- Measured on Ubuntu-22.04 with a throwaway `HOME` and a temporary store: the session and its child session go, their message and part rows go with them, a sibling session and its rows stay, and a second delete of the same id fails saying the session cannot be found. The same script run against the same store on this machine gives the same answers.
+
+</details>
+
+<details>
 <summary><strong>2026-11-29</strong></summary>
 
 **A session can be opened in its own git worktree**

@@ -127,10 +127,20 @@ fn outcome(tool: &str, id: &str, result: Result<(), String>, gone: bool) -> Dele
 }
 
 fn attempt(target: &SessionTarget, stores: &Stores) -> Result<(), String> {
-    if let Some(distro) = &target.distro {
-        return Err(format!("WSL 会话的删除尚未实现（{distro}）"));
-    }
     validate_session_id(&target.id)?;
+    if let Some(distro) = &target.distro {
+        return match target.tool.as_str() {
+            // A distro's store is its own: the database lives inside the distro's filesystem and its
+            // `opencode` is very often the Windows executable (WSL interop), so the row is removed by
+            // a program run inside the distro rather than by the reader this machine uses.
+            opencode::TOOL => super::wsl::delete(distro, &target.id),
+            pi::TOOL => Err(super::wsl::pi_has_no_store(distro)),
+            claude::TOOL => Err(format!(
+                "在发行版 {distro} 里删除 Claude Code 会话尚未实现"
+            )),
+            other => Err(format!("不支持的会话工具：{other}")),
+        };
+    }
     let path = stores.path_for(&target.tool)?;
     match target.tool.as_str() {
         opencode::TOOL => opencode::delete_at(path, &target.id),
@@ -141,6 +151,12 @@ fn attempt(target: &SessionTarget, stores: &Stores) -> Result<(), String> {
 }
 
 fn is_gone(target: &SessionTarget, stores: &Stores) -> bool {
+    if let Some(distro) = &target.distro {
+        // Asked of the distro itself, and only an opencode row can answer it: the other two tools
+        // have no store inside a distro, so nothing there could be "gone".
+        return matches!(target.tool.as_str(), opencode::TOOL)
+            && matches!(super::wsl::exists(distro, &target.id), Ok(false));
+    }
     let Ok(path) = stores.path_for(&target.tool) else {
         return false;
     };
@@ -247,15 +263,36 @@ mod tests {
     }
 
     #[test]
-    fn a_wsl_target_is_reported_as_not_implemented_yet() {
+    fn a_wsl_target_is_deleted_inside_its_distro() {
+        // The store this test hands in is this machine's, and a distro target must not touch it: the
+        // row lives inside the distro, so the delete is asked of the distro and never of the local
+        // database. Off Windows there is no distro to ask, and the answer says so.
         let root = tempfile::tempdir().expect("temp dir");
         let file = write_session(root.path(), "2026-10-17T02-00-00-000Z_keep", "keep");
+        let mut t = target("opencode", "ses_keep");
+        t.distro = Some("Ubuntu-22.04".to_string());
+        let report = delete_targets(&[t], &pi_stores(root.path()));
+        assert_eq!(report.deleted, 0);
+        assert!(
+            reason(&report.outcomes[0]).contains("发行版"),
+            "{:?}",
+            report.outcomes
+        );
+        assert!(file.exists(), "a distro target must not touch the local store");
+    }
+
+    #[test]
+    fn a_wsl_pi_target_says_the_sessions_are_on_this_machine() {
+        let root = tempfile::tempdir().expect("temp dir");
         let mut t = target("pi", "keep");
         t.distro = Some("Ubuntu-22.04".to_string());
         let report = delete_targets(&[t], &pi_stores(root.path()));
         assert_eq!(report.deleted, 0);
-        assert!(reason(&report.outcomes[0]).contains("WSL"), "{:?}", report.outcomes);
-        assert!(file.exists());
+        assert!(
+            reason(&report.outcomes[0]).contains("这台机器"),
+            "{:?}",
+            report.outcomes
+        );
     }
 
     #[test]

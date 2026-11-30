@@ -200,6 +200,178 @@ pub(crate) fn list(distro: &str) -> Result<AgentSessionsPayload, String> {
     }
 }
 
+/// The delete, run by the distro's own python3.
+///
+/// The row is removed through opencode's own store, the way the local delete goes through
+/// `opencode session delete`: the CLI also removes the session's child sessions and the rows that
+/// hang off it, which a bare `DELETE FROM session` would leave behind as orphans. Running the CLI is
+/// not an option here for the reason `resumeCommand` documents: `opencode` inside a distro is very
+/// often the Windows executable (WSL interop), which resolves `$HOME` from its own filesystem and
+/// therefore deletes from this machine's store instead of the distro's. The python below edits the
+/// distro's database in place, in one transaction, so either the whole session goes or nothing does.
+///
+/// The id arrives as `sys.argv[1]` and is bound as a query parameter, never interpolated into a
+/// statement; `validate_session_id` has already refused anything that is not a plain id.
+const DELETE_PY: &str = r#"import json, os, sqlite3, sys
+
+sid = sys.argv[1]
+path = os.path.expanduser("~/.local/share/opencode/opencode.db")
+if not os.path.isfile(path):
+    sys.stderr.write("这个发行版里没有 opencode 数据库：" + path)
+    sys.exit(1)
+
+con = sqlite3.connect(path, timeout=5)
+try:
+    rows = con.execute("select name from sqlite_master where type='table'").fetchall()
+    tables = {r[0] for r in rows}
+    table = next((t for t in ("session_v2", "session") if t in tables), None)
+    if table is None:
+        sys.stderr.write("这个发行版的 opencode 数据库里既没有 session_v2 也没有 session 表")
+        sys.exit(1)
+    found = con.execute("select count(*) from " + table + " where id = ?", (sid,)).fetchone()[0]
+    if not found:
+        sys.stderr.write("opencode 里找不到会话 " + sid)
+        sys.exit(1)
+    # The session and every session below it: `parent_id` is how opencode records a child session,
+    # and it nests, so this walks down rather than one level.
+    doomed = {sid}
+    frontier = [sid]
+    while frontier:
+        marks = ",".join("?" * len(frontier))
+        children = [
+            r[0]
+            for r in con.execute(
+                "select id from " + table + " where parent_id in (" + marks + ")", frontier
+            )
+        ]
+        children = [c for c in children if c not in doomed]
+        if not children:
+            break
+        doomed.update(children)
+        frontier = children
+    ordered = [sid] + [s for s in sorted(doomed) if s != sid]
+    marks = ",".join("?" * len(ordered))
+    # Every table that names a session goes with it. Which tables those are is read from the store
+    # rather than listed here: this schema grows (a real one carries `session_part`, `todo`,
+    # `session_share`, `instruction_state` ...), and a table added later would otherwise be left
+    # holding rows for a session that no longer exists.
+    for name in sorted(tables):
+        cols = {r[1] for r in con.execute("pragma table_info('" + name + "')")}
+        for column in ("session_id", "child_session_id"):
+            if column in cols:
+                con.execute(
+                    "delete from " + name + " where " + column + " in (" + marks + ")", ordered
+                )
+        # A pointer is not ownership: a surviving session that forked from this one keeps its row,
+        # it just stops naming a session that is gone. This column lives on the session table
+        # itself, so it is cleared there too.
+        if "fork_session_id" in cols:
+            con.execute(
+                "update " + name + " set fork_session_id = null where fork_session_id in ("
+                + marks + ")",
+                ordered,
+            )
+    for child in [s for s in ordered if s != sid]:
+        con.execute("delete from " + table + " where id = ?", (child,))
+    con.execute("delete from " + table + " where id = ?", (sid,))
+    con.commit()
+except sqlite3.Error as error:
+    con.rollback()
+    sys.stderr.write("删除 opencode 会话失败：" + str(error))
+    sys.exit(1)
+finally:
+    con.close()
+print(json.dumps({"deleted": len(ordered)}))
+"#;
+
+/// Deletes one session from a distro's store, or says why it could not.
+///
+/// The answer is checked the same way the local delete checks it: the distro's store is read again
+/// afterwards, and only a store that no longer has the row counts as deleted.
+pub(crate) fn delete(distro: &str, id: &str) -> Result<(), String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (distro, id);
+        Err("只有 Windows 上的 Verta 能删除 WSL 发行版里的会话".to_string())
+    }
+    #[cfg(windows)]
+    {
+        crate::modules::workspace::validate_wsl_distro_name(distro)?;
+        crate::modules::workspace::wsl_exec_capture(distro, "python3", &["-c", DELETE_PY, id])
+            .map_err(|e| format!("在发行版 {distro} 内删除会话失败：{e}"))?;
+        match exists(distro, id) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err("删除后仍能读到该会话，可能没有真正删除".to_string()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Whether a distro's store still has this session.
+///
+/// Nothing printed is "could not tell", never "gone": a store that cannot be read must not report a
+/// session as deleted, the same rule the local reader applies.
+pub(crate) fn exists(distro: &str, id: &str) -> Result<bool, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (distro, id);
+        Err("只有 Windows 上的 Verta 能读取 WSL 发行版里的会话".to_string())
+    }
+    #[cfg(windows)]
+    {
+        crate::modules::workspace::validate_wsl_distro_name(distro)?;
+        let out = crate::modules::workspace::wsl_exec_capture(
+            distro,
+            "python3",
+            &["-c", EXISTS_PY, id],
+        )
+        .map_err(|e| format!("在发行版 {distro} 内查询会话失败：{e}"))?;
+        match out.trim() {
+            "1" => Ok(true),
+            "0" => Ok(false),
+            _ => Err(format!(
+                "无法确认发行版 {distro} 里的会话是否已经删除：没有读到答案"
+            )),
+        }
+    }
+}
+
+/// Prints `1` when the session is still there, `0` when it is not, and nothing at all when the
+/// question cannot be asked - the caller treats a missing answer as "could not tell", never as
+/// "gone".
+const EXISTS_PY: &str = r#"import os, sqlite3, sys
+
+sid = sys.argv[1]
+path = os.path.expanduser("~/.local/share/opencode/opencode.db")
+if not os.path.isfile(path):
+    sys.exit(0)
+
+try:
+    con = sqlite3.connect("file:" + path + "?mode=ro", uri=True, timeout=3)
+except sqlite3.Error:
+    sys.exit(0)
+try:
+    tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
+    table = next((t for t in ("session_v2", "session") if t in tables), None)
+    if table is None:
+        sys.exit(0)
+    found = con.execute("select count(*) from " + table + " where id = ?", (sid,)).fetchone()[0]
+except sqlite3.Error:
+    sys.exit(0)
+finally:
+    con.close()
+print("1" if found else "0")
+"#;
+
+/// Why a distro has no `pi` sessions to delete.
+///
+/// The platform's `pi` is the Windows binary, which WSL resolves to the same program, so the
+/// sessions it writes stay on the Windows side and are deleted there. There is nothing inside the
+/// distro to remove, and saying so is the honest answer rather than a silent success.
+pub(crate) fn pi_has_no_store(distro: &str) -> String {
+    format!("发行版 {distro} 里没有 pi 的会话（pi 的会话都在这台机器上）")
+}
+
 /// WSL resolves the platform's own `pi` to the Windows binary, so a distro has
 /// no `~/.pi` store of its own. Saying so is the honest answer; an empty list
 /// would read as "nothing there yet".
