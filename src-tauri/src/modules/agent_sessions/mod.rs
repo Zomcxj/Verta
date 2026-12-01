@@ -86,7 +86,11 @@ pub async fn agent_sessions_list(
     let listed = crate::modules::fs::blocking(move || match (tool.as_str(), distro.as_deref()) {
         (opencode::TOOL, Some(distro)) => wsl::list(distro),
         (opencode::TOOL, None) => opencode::list(),
-        (pi::TOOL, Some(distro)) => Ok(wsl::pi_is_absent(distro)),
+        // A distro's own pi store, read through the share of its filesystem. `pi` reached through
+        // WSL interop is the Windows binary and writes this machine's store, which is read there;
+        // one installed inside the distro writes `~/.pi` in the distro, and only a share read sees
+        // those sessions.
+        (pi::TOOL, Some(distro)) => wsl::pi_list(distro),
         (pi::TOOL, None) => pi::list(),
         // Claude Code writes `~/.claude/projects` on whichever side it runs, so a distro's own store
         // is read through the share of its filesystem (`wsl::claude_list`). Answering with the local

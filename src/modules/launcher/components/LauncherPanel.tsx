@@ -38,8 +38,8 @@ import {
   toggleSelection,
   updateSelection,
 } from "../lib/selection";
+import { useDeletionStore } from "../lib/deletion";
 import {
-  deleteAgentSessions,
   listAgentSessions,
   type RunningSessions,
   runningSessionIds,
@@ -182,7 +182,15 @@ export function LauncherPanel({
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(
     null,
   );
-  const [deleting, setDeleting] = useState(false);
+  /**
+   * The delete itself lives outside this component (`useDeletionStore`), because the panel is
+   * unmounted when the sidebar shows the file tree and a delete of distro sessions takes seconds.
+   * In component state its outcome landed on a component that no longer existed.
+   */
+  const deletion = useDeletionStore((s) => s.job);
+  const runDeletion = useDeletionStore((s) => s.run);
+  const clearDeletion = useDeletionStore((s) => s.clear);
+  const deleting = deletion.kind === "running";
   /** The session whose worktree dialog is open, and what the last attempt said. */
   const [worktreeTarget, setWorktreeTarget] = useState<AgentSession | null>(
     null,
@@ -596,10 +604,13 @@ export function LauncherPanel({
   const showSourceHeadings = groups.length > 1;
 
   const toggleManaging = useCallback(() => {
+    // Leaving the selection view while a delete is in flight would take the only place its outcome
+    // can be read away from it, so the button is inert until the job settles.
+    if (deletion.kind === "running") return;
     setManaging((was) => !was);
     setSelected(new Set());
     setError(null);
-  }, []);
+  }, [deletion.kind]);
 
   const openDeleteDialog = useCallback(() => {
     const chosen = sessions.filter((session) =>
@@ -613,40 +624,54 @@ export function LauncherPanel({
     });
   }, [activeSessionId, selected, sessions]);
 
-  const confirmDelete = useCallback(async () => {
+  const confirmDelete = useCallback(() => {
     if (pendingDelete === null) return;
-    const targets = pendingDelete.targets;
     setPendingDelete(null);
-    setDeleting(true);
     setError(null);
-    try {
-      const report = await deleteAgentSessions(targets);
-      const failures = report.outcomes.filter((outcome) => !outcome.deleted);
-      // Reported after the refresh, so the list already shows what survived.
-      setSelected(new Set());
-      await refresh();
-      if (failures.length > 0) {
-        setError(
-          t("launcher.deleteFailed", {
-            count: failures.length,
-            failures: failures
-              .map((outcome) =>
-                t("launcher.failureLine", {
-                  tool: outcome.tool,
-                  id: outcome.id,
-                  reason: outcome.reason ?? t("launcher.unknownReason"),
-                }),
-              )
-              .join("\n"),
-          }),
-        );
-      }
-    } catch (failure) {
-      setError(t("launcher.deleteRequestFailed", { message: String(failure) }));
-    } finally {
-      setDeleting(false);
+    // Started, not awaited here: the panel may be gone before it settles, and the outcome is read
+    // off the store when it comes back.
+    void runDeletion(pendingDelete.targets);
+  }, [pendingDelete, runDeletion]);
+
+  /**
+   * Show what the delete ended with, and read the list again so it already says what survived.
+   *
+   * This runs wherever the panel is mounted *now*: the job outlives the unmount, so a reader who
+   * left the sessions view mid-delete finds the same outcome waiting when they come back.
+   *
+   * Only the rows that really went are unticked. Clearing the whole selection took the ticks off
+   * sessions the delete never touched - a reader working down a list lost their place every time one
+   * delete finished, and a row that *failed* to delete came back unticked as if it had gone.
+   */
+  useEffect(() => {
+    if (deletion.kind !== "settled") return;
+    const gone = new Set<string>(
+      deletion.deleted.map((target) => sessionKey(target)),
+    );
+    setSelected((was) => new Set([...was].filter((key) => !gone.has(key))));
+    void refresh();
+    if (deletion.failed !== null) {
+      setError(
+        t("launcher.deleteRequestFailed", { message: deletion.failed }),
+      );
+    } else if (deletion.failures.length > 0) {
+      setError(
+        t("launcher.deleteFailed", {
+          count: deletion.failures.length,
+          failures: deletion.failures
+            .map((outcome) =>
+              t("launcher.failureLine", {
+                tool: outcome.tool,
+                id: outcome.id,
+                reason: outcome.reason ?? t("launcher.unknownReason"),
+              }),
+            )
+            .join("\n"),
+        }),
+      );
     }
-  }, [pendingDelete, refresh, t]);
+    clearDeletion();
+  }, [deletion, refresh, clearDeletion, t]);
 
 
   return (
@@ -657,8 +682,9 @@ export function LauncherPanel({
         </span>
         <button
           type="button"
+          disabled={deleting}
           onClick={toggleManaging}
-          className="ml-auto cursor-pointer rounded-md px-2 py-1 text-[11px] text-muted-foreground outline-none transition-colors duration-[var(--dur-base)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/40"
+          className="ml-auto cursor-pointer rounded-md px-2 py-1 text-[11px] text-muted-foreground outline-none transition-colors duration-[var(--dur-base)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/40 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {managing ? t("launcher.done") : t("launcher.manage")}
         </button>

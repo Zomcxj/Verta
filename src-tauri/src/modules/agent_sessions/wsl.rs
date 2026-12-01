@@ -363,29 +363,45 @@ finally:
 print("1" if found else "0")
 "#;
 
-/// Why a distro has no `pi` sessions to delete.
+/// A path inside a distro's home, spelled as a path this machine can open.
 ///
-/// The platform's `pi` is the Windows binary, which WSL resolves to the same program, so the
-/// sessions it writes stay on the Windows side and are deleted there. There is nothing inside the
-/// distro to remove, and saying so is the honest answer rather than a silent success.
-pub(crate) fn pi_has_no_store(distro: &str) -> String {
-    format!("发行版 {distro} 里没有 pi 的会话（pi 的会话都在这台机器上）")
+/// The distro's filesystem is reachable as a Windows share; `wsl.localhost` is what current Windows
+/// offers and `wsl$` what older builds had, so both are tried by the callers.
+#[cfg(any(windows, test))]
+fn home_share_path(distro: &str, home: &str, share: &str, tail: &[&str]) -> PathBuf {
+    let mut root = PathBuf::from(format!(r"\\{share}\{distro}"));
+    for part in home
+        .trim()
+        .trim_matches('/')
+        .split('/')
+        .filter(|part| !part.is_empty())
+    {
+        root.push(part);
+    }
+    for part in tail {
+        root.push(part);
+    }
+    root
 }
 
-/// WSL resolves the platform's own `pi` to the Windows binary, so a distro has
-/// no `~/.pi` store of its own. Saying so is the honest answer; an empty list
-/// would read as "nothing there yet".
-/// A distro has no pi sessions of its own, and saying so every time is noise.
+/// The first of the two share spellings where `tail` really exists inside the distro's home.
 ///
-/// The platform's `pi` is the Windows binary, which WSL resolves to the same program; the sessions
-/// it writes stay on the Windows side and are listed there. That is a fixed fact about the tool, not
-/// a condition that changes: reporting it made the list's footer carry a notice ("N more notices")
-/// on every read with the WSL switch on, which reads as a fault to look into.
-pub(crate) fn pi_is_absent(_distro: &str) -> AgentSessionsPayload {
-    AgentSessionsPayload {
-        sessions: Vec::new(),
-        warnings: Vec::new(),
-    }
+/// `None` is ordinary: a distro that never ran the tool has no such folder, and that is a tool with
+/// nothing to show rather than a failure of the panel.
+#[cfg(windows)]
+fn existing_store(distro: &str, tail: &[&str]) -> Result<Option<PathBuf>, String> {
+    let home = crate::modules::workspace::wsl_home(distro.to_string())
+        .map_err(|e| format!("无法确定发行版 {distro} 的主目录：{e}"))?;
+    Ok(store_under(distro, &home, tail))
+}
+
+/// The same question, given the home directory instead of asking for it.
+#[cfg(any(windows, test))]
+fn store_under(distro: &str, home: &str, tail: &[&str]) -> Option<PathBuf> {
+    ["wsl.localhost", "wsl$"]
+        .into_iter()
+        .map(|share| home_share_path(distro, home, share, tail))
+        .find(|at| at.is_dir())
 }
 
 /// Where a distro keeps its Claude Code store, as a path this machine can read.
@@ -396,40 +412,105 @@ pub(crate) fn pi_is_absent(_distro: &str) -> AgentSessionsPayload {
 ///
 /// The store is plain JSONL, unlike opencode's database, so it needs no query run inside the distro:
 /// the same reader that reads this machine's store reads it through the Windows share of the
-/// distribution's filesystem. Both share names are tried, because `wsl.localhost` is what current
-/// Windows offers and `wsl$` what older builds had.
-#[cfg(any(windows, test))]
-fn claude_root_at(distro: &str, home: &str, share: &str) -> PathBuf {
-    let mut root = PathBuf::from(format!(r"\\{share}\{distro}"));
-    for part in home
-        .trim()
-        .trim_matches('/')
-        .split('/')
-        .filter(|part| !part.is_empty())
-    {
-        root.push(part);
-    }
-    root.join(".claude").join("projects")
-}
-
+/// distribution's filesystem.
+/// Where a distro keeps its pi store, under the same share.
+///
+/// pi files one transcript per session under `~/.pi/agent/sessions/<the cwd, flattened>/`, which is
+/// the shape the local reader already knows; nothing here has to run inside the distro either.
 #[cfg(windows)]
 pub(crate) fn claude_list(distro: &str) -> Result<AgentSessionsPayload, String> {
-    let home = crate::modules::workspace::wsl_home(distro.to_string())
-        .map_err(|e| format!("无法确定发行版 {distro} 的主目录：{e}"))?;
-    for share in ["wsl.localhost", "wsl$"] {
-        let root = claude_root_at(distro, &home, share);
-        if root.is_dir() {
-            return super::claude::list_at(&root);
-        }
+    match existing_store(distro, &[".claude", "projects"])? {
+        Some(root) => super::claude::list_at(&root),
+        // A distribution that has never run Claude Code, or one whose filesystem this machine cannot
+        // reach: no sessions, and nothing to say about it.
+        None => Ok(AgentSessionsPayload::default()),
     }
-    // A distribution that has never run Claude Code, or one whose filesystem this machine cannot
-    // reach: no sessions, and nothing to say about it.
-    Ok(AgentSessionsPayload::default())
 }
 
 #[cfg(not(windows))]
 pub(crate) fn claude_list(_distro: &str) -> Result<AgentSessionsPayload, String> {
     Ok(AgentSessionsPayload::default())
+}
+
+/// A distro's pi store, read the same way its Claude Code store is - through the share.
+///
+/// This used to answer "no pi sessions" for every distro on the reasoning that the platform's `pi`
+/// is the Windows binary. That is true of `pi` reached through WSL interop, and false of one
+/// installed inside the distro: that copy writes `~/.pi` in the distro, and answering "none" left
+/// those sessions invisible and undeletable. A store that is not there still reads as nothing.
+#[cfg(windows)]
+pub(crate) fn pi_list(distro: &str) -> Result<AgentSessionsPayload, String> {
+    match existing_store(distro, &[".pi", "agent", "sessions"])? {
+        Some(root) => super::pi::list_at(&root),
+        None => Ok(AgentSessionsPayload::default()),
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn pi_list(_distro: &str) -> Result<AgentSessionsPayload, String> {
+    Ok(AgentSessionsPayload::default())
+}
+
+/// Deletes one of a distro's file-store sessions through the share: pi's transcripts and Claude
+/// Code's are plain files, so the reader this machine already has is the one that removes them.
+///
+/// The proof that the path sits inside the store, and the removal itself, are the tool's own
+/// `delete_at`, so there is one implementation of "delete a pi session" rather than two.
+#[cfg(windows)]
+pub(crate) fn delete_file_session(
+    distro: &str,
+    tool: &str,
+    tail: &[&str],
+    id: &str,
+) -> Result<(), String> {
+    let Some(root) = existing_store(distro, tail)? else {
+        return Err(format!("发行版 {distro} 里没有 {tool} 的会话目录"));
+    };
+    match tool {
+        "pi" => super::pi::delete_at(&root, id),
+        _ => super::claude::delete_at(&root, id),
+    }
+}
+
+/// Whether a distro's file store still has this session.
+#[cfg(windows)]
+pub(crate) fn file_session_exists(
+    distro: &str,
+    tool: &str,
+    tail: &[&str],
+    id: &str,
+) -> Result<bool, String> {
+    let Some(root) = existing_store(distro, tail)? else {
+        return Ok(false);
+    };
+    match tool {
+        "pi" => super::pi::exists_at(&root, id),
+        _ => super::claude::exists_at(&root, id),
+    }
+}
+
+/// The tail each tool's store sits at, for the two callers above.
+pub(crate) const PI_TAIL: &[&str] = &[".pi", "agent", "sessions"];
+pub(crate) const CLAUDE_TAIL: &[&str] = &[".claude", "projects"];
+
+#[cfg(not(windows))]
+pub(crate) fn delete_file_session(
+    _distro: &str,
+    _tool: &str,
+    _tail: &[&str],
+    _id: &str,
+) -> Result<(), String> {
+    Err("只有 Windows 上的 Verta 能删除 WSL 发行版里的会话".to_string())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn file_session_exists(
+    _distro: &str,
+    _tool: &str,
+    _tail: &[&str],
+    _id: &str,
+) -> Result<bool, String> {
+    Err("只有 Windows 上的 Verta 能读取 WSL 发行版里的会话".to_string())
 }
 
 #[cfg(test)]
@@ -440,11 +521,11 @@ mod claude_root_tests {
     fn a_distro_s_store_is_reached_through_its_share() {
         // The path Claude Code's own reader expects, built for the Windows share of a distro.
         assert_eq!(
-            claude_root_at("Ubuntu-22.04", "/home/cxj", "wsl.localhost"),
+            home_share_path("Ubuntu-22.04", "/home/cxj", "wsl.localhost", CLAUDE_TAIL),
             PathBuf::from(r"\\wsl.localhost\Ubuntu-22.04\home\cxj\.claude\projects")
         );
         assert_eq!(
-            claude_root_at("Ubuntu-22.04", "/home/cxj", "wsl$"),
+            home_share_path("Ubuntu-22.04", "/home/cxj", "wsl$", CLAUDE_TAIL),
             PathBuf::from(r"\\wsl$\Ubuntu-22.04\home\cxj\.claude\projects")
         );
     }
@@ -453,9 +534,9 @@ mod claude_root_tests {
     fn a_home_that_arrives_with_fluff_lands_in_the_same_place() {
         // `$HOME` comes back from `wsl.exe` with whatever the shell printed around it.
         let wanted = PathBuf::from(r"\\wsl.localhost\D\home\me\.claude\projects");
-        assert_eq!(claude_root_at("D", "/home/me/", "wsl.localhost"), wanted);
-        assert_eq!(claude_root_at("D", "home/me", "wsl.localhost"), wanted);
-        assert_eq!(claude_root_at("D", "/home/me\n", "wsl.localhost"), wanted);
+        assert_eq!(home_share_path("D", "/home/me/", "wsl.localhost", CLAUDE_TAIL), wanted);
+        assert_eq!(home_share_path("D", "home/me", "wsl.localhost", CLAUDE_TAIL), wanted);
+        assert_eq!(home_share_path("D", "/home/me\n", "wsl.localhost", CLAUDE_TAIL), wanted);
     }
 }
 
@@ -647,11 +728,143 @@ mod tests {
     }
 
     #[test]
-    fn a_distro_reports_no_pi_sessions_and_does_not_announce_it() {
-        // Empty, and quiet: the tool's sessions are Windows-side by design, so a notice about it on
-        // every read was noise the footer carried for as long as the WSL switch was on.
-        let payload = pi_is_absent("Ubuntu-22.04");
-        assert!(payload.sessions.is_empty());
-        assert!(payload.warnings.is_empty());
+    fn a_distro_s_pi_store_is_reached_through_its_share() {
+        // pi files one transcript per session under `~/.pi/agent/sessions/<the cwd, flattened>/`, and
+        // a distro's copy is a folder this machine can open over the share - which is what makes both
+        // reading and deleting it a matter of the reader this machine already has.
+        assert_eq!(
+            home_share_path("Ubuntu-22.04", "/home/cxj", "wsl.localhost", PI_TAIL),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu-22.04\home\cxj\.pi\agent\sessions")
+        );
+        assert_eq!(
+            home_share_path("Ubuntu-22.04", "/home/cxj", "wsl$", PI_TAIL),
+            PathBuf::from(r"\\wsl$\Ubuntu-22.04\home\cxj\.pi\agent\sessions")
+        );
+    }
+
+    #[test]
+    fn a_store_that_is_not_there_is_no_store() {
+        // A distro that never ran the tool has no such folder, and that is "nothing to show" rather
+        // than a failure: the share for a distro that does not exist cannot be listed either, so the
+        // answer is `None` and the caller returns an empty list with nothing to say.
+        assert_eq!(
+            store_under(
+                "no-such-distro-verta-test",
+                "/home/x",
+                &[".pi", "agent", "sessions"]
+            ),
+            None
+        );
+        assert_eq!(
+            store_under(
+                "no-such-distro-verta-test",
+                "/home/x",
+                &[".claude", "projects"]
+            ),
+            None
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod share_acceptance {
+    //! Check of the two file stores against a real distro.
+    //!
+    //! What these depend on - that a distro's filesystem is readable **and writable** through
+    //! `\wsl.localhost`, which is how a pi or Claude Code session inside a distro is deleted - cannot
+    //! be faked: a temp directory on this machine tests the readers, not the share. So the fixtures
+    //! are written into the distro's own `/tmp` and removed again, and the test is skipped unless a
+    //! distro is named:
+    //!
+    //! ```text
+    //! VERTA_WSL_TEST_DISTRO=Ubuntu-22.04 cargo test -p verta --lib share_acceptance -- --ignored
+    //! ```
+    use super::*;
+
+    const HOME: &str = "/tmp/verta-share-acceptance";
+
+    fn distro() -> Option<String> {
+        std::env::var("VERTA_WSL_TEST_DISTRO")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+
+    fn write(path: &Path, body: &str) {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("fixture dir");
+        std::fs::write(path, body).expect("fixture file");
+    }
+
+    fn cleanup(distro: &str) {
+        let _ = crate::modules::workspace::wsl_exec_capture(distro, "rm", &["-rf", HOME]);
+    }
+
+    #[test]
+    #[ignore = "writes a fixture into a real WSL distro; needs VERTA_WSL_TEST_DISTRO"]
+    fn both_file_stores_are_listed_and_deleted_through_the_share() {
+        let Some(distro) = distro() else {
+            eprintln!("skipped: set VERTA_WSL_TEST_DISTRO to a running distro");
+            return;
+        };
+        cleanup(&distro);
+
+        // pi: one directory per project, one transcript per session, the id in the header. The
+        // fixtures go in through the share before the store is resolved, because a store that is not
+        // there reads as "nothing to show" rather than as a path.
+        let pi_fixtures = home_share_path(&distro, HOME, "wsl.localhost", PI_TAIL);
+        for id in ["ses-pi-doomed", "ses-pi-kept"] {
+            write(
+                &pi_fixtures.join("--home-x-work--").join(format!("{id}.jsonl")),
+                &format!("{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\",\"cwd\":\"/home/x/work\"}}\n"),
+            );
+        }
+        let pi_root = store_under(&distro, HOME, PI_TAIL).expect("pi store is not on the share");
+        let listed = super::super::pi::list_at(&pi_root).expect("pi list through the share");
+        assert!(
+            listed.warnings.is_empty(),
+            "a fixture should read cleanly: {:?}",
+            listed.warnings
+        );
+        assert!(listed.sessions.iter().any(|s| s.id == "ses-pi-doomed"));
+        super::super::pi::delete_at(&pi_root, "ses-pi-doomed").expect("pi delete");
+        assert!(!pi_root.join("--home-x-work--/ses-pi-doomed.jsonl").exists());
+        assert!(pi_root.join("--home-x-work--/ses-pi-kept.jsonl").exists());
+        assert!(!super::super::pi::exists_at(&pi_root, "ses-pi-doomed").expect("pi exists"));
+
+        // Claude Code: one directory per project, one transcript per session, named after its id.
+        let claude_fixtures = home_share_path(&distro, HOME, "wsl.localhost", CLAUDE_TAIL);
+        for id in ["claude-doomed", "claude-kept"] {
+            write(
+                &claude_fixtures.join("-home-x-work").join(format!("{id}.jsonl")),
+                &format!(
+                    "{{\"type\":\"system\",\"sessionId\":\"{id}\",\"cwd\":\"/home/x/work\",\"timestamp\":\"2026-11-30T00:00:00.000Z\"}}\n"
+                ),
+            );
+        }
+        let claude_root =
+            store_under(&distro, HOME, CLAUDE_TAIL).expect("claude store is not on the share");
+        let listed = super::super::claude::list_at(&claude_root).expect("claude list through the share");
+        assert!(
+            listed.warnings.is_empty(),
+            "a fixture should read cleanly: {:?}",
+            listed.warnings
+        );
+        assert!(listed.sessions.iter().any(|s| s.id == "claude-doomed"));
+        super::super::claude::delete_at(&claude_root, "claude-doomed").expect("claude delete");
+        assert!(!claude_root.join("-home-x-work/claude-doomed.jsonl").exists());
+        assert!(claude_root.join("-home-x-work/claude-kept.jsonl").exists());
+
+        cleanup(&distro);
+    }
+
+    #[test]
+    fn a_home_with_no_store_is_no_store() {
+        // The ordinary "this distro never ran the tool", which must read as nothing to show rather
+        // than as a failure of the panel.
+        assert_eq!(store_under("Ubuntu-22.04", "/home/no-such-user", PI_TAIL), None);
+        assert_eq!(
+            store_under("Ubuntu-22.04", "/home/no-such-user", CLAUDE_TAIL),
+            None
+        );
     }
 }

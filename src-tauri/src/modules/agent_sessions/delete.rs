@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::modules::agent_sessions::{claude, opencode, pi};
+use crate::modules::agent_sessions::{claude, opencode, pi, wsl};
 
 /// What the frontend may send: a tool name and an id. Paths are resolved on this
 /// side from the tool's own store, never accepted from the caller.
@@ -126,19 +126,43 @@ fn outcome(tool: &str, id: &str, result: Result<(), String>, gone: bool) -> Dele
     }
 }
 
+/// What deleting a tool's session means inside a distro.
+///
+/// The split is the store's shape: opencode keeps a database that has to be edited from inside the
+/// distro, while pi and Claude Code keep plain transcripts that this machine's own readers and
+/// deleters already handle through the Windows share of the distro's filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DistroStore {
+    /// The distro's `opencode.db`, edited by a program run inside the distro.
+    OpencodeDatabase,
+    /// Transcripts under the tool's own folder in the distro's home, reached through the share.
+    Share(&'static [&'static str]),
+}
+
+/// Which store a tool keeps inside a distro, or `None` for a name this app does not know.
+pub(crate) fn distro_store(tool: &str) -> Option<DistroStore> {
+    match tool {
+        opencode::TOOL => Some(DistroStore::OpencodeDatabase),
+        pi::TOOL => Some(DistroStore::Share(wsl::PI_TAIL)),
+        claude::TOOL => Some(DistroStore::Share(wsl::CLAUDE_TAIL)),
+        _ => None,
+    }
+}
+
 fn attempt(target: &SessionTarget, stores: &Stores) -> Result<(), String> {
     validate_session_id(&target.id)?;
     if let Some(distro) = &target.distro {
-        return match target.tool.as_str() {
-            // A distro's store is its own: the database lives inside the distro's filesystem and its
-            // `opencode` is very often the Windows executable (WSL interop), so the row is removed by
-            // a program run inside the distro rather than by the reader this machine uses.
-            opencode::TOOL => super::wsl::delete(distro, &target.id),
-            pi::TOOL => Err(super::wsl::pi_has_no_store(distro)),
-            claude::TOOL => Err(format!(
-                "在发行版 {distro} 里删除 Claude Code 会话尚未实现"
-            )),
-            other => Err(format!("不支持的会话工具：{other}")),
+        return match distro_store(&target.tool) {
+            Some(DistroStore::OpencodeDatabase) => {
+                // The row lives in that distro's own database, and the `opencode` inside a distro is
+                // very often the Windows executable (WSL interop), so it is removed by a program run
+                // inside the distro rather than by the reader this machine uses.
+                super::wsl::delete(distro, &target.id)
+            }
+            Some(DistroStore::Share(tail)) => {
+                super::wsl::delete_file_session(distro, &target.tool, tail, &target.id)
+            }
+            None => Err(format!("不支持的会话工具：{}", target.tool)),
         };
     }
     let path = stores.path_for(&target.tool)?;
@@ -152,10 +176,17 @@ fn attempt(target: &SessionTarget, stores: &Stores) -> Result<(), String> {
 
 fn is_gone(target: &SessionTarget, stores: &Stores) -> bool {
     if let Some(distro) = &target.distro {
-        // Asked of the distro itself, and only an opencode row can answer it: the other two tools
-        // have no store inside a distro, so nothing there could be "gone".
-        return matches!(target.tool.as_str(), opencode::TOOL)
-            && matches!(super::wsl::exists(distro, &target.id), Ok(false));
+        // Asked of the distro itself: only there can this row be, or stop being.
+        return match distro_store(&target.tool) {
+            Some(DistroStore::OpencodeDatabase) => {
+                matches!(super::wsl::exists(distro, &target.id), Ok(false))
+            }
+            Some(DistroStore::Share(tail)) => matches!(
+                super::wsl::file_session_exists(distro, &target.tool, tail, &target.id),
+                Ok(false)
+            ),
+            None => false,
+        };
     }
     let Ok(path) = stores.path_for(&target.tool) else {
         return false;
@@ -263,36 +294,38 @@ mod tests {
     }
 
     #[test]
-    fn a_wsl_target_is_deleted_inside_its_distro() {
-        // The store this test hands in is this machine's, and a distro target must not touch it: the
-        // row lives inside the distro, so the delete is asked of the distro and never of the local
-        // database. Off Windows there is no distro to ask, and the answer says so.
+    fn each_tool_s_store_in_a_distro_is_named() {
+        // The split is the store's shape: opencode keeps a database that has to be edited from inside
+        // the distro, while pi and Claude Code keep plain transcripts the local readers already
+        // handle through the share. A tool this app does not know has no store to name.
+        assert_eq!(distro_store("opencode"), Some(DistroStore::OpencodeDatabase));
+        assert_eq!(
+            distro_store("pi"),
+            Some(DistroStore::Share(wsl::PI_TAIL))
+        );
+        assert_eq!(
+            distro_store("claude"),
+            Some(DistroStore::Share(wsl::CLAUDE_TAIL))
+        );
+        assert_eq!(distro_store("cursor"), None);
+    }
+
+    #[test]
+    fn a_distro_target_never_reaches_this_machine_s_store() {
+        // Whatever a distro's store is, the local one is not it: this file has to still be there
+        // after a target carrying a distro is handled.
         let root = tempfile::tempdir().expect("temp dir");
         let file = write_session(root.path(), "2026-10-17T02-00-00-000Z_keep", "keep");
-        let mut t = target("opencode", "ses_keep");
+        let mut t = target("cursor", "keep");
         t.distro = Some("Ubuntu-22.04".to_string());
         let report = delete_targets(&[t], &pi_stores(root.path()));
         assert_eq!(report.deleted, 0);
         assert!(
-            reason(&report.outcomes[0]).contains("发行版"),
+            reason(&report.outcomes[0]).contains("不支持"),
             "{:?}",
             report.outcomes
         );
         assert!(file.exists(), "a distro target must not touch the local store");
-    }
-
-    #[test]
-    fn a_wsl_pi_target_says_the_sessions_are_on_this_machine() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let mut t = target("pi", "keep");
-        t.distro = Some("Ubuntu-22.04".to_string());
-        let report = delete_targets(&[t], &pi_stores(root.path()));
-        assert_eq!(report.deleted, 0);
-        assert!(
-            reason(&report.outcomes[0]).contains("这台机器"),
-            "{:?}",
-            report.outcomes
-        );
     }
 
     #[test]
