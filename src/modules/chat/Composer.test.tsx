@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { Composer } from "./Composer";
+import { PermissionCards } from "./PermissionCards";
 import { draftKey, saveDraft } from "./lib/drafts";
 
 /** The browser's storage, in a test runner that has no window. */
@@ -34,7 +35,11 @@ describe("Composer", () => {
     vi.stubGlobal("localStorage", memoryStorage());
     saveDraft(draftKey("opencode", "ses_1"), "carry this over");
     const html = renderToString(
-      createElement(Composer, { tool: "opencode", sessionId: "ses_1" }),
+      createElement(Composer, {
+        tool: "opencode",
+        sessionId: "ses_1",
+        onSend: async () => {},
+      }),
     );
     expect(html).toContain("carry this over");
   });
@@ -43,18 +48,90 @@ describe("Composer", () => {
     vi.stubGlobal("localStorage", memoryStorage());
     saveDraft(draftKey("opencode", "ses_1"), "carry this over");
     const html = renderToString(
-      createElement(Composer, { tool: "opencode", sessionId: "ses_2" }),
+      createElement(Composer, {
+        tool: "opencode",
+        sessionId: "ses_2",
+        onSend: async () => {},
+      }),
     );
     expect(html).not.toContain("carry this over");
   });
 
-  it("offers a send button that cannot be pressed, and says why", () => {
+  it("cannot send an empty draft", () => {
     vi.stubGlobal("localStorage", memoryStorage());
     const html = renderToString(
-      createElement(Composer, { tool: "claude", sessionId: "ses-abc" }),
+      createElement(Composer, {
+        tool: "opencode",
+        sessionId: "ses_1",
+        onSend: async () => {},
+      }),
     );
     expect(html).toMatch(/disabled/);
-    const reason = eitherLanguage("chat.sendLater");
-    expect(reason.some((message) => html.includes(message))).toBe(true);
+  });
+
+  it("offers a stop button while a turn is running", () => {
+    vi.stubGlobal("localStorage", memoryStorage());
+    const html = renderToString(
+      createElement(Composer, {
+        tool: "opencode",
+        sessionId: "ses_1",
+        onSend: async () => {},
+        onStop: async () => {},
+      }),
+    );
+    const stop = eitherLanguage("chat.stop");
+    expect(stop.some((label) => html.includes(label))).toBe(true);
+  });
+
+  it("keeps sending unavailable for a tool it cannot send to, and says why", () => {
+    vi.stubGlobal("localStorage", memoryStorage());
+    const reason = eitherLanguage("chat.sendUnsupported")[0];
+    const html = renderToString(
+      createElement(Composer, {
+        tool: "claude",
+        sessionId: "ses-abc",
+        unavailable: reason,
+      }),
+    );
+    expect(html).toMatch(/disabled/);
+    expect(html).toContain(reason);
+  });
+});
+
+describe("PermissionCards", () => {
+  it("renders one card per pending permission with three answers", () => {
+    const html = renderToString(
+      createElement(PermissionCards, {
+        requests: [
+          {
+            id: "per_1",
+            action: "shell",
+            resources: ["rm -rf build"],
+            message: null,
+          },
+        ],
+        onReply: async () => {},
+      }),
+    );
+    expect(html).toContain("rm -rf build");
+    for (const key of [
+      "chat.permissionAllowOnce",
+      "chat.permissionAllowAlways",
+      "chat.permissionReject",
+    ] as const) {
+      expect(eitherLanguage(key).some((label) => html.includes(label))).toBe(
+        true,
+      );
+    }
+  });
+
+  it("draws nothing when nothing is waiting", () => {
+    const html = renderToString(
+      createElement(PermissionCards, {
+        requests: [],
+        onReply: async () => {},
+      }),
+    );
+    expect(html).toBe("");
   });
 });

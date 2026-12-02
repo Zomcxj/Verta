@@ -1,2 +1,2 @@
 export { ChatStack } from "./ChatStackLazy";
-export { isChatTool, type ChatTool } from "./lib/tools";
+export { canOpenInChat, isChatTool, type ChatTool } from "./lib/tools";

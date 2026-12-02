@@ -13,7 +13,9 @@ import {
 } from "react";
 import { BlockView } from "./BlockView";
 import { Composer } from "./Composer";
+import { PermissionCards } from "./PermissionCards";
 import { applyEvent, emptyLive, type LiveState } from "./lib/live";
+import { optimisticUser } from "./lib/optimistic";
 import { mergeOlder, shouldStickToBottom } from "./lib/paging";
 
 /** How many messages one read brings back. A message expands fully, so the blocks can outnumber it. */
@@ -190,6 +192,34 @@ export function ChatPane({ tab, visible }: Props) {
     wasVisible.current = visible;
   }, [visible, resync]);
 
+  /**
+   * Send one message into the session.
+   *
+   * The block for it is added only after the service has accepted it, so a send that failed leaves
+   * the transcript alone; the store's own copy replaces it on the next read.
+   */
+  const send = useCallback(
+    async (text: string) => {
+      await native.chatSend(tab.sessionId, text);
+      setLive((current) => ({
+        ...current,
+        blocks: [...current.blocks, optimisticUser(text, Date.now())],
+      }));
+    },
+    [tab.sessionId],
+  );
+
+  const stop = useCallback(async () => {
+    await native.chatInterrupt(tab.sessionId);
+  }, [tab.sessionId]);
+
+  const replyPermission = useCallback(
+    async (requestId: string, decision: "once" | "always" | "reject") => {
+      await native.chatPermissionReply(tab.sessionId, requestId, decision);
+    },
+    [tab.sessionId],
+  );
+
   const loadOlder = useCallback(() => {
     if (inFlight.current || !hasMore || nextCursor === null) return;
     const el = scrollRef.current;
@@ -307,8 +337,17 @@ export function ChatPane({ tab, visible }: Props) {
             })}
           </div>
         )}
+        <PermissionCards requests={live.permissions} onReply={replyPermission} />
       </div>
-      <Composer tool={tab.tool} sessionId={tab.sessionId} />
+      <Composer
+        tool={tab.tool}
+        sessionId={tab.sessionId}
+        onSend={tab.tool === "opencode" ? send : undefined}
+        onStop={
+          tab.tool === "opencode" && live.running ? stop : undefined
+        }
+        unavailable={t("chat.sendUnsupported")}
+      />
     </div>
   );
 }

@@ -10,7 +10,7 @@ import {
   AgentStateMarquee,
   type AgentStateDot as AgentState,
 } from "@/modules/terminal/AgentStateDot";
-import { isChatTool } from "@/modules/chat";
+import { canOpenInChat } from "@/modules/chat";
 import { useLanguage, useT } from "@/modules/i18n";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import type { SessionListDensity } from "@/modules/settings/store";
@@ -360,7 +360,7 @@ const SessionButton = memo(function SessionButton({
             <ContextMenuItem onSelect={() => actions.onOpen(session)}>
               {t("launcher.open")}
             </ContextMenuItem>
-            {actions.onOpenInChat && isChatTool(session.tool) ? (
+            {actions.onOpenInChat && canOpenInChat(session) ? (
               <ContextMenuItem
                 onSelect={() => actions.onOpenInChat?.(session)}
               >
