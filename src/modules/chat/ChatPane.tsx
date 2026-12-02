@@ -1,6 +1,8 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { native, type ConversationBlock } from "@/lib/native";
+import { listen } from "@tauri-apps/api/event";
+import { native } from "@/lib/native";
 import { useT } from "@/modules/i18n";
+import { runningSessionIds } from "@/modules/launcher/lib/sessions";
 import type { ChatTab } from "@/modules/tabs";
 import {
   useCallback,
@@ -11,6 +13,7 @@ import {
 } from "react";
 import { BlockView } from "./BlockView";
 import { Composer } from "./Composer";
+import { applyEvent, emptyLive, type LiveState } from "./lib/live";
 import { mergeOlder, shouldStickToBottom } from "./lib/paging";
 
 /** How many messages one read brings back. A message expands fully, so the blocks can outnumber it. */
@@ -30,20 +33,22 @@ type Props = {
 /**
  * One stored session as a transcript, newest at the bottom.
  *
- * Three rules hold this together, and each one is here because breaking it is what a chat pane
+ * Four rules hold this together, and each one is here because breaking it is what a chat pane
  * does wrong:
  *
- * - **Only one page at a time.** A real session holds thousands of parts; the pane reads the
+ * - **Only one page at a time.** A real session holds thousands of messages; the pane reads the
  *   newest page and asks for the one above when the reader scrolls to the top.
  * - **The reader's place is theirs.** A page put in front of them must not move what they are
  *   reading, and new content must not scroll them away from it.
  * - **The newest line is the home position.** Opening a session lands at the bottom, and so
  *   does anything arriving while the reader is already there.
+ * - **The store is the truth.** A turn in flight is drawn from the service's events, and the
+ *   moment it ends the newest page is read again, so what is on screen is what was written.
  */
 export function ChatPane({ tab, visible }: Props) {
   const t = useT();
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const [blocks, setBlocks] = useState<ConversationBlock[]>([]);
+  const [live, setLive] = useState<LiveState>(() => emptyLive([]));
   const [hasMore, setHasMore] = useState(false);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -56,6 +61,10 @@ export function ChatPane({ tab, visible }: Props) {
   const anchor = useRef<{ id: string; within: number } | null>(null);
   /** Whether the first page has been put at the bottom yet. */
   const landed = useRef(false);
+  /** The turn that was running a moment ago, so its end is what asks for the store again. */
+  const wasRunning = useRef(false);
+  const wasVisible = useRef(visible);
+  const blocks = live.blocks;
 
   const virtualizer = useVirtualizer({
     count: blocks.length,
@@ -64,6 +73,26 @@ export function ChatPane({ tab, visible }: Props) {
     overscan: OVERSCAN,
     getItemKey: (index) => blocks[index]?.id ?? index,
   });
+
+  /**
+   * Read the newest page again and put it on screen.
+   *
+   * Only while the reader is at the bottom: a turn ending is not a reason to throw away the
+   * pages they scrolled up to read. When they come back down, the tail settles anyway.
+   */
+  const resync = useCallback(() => {
+    if (!stick.current) return;
+    void native
+      .agentConversation(tab.tool, tab.sessionId, null, PAGE)
+      .then((page) => {
+        setLive((current) => ({ ...current, blocks: page.blocks }));
+        setHasMore(page.hasMore);
+        setNextCursor(page.nextCursor);
+      })
+      .catch(() => {
+        // A failed re-read leaves what is on screen alone; the next turn or a scroll retries.
+      });
+  }, [tab.tool, tab.sessionId]);
 
   // The first page. Deferred until the pane is shown: a chat tab restored at launch is not
   // worth a query on a store nobody has asked to see yet.
@@ -76,7 +105,7 @@ export function ChatPane({ tab, visible }: Props) {
       .agentConversation(tab.tool, tab.sessionId, null, PAGE)
       .then((page) => {
         if (cancelled) return;
-        setBlocks(page.blocks);
+        setLive((current) => ({ ...current, blocks: page.blocks }));
         setHasMore(page.hasMore);
         setNextCursor(page.nextCursor);
         setError(null);
@@ -96,6 +125,71 @@ export function ChatPane({ tab, visible }: Props) {
     };
   }, [visible, tab.tool, tab.sessionId]);
 
+  /**
+   * Whether this session is already working, asked once when the pane opens.
+   *
+   * Events alone cannot answer it: a session opened mid-turn never sends the `started` event this
+   * pane would have seen, and a stop button that is missing while the agent works is the one
+   * control the reader needs.
+   */
+  useEffect(() => {
+    let cancelled = false;
+    void runningSessionIds(null).then((running) => {
+      if (cancelled || running === null) return;
+      if (!(running.opencode ?? []).includes(tab.sessionId)) return;
+      setLive((current) => (current.running ? current : { ...current, running: true }));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab.sessionId]);
+
+  // The stream: one subscription per session, held while this pane exists.
+  useEffect(() => {
+    let disposed = false;
+    const unlisten: Array<() => void> = [];
+    const keep = (promise: Promise<() => void>) => {
+      void promise.then((off) => {
+        if (disposed) off();
+        else unlisten.push(off);
+      });
+    };
+    keep(
+      listen<string>("chat://event", (event) => {
+        if (disposed) return;
+        setLive((current) => applyEvent(current, event.payload));
+      }),
+    );
+    keep(
+      listen<{ sessionId: string; state: string }>("chat://watch", (event) => {
+        if (disposed) return;
+        if (event.payload?.sessionId !== tab.sessionId) return;
+        // A stream that just (re)opened may have missed events while it was down.
+        if (event.payload.state === "connected") resync();
+      }),
+    );
+    void native.chatWatch(tab.sessionId).catch(() => {
+      // No service is a state the composer explains; the transcript is still readable.
+    });
+    return () => {
+      disposed = true;
+      for (const off of unlisten) off();
+      void native.chatUnwatch(tab.sessionId).catch(() => undefined);
+    };
+  }, [tab.sessionId, resync]);
+
+  // A turn that has just ended: whatever it wrote is in the store now.
+  useEffect(() => {
+    if (wasRunning.current && !live.running) resync();
+    wasRunning.current = live.running;
+  }, [live.running, resync]);
+
+  // Coming back to a pane that was hidden: events may have been missed while it was away.
+  useEffect(() => {
+    if (visible && !wasVisible.current) resync();
+    wasVisible.current = visible;
+  }, [visible, resync]);
+
   const loadOlder = useCallback(() => {
     if (inFlight.current || !hasMore || nextCursor === null) return;
     const el = scrollRef.current;
@@ -111,7 +205,10 @@ export function ChatPane({ tab, visible }: Props) {
     void native
       .agentConversation(tab.tool, tab.sessionId, nextCursor, PAGE)
       .then((page) => {
-        setBlocks((current) => mergeOlder(current, page.blocks));
+        setLive((current) => ({
+          ...current,
+          blocks: mergeOlder(current.blocks, page.blocks),
+        }));
         setHasMore(page.hasMore);
         setNextCursor(page.nextCursor);
       })

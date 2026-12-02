@@ -1,0 +1,186 @@
+import type { ConversationBlock } from "@/lib/native";
+import { describe, expect, it } from "vitest";
+import { applyEvent, emptyLive } from "./live";
+
+function event(type: string, data: Record<string, unknown>, created = 1000) {
+  return { id: "evt_1", created, type, data };
+}
+
+function textEvent(kind: "text" | "reasoning", name: string, delta: string) {
+  return event(`session.${kind}.${name}`, {
+    sessionID: "ses_1",
+    assistantMessageID: "msg_1",
+    text: delta,
+  });
+}
+
+function blocksOf(state: { blocks: ConversationBlock[] }): ConversationBlock[] {
+  return state.blocks;
+}
+
+describe("applyEvent", () => {
+  it("accumulates a streamed text delta into one block", () => {
+    let state = emptyLive([]);
+    state = applyEvent(state, textEvent("text", "delta", "hel"));
+    state = applyEvent(state, textEvent("text", "delta", "lo"));
+    expect(blocksOf(state)).toHaveLength(1);
+    expect(state.blocks[0].kind).toBe("text");
+    expect(state.blocks[0].text).toBe("hello");
+  });
+
+  it("keeps a thought apart from the answer it belongs to", () => {
+    let state = emptyLive([]);
+    state = applyEvent(state, textEvent("reasoning", "delta", "thinking"));
+    state = applyEvent(state, textEvent("text", "delta", "answer"));
+    expect(state.blocks.map((block) => block.kind)).toEqual([
+      "reasoning",
+      "text",
+    ]);
+  });
+
+  it("shows a tool call as running, then filled in", () => {
+    let state = emptyLive([]);
+    state = applyEvent(
+      state,
+      event("session.tool.input.started", { id: "c1", name: "shell" }),
+    );
+    expect(state.blocks[0].tool).toMatchObject({
+      name: "shell",
+      status: "running",
+    });
+    state = applyEvent(
+      state,
+      event("session.tool.success", {
+        id: "c1",
+        content: [{ type: "text", text: "ok" }],
+      }),
+    );
+    expect(state.blocks[0].tool).toMatchObject({
+      status: "completed",
+      output: "ok",
+    });
+  });
+
+  it("keeps a call that arrives twice as one block", () => {
+    let state = emptyLive([]);
+    const started = event("session.tool.input.started", {
+      id: "c1",
+      name: "shell",
+    });
+    state = applyEvent(applyEvent(state, started), started);
+    expect(blocksOf(state)).toHaveLength(1);
+  });
+
+  it("ignores an event it does not know, without copying the state", () => {
+    const state = emptyLive([]);
+    expect(applyEvent(state, event("session.unknown.thing", {}))).toBe(state);
+    expect(applyEvent(state, "not an event")).toBe(state);
+    expect(applyEvent(state, { type: "session.text.delta" })).toBe(state);
+  });
+
+  it("carries a streaming string input without parsing it", () => {
+    let state = emptyLive([]);
+    state = applyEvent(
+      state,
+      event("session.tool.input.started", { id: "c1", name: "shell" }),
+    );
+    state = applyEvent(
+      state,
+      event("session.tool.input.ended", { id: "c1", text: '{"command":' }),
+    );
+    expect(state.blocks[0].tool?.input).toBe('{"command":');
+  });
+
+  it("fills a call's arguments from the parsed form when it arrives", () => {
+    let state = emptyLive([]);
+    state = applyEvent(
+      state,
+      event("session.tool.input.started", { id: "c1", name: "shell" }),
+    );
+    state = applyEvent(
+      state,
+      event("session.tool.called", { id: "c1", input: { command: "ls" } }),
+    );
+    expect(state.blocks[0].tool?.input).toBe('{"command":"ls"}');
+  });
+
+  it("marks a failed call as an error and keeps what it said", () => {
+    let state = emptyLive([]);
+    state = applyEvent(
+      state,
+      event("session.tool.input.started", { id: "c1", name: "read" }),
+    );
+    state = applyEvent(
+      state,
+      event("session.tool.failed", {
+        id: "c1",
+        content: [{ type: "text", text: "no such file" }],
+      }),
+    );
+    expect(state.blocks[0].tool).toMatchObject({
+      status: "error",
+      output: "no such file",
+    });
+  });
+
+  it("tracks a permission from asked to replied", () => {
+    let state = applyEvent(
+      emptyLive([]),
+      event("permission.asked", {
+        id: "per_1",
+        action: "shell",
+        resources: ["rm -rf build"],
+        message: "delete build output",
+      }),
+    );
+    expect(state.permissions).toHaveLength(1);
+    expect(state.permissions[0]).toMatchObject({
+      action: "shell",
+      resources: ["rm -rf build"],
+    });
+    state = applyEvent(state, event("permission.replied", { requestID: "per_1" }));
+    expect(state.permissions).toHaveLength(0);
+  });
+
+  it("reads a payload the way the service sent it, as JSON text", () => {
+    const payload = JSON.stringify(
+      event("session.execution.started", { sessionID: "ses_1" }),
+    );
+    expect(applyEvent(emptyLive([]), payload).running).toBe(true);
+    expect(applyEvent(emptyLive([]), "{oops").running).toBe(false);
+  });
+
+  it("marks the turn running and then not", () => {
+    expect(
+      applyEvent(emptyLive([]), event("session.execution.started", {})).running,
+    ).toBe(true);
+    expect(
+      applyEvent(emptyLive([]), event("session.execution.succeeded", {})).running,
+    ).toBe(false);
+    expect(
+      applyEvent(emptyLive([]), event("session.execution.interrupted", {})).running,
+    ).toBe(false);
+  });
+
+  it("keeps the blocks that were already read from the store", () => {
+    const read: ConversationBlock[] = [
+      {
+        id: "msg_0:text",
+        role: "user",
+        kind: "text",
+        atMs: 1,
+        text: "earlier",
+        tool: null,
+        raw: null,
+      },
+    ];
+    const state = applyEvent(
+      emptyLive(read),
+      textEvent("text", "delta", "new reply"),
+    );
+    expect(state.blocks.map((block) => block.text)).toEqual([
+      "earlier",
+      "new reply",
+    ]);
+  });
+});
