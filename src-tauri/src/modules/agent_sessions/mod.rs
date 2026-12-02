@@ -1,6 +1,7 @@
 pub mod types;
 
 mod archive;
+pub mod chat_service;
 mod claude;
 mod claude_status;
 pub mod conversation;

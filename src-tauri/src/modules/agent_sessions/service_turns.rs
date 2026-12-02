@@ -25,11 +25,11 @@
 use std::path::PathBuf;
 
 /// Where the service records how to reach it, under the tool's state directory.
-const SERVICE_FILE: &str = ".local/state/opencode/service.json";
+pub(crate) const SERVICE_FILE: &str = ".local/state/opencode/service.json";
 
 /// The user the service's Basic authentication expects. Its own client sends this one, and the
 /// empty string and `admin` are both refused, so the value is not a guess that happened to work.
-const SERVICE_USER: &str = "opencode";
+pub(crate) const SERVICE_USER: &str = "opencode";
 
 /// The service file is a handful of fields; a larger one is not this file.
 const MAX_SERVICE_FILE_BYTES: u64 = 64 * 1024;

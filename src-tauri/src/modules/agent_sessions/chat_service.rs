@@ -1,0 +1,749 @@
+//! Sending into an opencode session through the service that already runs it.
+//!
+//! opencode keeps a service on the loopback interface to hold its sessions, and that service is the
+//! only thing allowed to write them: this app reads the store (see `conversation.rs`) and never
+//! writes it. The service's own v2 API is what this module speaks - `prompt` to send, `interrupt`
+//! to stop, the permission routes to approve, and `GET /api/event` for what happens next.
+//!
+//! Where the service is and what password opens it is already known to this app: `service_turns.rs`
+//! reads `service.json` beside the service's state and authenticates with HTTP Basic. This module
+//! reuses that, re-reading the file before every request so a service that restarted under a new
+//! password is picked up rather than failing until the app restarts.
+//!
+//! The event stream is forwarded, not interpreted: one subscription per session, and every payload
+//! whose `data.sessionID` matches goes to the frontend as a `chat://event` Tauri event. What the
+//! events mean belongs to the pane that draws them.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+
+use super::service_turns::{self, ServiceEndpoint, SERVICE_USER};
+
+/// How long a one-shot request may take. The event stream deliberately has no such bound.
+const ONESHOT_TIMEOUT: Duration = Duration::from_secs(10);
+/// An answer larger than this is not one of these endpoints' answers.
+const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+/// The first wait before reconnecting a dropped event stream; doubles up to `MAX_BACKOFF`.
+const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// A tool call waiting for a decision.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionRequest {
+    pub id: String,
+    pub action: String,
+    pub resources: Vec<String>,
+    pub message: Option<String>,
+}
+
+/// What a subscription reports to the pane.
+pub(crate) enum WatchSignal<'a> {
+    /// The stream is open (again): anything that happened while it was down has to be re-read.
+    Connected,
+    /// One event for this session, as the service sent it.
+    Event(&'a str),
+    /// The stream ended or failed; a reconnect is being scheduled.
+    Disconnected,
+}
+
+// ---------------------------------------------------------------------------
+// The service
+// ---------------------------------------------------------------------------
+
+/// Where the service is, or a sentence saying it is not running.
+fn endpoint() -> Result<ServiceEndpoint, String> {
+    let state = dirs::home_dir()
+        .map(|home| home.join(service_turns::SERVICE_FILE))
+        .ok_or("cannot locate the home directory, so the opencode service is unknown")?;
+    endpoint_at(&state)
+}
+
+fn endpoint_at(state_file: &std::path::Path) -> Result<ServiceEndpoint, String> {
+    service_turns::read_endpoint(state_file).ok_or_else(|| {
+        "opencode's service is not running; open the session in opencode first".to_string()
+    })
+}
+
+fn client(timeout: Option<Duration>) -> Result<reqwest::Client, String> {
+    // Before the client is built: reqwest here has no bundled TLS provider, so a client built
+    // without one fails and every request would read as a failure of the service.
+    crate::modules::tls::ensure_crypto_provider();
+    let mut builder = reqwest::Client::builder()
+        // Loopback only. A proxy would carry the password elsewhere, and a redirect would carry
+        // the authorization header to another origin.
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
+    builder
+        .build()
+        .map_err(|error| format!("cannot build the service client: {error}"))
+}
+
+/// One path segment, percent-encoded: ids are `[A-Za-z0-9_-]` today, but a path is not the place
+/// to find out what an id contains tomorrow.
+fn path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// Turn a non-success answer into the sentence the service wrote, so the pane can show it.
+async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response, String> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let body = response.text().await.unwrap_or_default();
+    let message = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|value| {
+            ["message", "error", "detail"]
+                .iter()
+                .find_map(|key| value.get(key).and_then(|item| item.as_str()).map(str::to_string))
+        })
+        .unwrap_or_else(|| body.trim().chars().take(200).collect());
+    if message.is_empty() {
+        Err(format!("the opencode service answered {status}"))
+    } else {
+        Err(format!("the opencode service answered {status}: {message}"))
+    }
+}
+
+async fn read_json(response: reqwest::Response) -> Result<serde_json::Value, String> {
+    let response = expect_success(response).await?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_RESPONSE_BYTES)
+    {
+        return Err("the opencode service answered more than this endpoint should".to_string());
+    }
+    let body = response
+        .text()
+        .await
+        .map_err(|error| format!("cannot read the service's answer: {error}"))?;
+    serde_json::from_str(&body).map_err(|error| format!("cannot read the service's answer: {error}"))
+}
+
+// ---------------------------------------------------------------------------
+// One-shot requests
+// ---------------------------------------------------------------------------
+
+/// Send one message into a session.
+///
+/// `steer` delivers before the agent's next model call, so a message typed while it works is not
+/// held until the whole turn ends.
+pub async fn send_prompt(
+    service: &ServiceEndpoint,
+    session_id: &str,
+    text: &str,
+) -> Result<(), String> {
+    let client = client(Some(ONESHOT_TIMEOUT))?;
+    let response = client
+        .post(format!(
+            "{}/api/session/{}/prompt",
+            service.url,
+            path_segment(session_id)
+        ))
+        .basic_auth(SERVICE_USER, Some(&service.password))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(serde_json::json!({ "text": text, "delivery": "steer" }).to_string())
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach the opencode service: {error}"))?;
+    expect_success(response).await.map(|_| ())
+}
+
+/// Stop the session's agent. `false` means nothing was running.
+pub async fn interrupt(service: &ServiceEndpoint, session_id: &str) -> Result<bool, String> {
+    let client = client(Some(ONESHOT_TIMEOUT))?;
+    let response = client
+        .post(format!(
+            "{}/api/session/{}/interrupt",
+            service.url,
+            path_segment(session_id)
+        ))
+        .basic_auth(SERVICE_USER, Some(&service.password))
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach the opencode service: {error}"))?;
+    let value = read_json(response).await?;
+    // The answer is documented as `{ interrupted }`; the API's other routes wrap theirs in `data`,
+    // so both shapes are accepted rather than guessing one and reading the other as "not running".
+    let body = value.get("data").unwrap_or(&value);
+    Ok(body
+        .get("interrupted")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false))
+}
+
+/// The permission requests this session is waiting on.
+pub async fn permissions(
+    service: &ServiceEndpoint,
+    session_id: &str,
+) -> Result<Vec<PermissionRequest>, String> {
+    let client = client(Some(ONESHOT_TIMEOUT))?;
+    let response = client
+        .get(format!(
+            "{}/api/session/{}/permission",
+            service.url,
+            path_segment(session_id)
+        ))
+        .basic_auth(SERVICE_USER, Some(&service.password))
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach the opencode service: {error}"))?;
+    let value = read_json(response).await?;
+    let items = value
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(items.iter().map(permission_from_json).collect())
+}
+
+fn permission_from_json(item: &serde_json::Value) -> PermissionRequest {
+    PermissionRequest {
+        id: item
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        action: item
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        resources: item
+            .get("resources")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        message: item
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+    }
+}
+
+/// Answer a permission request: `once`, `always` or `reject`.
+pub async fn reply_permission(
+    service: &ServiceEndpoint,
+    session_id: &str,
+    request_id: &str,
+    decision: &str,
+) -> Result<(), String> {
+    if !matches!(decision, "once" | "always" | "reject") {
+        return Err(format!("unknown permission decision: {decision}"));
+    }
+    let client = client(Some(ONESHOT_TIMEOUT))?;
+    let response = client
+        .post(format!(
+            "{}/api/session/{}/permission/{}/reply",
+            service.url,
+            path_segment(session_id),
+            path_segment(request_id)
+        ))
+        .basic_auth(SERVICE_USER, Some(&service.password))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(serde_json::json!({ "decision": decision }).to_string())
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach the opencode service: {error}"))?;
+    expect_success(response).await.map(|_| ())
+}
+
+// ---------------------------------------------------------------------------
+// The event stream
+// ---------------------------------------------------------------------------
+
+/// Split whatever has arrived into complete SSE payloads, keeping the incomplete tail in `buffer`.
+///
+/// A payload is the block between two blank lines, with its `data:` lines joined; the tail stays in
+/// the buffer because a chunk boundary lands wherever the network put it.
+pub(crate) fn take_sse_events(buffer: &mut Vec<u8>) -> Vec<String> {
+    let mut events = Vec::new();
+    while let Some((end, separator)) = find_separator(buffer) {
+        let block: Vec<u8> = buffer.drain(..end + separator).collect();
+        let text = String::from_utf8_lossy(&block[..end]);
+        let data: Vec<&str> = text
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("data:")
+                    .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
+            })
+            .collect();
+        if !data.is_empty() {
+            events.push(data.join("\n"));
+        }
+    }
+    events
+}
+
+/// Where the next blank line is, and how long it is (`\n\n` or `\r\n\r\n`).
+fn find_separator(buffer: &[u8]) -> Option<(usize, usize)> {
+    let lf = buffer.windows(2).position(|window| window == b"\n\n");
+    let crlf = buffer.windows(4).position(|window| window == b"\r\n\r\n");
+    match (lf, crlf) {
+        (Some(lf), Some(crlf)) => Some(if lf <= crlf { (lf, 2) } else { (crlf, 4) }),
+        (Some(lf), None) => Some((lf, 2)),
+        (None, Some(crlf)) => Some((crlf, 4)),
+        (None, None) => None,
+    }
+}
+
+/// The session an event belongs to, or `None` when it is not a session event.
+pub(crate) fn event_session(payload: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    value
+        .get("data")?
+        .get("sessionID")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// One connection's worth of events, reported through `sink` until the service closes the stream.
+pub(crate) async fn stream_once(
+    service: &ServiceEndpoint,
+    session_id: &str,
+    sink: &mut (dyn FnMut(WatchSignal<'_>) + Send),
+) -> Result<(), String> {
+    // No total timeout: this stream is meant to stay open for as long as the service does.
+    let client = client(None)?;
+    let response = client
+        .get(format!("{}/api/event", service.url))
+        .basic_auth(SERVICE_USER, Some(&service.password))
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach the opencode service: {error}"))?;
+    let mut response = expect_success(response).await?;
+    sink(WatchSignal::Connected);
+    let mut buffer: Vec<u8> = Vec::new();
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|error| format!("the service's event stream broke: {error}"))?;
+        let Some(chunk) = chunk else { break };
+        buffer.extend_from_slice(&chunk);
+        for payload in take_sse_events(&mut buffer) {
+            if event_session(&payload).as_deref() == Some(session_id) {
+                sink(WatchSignal::Event(&payload));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn watchers() -> &'static Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>> {
+    static WATCHERS: OnceLock<Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>> =
+        OnceLock::new();
+    WATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Start (or keep) one subscription for a session.
+fn start_watch(app: AppHandle, session_id: String) {
+    let mut registry = watchers().lock().expect("watcher registry");
+    if registry
+        .get(&session_id)
+        .is_some_and(|handle| !handle.inner().is_finished())
+    {
+        return;
+    }
+    let watched = session_id.clone();
+    let handle = tauri::async_runtime::spawn(async move {
+        let mut backoff = FIRST_BACKOFF;
+        loop {
+            let mut emit = |signal: WatchSignal<'_>| match signal {
+                WatchSignal::Event(payload) => {
+                    let _ = app.emit("chat://event", payload);
+                }
+                WatchSignal::Connected => {
+                    let _ = app.emit("chat://watch", watch_state(&watched, "connected"));
+                }
+                WatchSignal::Disconnected => {
+                    let _ = app.emit("chat://watch", watch_state(&watched, "disconnected"));
+                }
+            };
+            let outcome = match endpoint() {
+                Ok(service) => stream_once(&service, &watched, &mut emit).await,
+                Err(error) => Err(error),
+            };
+            // The pane learns that a connection failed from the signal, not from a sentence: it
+            // re-reads the newest page either way, which is what a missed event needs.
+            let _ = outcome;
+            if outcome.is_ok() {
+                // The service closed the stream on its own: reconnect at the first delay again.
+                backoff = FIRST_BACKOFF;
+            }
+            emit(WatchSignal::Disconnected);
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+    });
+    registry.insert(session_id, handle);
+}
+
+fn watch_state(session_id: &str, state: &str) -> serde_json::Value {
+    serde_json::json!({ "sessionId": session_id, "state": state })
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn chat_send(session_id: String, text: String) -> Result<(), String> {
+    let service = endpoint()?;
+    send_prompt(&service, &session_id, &text).await
+}
+
+#[tauri::command]
+pub async fn chat_interrupt(session_id: String) -> Result<bool, String> {
+    let service = endpoint()?;
+    interrupt(&service, &session_id).await
+}
+
+#[tauri::command]
+pub async fn chat_permissions(session_id: String) -> Result<Vec<PermissionRequest>, String> {
+    let service = endpoint()?;
+    permissions(&service, &session_id).await
+}
+
+#[tauri::command]
+pub async fn chat_permission_reply(
+    session_id: String,
+    request_id: String,
+    decision: String,
+) -> Result<(), String> {
+    let service = endpoint()?;
+    reply_permission(&service, &session_id, &request_id, &decision).await
+}
+
+#[tauri::command]
+pub async fn chat_watch(app: AppHandle, session_id: String) -> Result<(), String> {
+    start_watch(app, session_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn chat_unwatch(session_id: String) -> Result<(), String> {
+    let mut registry = watchers().lock().expect("watcher registry");
+    if let Some(handle) = registry.remove(&session_id) {
+        handle.abort();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// One request a fixture service received.
+    #[derive(Debug, Clone)]
+    struct Recorded {
+        method: String,
+        path: String,
+        authorization: String,
+        body: String,
+    }
+
+    struct Fixture {
+        url: String,
+        seen: Arc<Mutex<Vec<Recorded>>>,
+        server: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Fixture {
+        fn endpoint(&self) -> ServiceEndpoint {
+            ServiceEndpoint {
+                url: self.url.clone(),
+                password: "pw".to_string(),
+            }
+        }
+
+        fn requests(&self) -> Vec<Recorded> {
+            self.seen.lock().expect("seen").clone()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Some(server) = self.server.take() {
+                let _ = server.join();
+            }
+        }
+    }
+
+    /// A loopback server answering `responses` in order, recording what it was asked.
+    fn fixture_service(responses: Vec<(u16, &'static str)>) -> Fixture {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback server");
+        listener.set_nonblocking(true).expect("nonblocking accept");
+        let address = listener.local_addr().expect("server address");
+        let seen: Arc<Mutex<Vec<Recorded>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            for (status, body) in responses {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("accept test request: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).expect("blocking read");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("request timeout");
+                let request = read_request(&mut stream);
+                let text = String::from_utf8_lossy(&request).to_string();
+                // Named apart from the response body this loop is about to send.
+                let (head, request_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+                let mut lines = head.lines();
+                let start = lines.next().unwrap_or_default();
+                let mut parts = start.split(' ');
+                let method = parts.next().unwrap_or_default().to_string();
+                let path = parts.next().unwrap_or_default().to_string();
+                let authorization = lines
+                    .filter_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("authorization")
+                            .then(|| value.trim().to_string())
+                    })
+                    .next()
+                    .unwrap_or_default();
+                recorded.lock().expect("record").push(Recorded {
+                    method,
+                    path,
+                    authorization,
+                    body: request_body.to_string(),
+                });
+                use std::io::Write;
+                let response = format!(
+                    "HTTP/1.1 {status} {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    if status < 300 { "OK" } else { "Error" },
+                    body.len()
+                );
+                eprintln!("[fixture] sending: {:?}", response);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        Fixture {
+            url: format!("http://{address}"),
+            seen,
+            server: Some(server),
+        }
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        use std::io::Read;
+        let mut request = Vec::new();
+        let mut buffer = [0; 1024];
+        while request.len() < 16 * 1024 {
+            let count = match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(_) => break,
+            };
+            request.extend_from_slice(&buffer[..count]);
+            // A body is only complete once the header's length is satisfied; these requests are
+            // small, so the first read that ends the headers is taken as the whole request.
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        request
+    }
+
+    #[tokio::test]
+    async fn a_prompt_goes_to_the_sessions_prompt_route_with_basic_auth() {
+        let fixture = fixture_service(vec![(204, "")]);
+        send_prompt(&fixture.endpoint(), "ses_1", "hello")
+            .await
+            .expect("send");
+        let seen = fixture.requests();
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[0].path, "/api/session/ses_1/prompt");
+        // `opencode:pw`, base64.
+        assert_eq!(seen[0].authorization, "Basic b3BlbmNvZGU6cHc=");
+        assert!(seen[0].body.contains("\"delivery\":\"steer\""));
+        assert!(seen[0].body.contains("\"text\":\"hello\""));
+    }
+
+    #[tokio::test]
+    async fn a_refused_prompt_carries_the_services_own_sentence() {
+        let fixture = fixture_service(vec![(404, r#"{"message":"session not found"}"#)]);
+        let error = send_prompt(&fixture.endpoint(), "ses_missing", "hello")
+            .await
+            .expect_err("refused");
+        assert!(error.contains("session not found"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_permission_reply_carries_the_decision() {
+        let fixture = fixture_service(vec![(204, "")]);
+        reply_permission(&fixture.endpoint(), "ses_1", "per_1", "once")
+            .await
+            .expect("reply");
+        let seen = fixture.requests();
+        assert_eq!(seen[0].path, "/api/session/ses_1/permission/per_1/reply");
+        assert!(seen[0].body.contains("\"decision\":\"once\""));
+    }
+
+    #[tokio::test]
+    async fn a_decision_the_service_does_not_know_is_refused_before_it_is_sent() {
+        let fixture = fixture_service(vec![]);
+        let error = reply_permission(&fixture.endpoint(), "ses_1", "per_1", "maybe")
+            .await
+            .expect_err("refused");
+        assert!(error.contains("maybe"), "{error}");
+        assert!(fixture.requests().is_empty(), "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn pending_permissions_are_read_from_the_data_array() {
+        let fixture = fixture_service(vec![(
+            200,
+            r#"{"data":[{"id":"per_1","action":"shell","resources":["rm -rf build"],"message":"delete build output"}]}"#,
+        )]);
+        let requests = permissions(&fixture.endpoint(), "ses_1")
+            .await
+            .expect("permissions");
+        assert_eq!(
+            requests,
+            vec![PermissionRequest {
+                id: "per_1".to_string(),
+                action: "shell".to_string(),
+                resources: vec!["rm -rf build".to_string()],
+                message: Some("delete build output".to_string()),
+            }]
+        );
+        assert_eq!(fixture.requests()[0].path, "/api/session/ses_1/permission");
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_answers_whether_anything_was_running() {
+        for (body, expected) in [
+            (r#"{"interrupted":true}"#, true),
+            (r#"{"interrupted":false}"#, false),
+            (r#"{"data":{"interrupted":true}}"#, true),
+        ] {
+            let fixture = fixture_service(vec![(200, body)]);
+            assert_eq!(
+                interrupt(&fixture.endpoint(), "ses_1").await.expect("answer"),
+                expected,
+                "{body}"
+            );
+            assert_eq!(fixture.requests()[0].path, "/api/session/ses_1/interrupt");
+        }
+    }
+
+    #[test]
+    fn a_missing_service_file_says_so_instead_of_sending() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        // No Debug on the endpoint on purpose (it holds a password), so the failure is matched.
+        let error = match endpoint_at(&dir.path().join("service.json")) {
+            Ok(_) => panic!("a service was found with no service file"),
+            Err(error) => error,
+        };
+        assert!(error.contains("not running"), "{error}");
+    }
+
+    #[test]
+    fn sse_payloads_are_split_on_the_blank_line_and_a_half_event_waits() {
+        let mut buffer = b"data: {\"a\":1}\n\ndata: {\"b\":2}\n\ndata: {\"c\"".to_vec();
+        assert_eq!(
+            take_sse_events(&mut buffer),
+            vec!["{\"a\":1}".to_string(), "{\"b\":2}".to_string()]
+        );
+        assert_eq!(buffer, b"data: {\"c\"");
+    }
+
+    #[test]
+    fn sse_payloads_survive_crlf_and_several_data_lines() {
+        let mut buffer = b"data: {\"a\":1}\r\n\r\ndata: one\r\ndata: two\r\n\r\n".to_vec();
+        assert_eq!(
+            take_sse_events(&mut buffer),
+            vec!["{\"a\":1}".to_string(), "one\ntwo".to_string()]
+        );
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn an_event_is_routed_by_the_session_it_names() {
+        assert_eq!(
+            event_session(r#"{"data":{"sessionID":"ses_1"}}"#),
+            Some("ses_1".to_string())
+        );
+        assert_eq!(event_session(r#"{"data":{}}"#), None);
+        assert_eq!(event_session("not json"), None);
+    }
+
+    #[tokio::test]
+    async fn a_stream_forwards_only_this_sessions_events() {
+        let fixture = fixture_service(vec![(
+            200,
+            "data: {\"type\":\"session.text.delta\",\"data\":{\"sessionID\":\"ses_1\",\"text\":\"hi\"}}\n\n\
+             data: {\"type\":\"session.text.delta\",\"data\":{\"sessionID\":\"ses_other\",\"text\":\"no\"}}\n\n",
+        )]);
+        let mut signals: Vec<String> = Vec::new();
+        {
+            let mut sink = |signal: WatchSignal<'_>| match signal {
+                WatchSignal::Connected => signals.push("connected".to_string()),
+                WatchSignal::Disconnected => signals.push("disconnected".to_string()),
+                WatchSignal::Event(payload) => signals.push(payload.to_string()),
+            };
+            stream_once(&fixture.endpoint(), "ses_1", &mut sink)
+                .await
+                .expect("stream");
+        }
+        assert_eq!(signals.len(), 2, "{signals:?}");
+        assert_eq!(signals[0], "connected");
+        assert!(signals[1].contains("ses_1"));
+        assert!(!signals[1].contains("ses_other"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_event_stream_is_an_error_rather_than_an_idle_wait() {
+        let fixture = fixture_service(vec![(401, r#"{"message":"Authentication required"}"#)]);
+        let mut sink = |_signal: WatchSignal<'_>| {};
+        let error = stream_once(&fixture.endpoint(), "ses_1", &mut sink)
+            .await
+            .expect_err("refused");
+        assert!(error.contains("Authentication required"), "{error}");
+    }
+
+    #[test]
+    fn an_id_is_percent_encoded_into_the_path() {
+        assert_eq!(path_segment("ses_1"), "ses_1");
+        assert_eq!(path_segment("a/b"), "a%2Fb");
+        assert_eq!(path_segment("x y"), "x%20y");
+    }
+}

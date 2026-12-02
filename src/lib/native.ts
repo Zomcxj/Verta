@@ -964,6 +964,16 @@ export type ConversationPage = {
   nextCursor: string | null;
 };
 
+/** A tool call waiting for a decision. */
+export type PermissionRequest = {
+  id: string;
+  /** The tool or action it is about, as the service names it. */
+  action: string;
+  /** What it would touch: paths, commands, hosts. */
+  resources: string[];
+  message: string | null;
+};
+
 export const native = {
   workspaceCurrentDir: () => invoke<string>("workspace_current_dir"),
   /**
@@ -1001,6 +1011,31 @@ export const native = {
       cursor: cursor ?? null,
       limit: limit ?? null,
     }),
+  /**
+   * Send one message into an opencode session, through the service that owns it.
+   *
+   * The pane reads the store and never writes it; the service is the only writer. The call
+   * returns once the message is queued, not when the agent has finished.
+   */
+  chatSend: (sessionId: string, text: string) =>
+    invoke<void>("chat_send", { sessionId, text }),
+  /** Stop the session's agent; `false` means nothing was running. */
+  chatInterrupt: (sessionId: string) =>
+    invoke<boolean>("chat_interrupt", { sessionId }),
+  /** The permission requests this session is waiting on right now. */
+  chatPermissions: (sessionId: string) =>
+    invoke<PermissionRequest[]>("chat_permissions", { sessionId }),
+  chatPermissionReply: (
+    sessionId: string,
+    requestId: string,
+    decision: "once" | "always" | "reject",
+  ) => invoke<void>("chat_permission_reply", { sessionId, requestId, decision }),
+  /**
+   * Follow one session's events. Payloads arrive as the `chat://event` Tauri event and the
+   * connection state as `chat://watch`; one subscription per session.
+   */
+  chatWatch: (sessionId: string) => invoke<void>("chat_watch", { sessionId }),
+  chatUnwatch: (sessionId: string) => invoke<void>("chat_unwatch", { sessionId }),
   readFile: (path: string) =>
     invoke<ReadResult>("fs_read_file", {
       path,
