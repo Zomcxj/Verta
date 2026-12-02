@@ -647,6 +647,7 @@ pub fn run() {
             open_usage_window,
             agent_sessions::agent_sessions_running,
             agent_sessions::agent_sessions_list,
+            agent_sessions::conversation::agent_conversation,
             agent_sessions::agent_sessions_delete,
             agent_sessions::agent_usage_events,
             agent_versions::agent_versions_check,
