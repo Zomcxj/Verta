@@ -960,8 +960,8 @@ export type ConversationPage = {
   blocks: ConversationBlock[];
   /** Whether there is an older page behind this one. */
   hasMore: boolean;
-  /** Where the next older page starts; `null` when this page reached the beginning. */
-  nextBeforeMs: number | null;
+  /** Where the next older page starts, in a form only the reader that produced it understands. */
+  nextCursor: string | null;
 };
 
 export const native = {
@@ -984,20 +984,21 @@ export const native = {
   /**
    * One page of a stored session's transcript, oldest first.
    *
-   * Read-only: the store is opened read-only and a transcript file is only read. `beforeMs`
-   * pages backwards through the session; without it the newest page comes back, which is what
-   * the pane paints first.
+   * Read-only: the store is opened read-only and a transcript file is only read. A page is a run
+   * of whole messages, so `limit` counts messages and the blocks can outnumber it. `cursor` pages
+   * backwards through the session; without it the newest page comes back, which is what the pane
+   * paints first.
    */
   agentConversation: (
     tool: ChatTool,
     sessionId: string,
-    beforeMs?: number | null,
+    cursor?: string | null,
     limit?: number,
   ) =>
     invoke<ConversationPage>("agent_conversation", {
       tool,
       sessionId,
-      beforeMs: beforeMs ?? null,
+      cursor: cursor ?? null,
       limit: limit ?? null,
     }),
   readFile: (path: string) =>

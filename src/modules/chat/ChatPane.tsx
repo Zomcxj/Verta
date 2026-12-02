@@ -13,8 +13,8 @@ import { BlockView } from "./BlockView";
 import { Composer } from "./Composer";
 import { mergeOlder, shouldStickToBottom } from "./lib/paging";
 
-/** How many blocks one read brings back. */
-const PAGE = 200;
+/** How many messages one read brings back. A message expands fully, so the blocks can outnumber it. */
+const PAGE = 60;
 /** How close to the top counts as asking for the page above. */
 const LOAD_MORE_PX = 64;
 /** A first guess per block, replaced by the real height as soon as it is drawn. */
@@ -45,7 +45,7 @@ export function ChatPane({ tab, visible }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [blocks, setBlocks] = useState<ConversationBlock[]>([]);
   const [hasMore, setHasMore] = useState(false);
-  const [nextBeforeMs, setNextBeforeMs] = useState<number | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reading, setReading] = useState(true);
   /** One read at a time: a scroll gesture is one request, not one per frame. */
@@ -78,7 +78,7 @@ export function ChatPane({ tab, visible }: Props) {
         if (cancelled) return;
         setBlocks(page.blocks);
         setHasMore(page.hasMore);
-        setNextBeforeMs(page.nextBeforeMs);
+        setNextCursor(page.nextCursor);
         setError(null);
       })
       .catch((failure: unknown) => {
@@ -97,7 +97,7 @@ export function ChatPane({ tab, visible }: Props) {
   }, [visible, tab.tool, tab.sessionId]);
 
   const loadOlder = useCallback(() => {
-    if (inFlight.current || !hasMore || nextBeforeMs === null) return;
+    if (inFlight.current || !hasMore || nextCursor === null) return;
     const el = scrollRef.current;
     const first = virtualizer.getVirtualItems()[0];
     anchor.current =
@@ -109,11 +109,11 @@ export function ChatPane({ tab, visible }: Props) {
         : null;
     inFlight.current = true;
     void native
-      .agentConversation(tab.tool, tab.sessionId, nextBeforeMs, PAGE)
+      .agentConversation(tab.tool, tab.sessionId, nextCursor, PAGE)
       .then((page) => {
         setBlocks((current) => mergeOlder(current, page.blocks));
         setHasMore(page.hasMore);
-        setNextBeforeMs(page.nextBeforeMs);
+        setNextCursor(page.nextCursor);
       })
       .catch(() => {
         // A page that could not be read leaves what is on screen alone; the reader is still
@@ -123,7 +123,7 @@ export function ChatPane({ tab, visible }: Props) {
       .finally(() => {
         inFlight.current = false;
       });
-  }, [blocks, hasMore, nextBeforeMs, tab.tool, tab.sessionId, virtualizer]);
+  }, [blocks, hasMore, nextCursor, tab.tool, tab.sessionId, virtualizer]);
 
   const onScroll = useCallback(() => {
     const el = scrollRef.current;

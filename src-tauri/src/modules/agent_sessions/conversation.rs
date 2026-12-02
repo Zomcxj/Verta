@@ -1,9 +1,18 @@
 //! One session's transcript, normalized across the tools that keep one.
 //!
-//! opencode keeps messages in two tables of a SQLite store and claude keeps them as JSONL lines;
-//! the chat pane renders neither, it renders [`Block`]s. Every read here is read-only and
-//! page-sized: a real opencode session carries thousands of parts in a 585 MB store, and a real
-//! claude transcript is 29 MB, so nothing loads a whole store or a whole file.
+//! opencode keeps messages in a SQLite store and claude keeps them as JSONL lines; the chat pane
+//! renders neither, it renders [`Block`]s. Every read here is read-only and page-sized: a real
+//! opencode session carries thousands of messages in a 585 MB store, and a real claude transcript
+//! is 29 MB, so nothing loads a whole store or a whole file.
+//!
+//! opencode has two models and both are still in the store. `session_message` / `session_part` is
+//! what it writes today; `message` / `part` is the older one, and **v2 holds a migrated copy of it**
+//! (on this machine 4,077 of 4,422 v1 messages exist in both). So v2 is authoritative and v1 is
+//! read only for the messages v2 does not have - a union would show that history twice.
+//!
+//! Assistant content in v2 has two shapes as well, split by message: either inline in
+//! `session_message.data.content` (35,035 of 39,757 rows on this machine) or as `session_part`
+//! rows (4,669 messages). No message uses both, and both are read.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -16,13 +25,18 @@ use serde_json::Value;
 /// put an unbounded string into the pane.
 const MAX_RAW_BYTES: usize = 4096;
 
+/// The default page, in messages. A message expands fully, so the blocks a page returns can be
+/// several times this.
+const DEFAULT_PAGE: u32 = 60;
+const MAX_PAGE: u32 = 200;
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Block {
     pub id: String,
     /// "user" | "assistant" | "tool"
     pub role: String,
-    /// "text" | "reasoning" | "tool" | "file" | "unknown"
+    /// "text" | "reasoning" | "tool" | "file" | "patch" | "unknown"
     pub kind: String,
     pub at_ms: i64,
     pub text: Option<String>,
@@ -45,99 +59,358 @@ pub struct ToolBlock {
 pub struct ConversationPage {
     pub blocks: Vec<Block>,
     pub has_more: bool,
-    /// Where the next older page starts. `None` when this page reached the beginning.
-    pub next_before_ms: Option<i64>,
+    /// Where the next older page starts, in a form only the reader that produced it understands.
+    /// `None` when this page reached the beginning.
+    pub next_cursor: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// opencode
+// ---------------------------------------------------------------------------
+
+/// One message, from whichever model holds it, before its content is expanded.
+struct MessageHead {
+    id: String,
+    at_ms: i64,
+    body: MessageBody,
+}
+
+enum MessageBody {
+    /// A `session_message` row: its `type` is the role, and its `data` may hold the content.
+    V2 { kind: String, data: String },
+    /// A `message` row: the role is in its data, and its content is in the `part` table.
+    V1 { role: String },
 }
 
 /// One page of an opencode session, oldest first, plus where the next older page starts.
 ///
-/// Only `part` rows are read; the role comes from the `message` row the part belongs to, cached
-/// per page because a message owns several parts.
+/// The page is a run of **messages**, each expanded completely: every block of one message shares
+/// its timestamp, so a page cut by time alone would drop the rest of the message it cut through.
 pub fn opencode_page(
     store: &Path,
     session_id: &str,
-    before_ms: Option<i64>,
+    cursor: Option<&str>,
     limit: u32,
 ) -> Result<ConversationPage, String> {
     let conn = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| format!("cannot open the opencode store: {error}"))?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, message_id, time_created, data FROM part
-             WHERE session_id = ?1 AND (?2 IS NULL OR time_created < ?2)
-             ORDER BY time_created DESC, id DESC
-             LIMIT ?3",
-        )
-        .map_err(|error| format!("cannot read the opencode store: {error}"))?;
-    let rows: Vec<(String, String, i64, String)> = stmt
-        .query_map(
-            rusqlite::params![session_id, before_ms, i64::from(limit)],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .map_err(|error| format!("cannot read the opencode store: {error}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("cannot read the opencode store: {error}"))?;
+    let (before_ms, before_id) = split_cursor(cursor);
+    let has_v2 = table_exists(&conn, "session_message");
+    let has_v2_parts = table_exists(&conn, "session_part");
+    // One more than the page, so "is there an older one" is answered by the query rather than
+    // guessed from a full page.
+    let want = i64::from(limit) + 1;
 
-    let has_more = rows.len() as u32 == limit;
-    let next_before_ms = rows.last().map(|row| row.2);
-    let mut roles: HashMap<String, String> = HashMap::new();
-    let mut blocks = Vec::with_capacity(rows.len());
-    // The query walks backwards so the newest page is the cheap one; the pane reads forwards.
-    for (id, message_id, at_ms, data) in rows.into_iter().rev() {
-        let Ok(part) = serde_json::from_str::<Value>(&data) else {
-            continue;
-        };
-        if let Some(block) = opencode_block(&conn, &mut roles, &id, &message_id, at_ms, &part, &data)
-        {
-            blocks.push(block);
-        }
+    let mut heads = v2_heads(&conn, session_id, before_ms, before_id.as_deref(), want, has_v2)?;
+    heads.extend(v1_heads(
+        &conn,
+        session_id,
+        before_ms,
+        before_id.as_deref(),
+        want,
+        has_v2,
+    )?);
+    heads.sort_by(|left, right| {
+        right
+            .at_ms
+            .cmp(&left.at_ms)
+            .then_with(|| right.id.cmp(&left.id))
+    });
+
+    let has_more = heads.len() as i64 > i64::from(limit);
+    heads.truncate(limit as usize);
+    let next_cursor = heads
+        .last()
+        .map(|head| join_cursor(head.at_ms, &head.id));
+    heads.reverse();
+
+    let mut blocks = Vec::new();
+    for head in &heads {
+        expand(&conn, head, has_v2_parts, &mut blocks)?;
     }
     Ok(ConversationPage {
         blocks,
         has_more,
-        next_before_ms,
+        next_cursor,
     })
 }
 
-fn message_role(
-    conn: &Connection,
-    roles: &mut HashMap<String, String>,
-    message_id: &str,
-) -> String {
-    if let Some(role) = roles.get(message_id) {
-        return role.clone();
+fn table_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [name],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count > 0)
+    .unwrap_or(false)
+}
+
+/// The cursor an opencode page hands back: `"{time_created}:{message_id}"`.
+fn join_cursor(at_ms: i64, id: &str) -> String {
+    format!("{at_ms}:{id}")
+}
+
+/// The boundary a cursor names, or "the newest page" when there is none to read.
+fn split_cursor(cursor: Option<&str>) -> (Option<i64>, Option<String>) {
+    let Some(text) = cursor else {
+        return (None, None);
+    };
+    let Some((at, id)) = text.split_once(':') else {
+        return (None, None);
+    };
+    match at.parse::<i64>() {
+        Ok(at_ms) if !id.is_empty() => (Some(at_ms), Some(id.to_string())),
+        _ => (None, None),
     }
-    let role = conn
-        .query_row("SELECT data FROM message WHERE id = ?1", [message_id], |row| {
-            row.get::<_, String>(0)
-        })
+}
+
+fn v2_heads(
+    conn: &Connection,
+    session_id: &str,
+    before_ms: Option<i64>,
+    before_id: Option<&str>,
+    want: i64,
+    has_v2: bool,
+) -> Result<Vec<MessageHead>, String> {
+    if !has_v2 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, time_created, type, data FROM session_message
+             WHERE session_id = ?1 AND (?2 IS NULL OR (time_created, id) < (?2, ?3))
+             ORDER BY time_created DESC, id DESC
+             LIMIT ?4",
+        )
+        .map_err(|error| format!("cannot read the opencode store: {error}"))?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![session_id, before_ms, before_id, want],
+            |row| {
+                Ok(MessageHead {
+                    id: row.get(0)?,
+                    at_ms: row.get(1)?,
+                    body: MessageBody::V2 {
+                        kind: row.get(2)?,
+                        data: row.get(3)?,
+                    },
+                })
+            },
+        )
+        .map_err(|error| format!("cannot read the opencode store: {error}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("cannot read the opencode store: {error}"))
+}
+
+/// The messages the newer model does not hold.
+///
+/// `NOT EXISTS` is what keeps the migration from doubling the transcript; a store with no v2 table
+/// has nothing to exclude.
+fn v1_heads(
+    conn: &Connection,
+    session_id: &str,
+    before_ms: Option<i64>,
+    before_id: Option<&str>,
+    want: i64,
+    has_v2: bool,
+) -> Result<Vec<MessageHead>, String> {
+    let sql = if has_v2 {
+        "SELECT m.id, m.time_created, m.data FROM message m
+         WHERE m.session_id = ?1
+           AND NOT EXISTS (SELECT 1 FROM session_message s WHERE s.id = m.id)
+           AND (?2 IS NULL OR (m.time_created, m.id) < (?2, ?3))
+         ORDER BY m.time_created DESC, m.id DESC
+         LIMIT ?4"
+    } else {
+        "SELECT m.id, m.time_created, m.data FROM message m
+         WHERE m.session_id = ?1 AND (?2 IS NULL OR (m.time_created, m.id) < (?2, ?3))
+         ORDER BY m.time_created DESC, m.id DESC
+         LIMIT ?4"
+    };
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|error| format!("cannot read the opencode store: {error}"))?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![session_id, before_ms, before_id, want],
+            |row| {
+                let data: String = row.get(2)?;
+                Ok(MessageHead {
+                    id: row.get(0)?,
+                    at_ms: row.get(1)?,
+                    body: MessageBody::V1 {
+                        role: role_of(&data),
+                    },
+                })
+            },
+        )
+        .map_err(|error| format!("cannot read the opencode store: {error}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("cannot read the opencode store: {error}"))
+}
+
+fn role_of(message_data: &str) -> String {
+    serde_json::from_str::<Value>(message_data)
         .ok()
-        .and_then(|data| serde_json::from_str::<Value>(&data).ok())
         .and_then(|value| {
             value
                 .get("role")
                 .and_then(Value::as_str)
                 .map(str::to_string)
         })
-        .unwrap_or_else(|| "assistant".to_string());
-    roles.insert(message_id.to_string(), role.clone());
-    role
+        .unwrap_or_else(|| "assistant".to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn opencode_block(
+fn expand(
     conn: &Connection,
-    roles: &mut HashMap<String, String>,
-    id: &str,
-    message_id: &str,
-    at_ms: i64,
-    part: &Value,
+    head: &MessageHead,
+    has_v2_parts: bool,
+    out: &mut Vec<Block>,
+) -> Result<(), String> {
+    match &head.body {
+        MessageBody::V1 { role } => expand_v1(conn, head, role, out),
+        MessageBody::V2 { kind, data } => {
+            expand_v2(conn, head, kind, data, has_v2_parts, out);
+            Ok(())
+        }
+    }
+}
+
+fn expand_v1(
+    conn: &Connection,
+    head: &MessageHead,
+    role: &str,
+    out: &mut Vec<Block>,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, time_created, data FROM part
+             WHERE message_id = ?1 ORDER BY time_created, id",
+        )
+        .map_err(|error| format!("cannot read the opencode store: {error}"))?;
+    let rows = stmt
+        .query_map([&head.id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|error| format!("cannot read the opencode store: {error}"))?;
+    for row in rows {
+        let (id, at_ms, data) = row.map_err(|error| format!("cannot read the opencode store: {error}"))?;
+        let Ok(part) = serde_json::from_str::<Value>(&data) else {
+            continue;
+        };
+        if let Some(block) = item_block(&id, role, at_ms, &part, &data) {
+            out.push(block);
+        }
+    }
+    Ok(())
+}
+
+fn expand_v2(
+    conn: &Connection,
+    head: &MessageHead,
+    kind: &str,
     data: &str,
-) -> Option<Block> {
-    let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
-    let mut plain = |kind: &str, text: Option<String>| Block {
+    has_v2_parts: bool,
+    out: &mut Vec<Block>,
+) {
+    let Ok(value) = serde_json::from_str::<Value>(data) else {
+        return;
+    };
+    match kind {
+        // The user's own words, and the files they attached. An attachment is a data URL of
+        // unbounded size, so only what the file is gets through.
+        "user" => {
+            let text = value.get("text").and_then(Value::as_str).unwrap_or("");
+            if !text.is_empty() {
+                out.push(Block {
+                    id: format!("{}:text", head.id),
+                    role: "user".to_string(),
+                    kind: "text".to_string(),
+                    at_ms: head.at_ms,
+                    text: Some(text.to_string()),
+                    tool: None,
+                    raw: None,
+                });
+            }
+            if let Some(files) = value.get("files").and_then(Value::as_array) {
+                for (index, file) in files.iter().enumerate() {
+                    out.push(Block {
+                        id: format!("{}:file:{index}", head.id),
+                        role: "user".to_string(),
+                        kind: "file".to_string(),
+                        at_ms: head.at_ms,
+                        text: Some(file_label(file)),
+                        tool: None,
+                        raw: None,
+                    });
+                }
+            }
+        }
+        "assistant" => {
+            let content = value.get("content").and_then(Value::as_array);
+            if let Some(items) = content.filter(|items| !items.is_empty()) {
+                for (index, item) in items.iter().enumerate() {
+                    let id = format!("{}:content:{index}", head.id);
+                    let raw = item.to_string();
+                    if let Some(block) = item_block(&id, "assistant", head.at_ms, item, &raw) {
+                        out.push(block);
+                    }
+                }
+                return;
+            }
+            if has_v2_parts {
+                expand_v2_parts(conn, head, out);
+            }
+        }
+        // Bookkeeping and the tool's own notes, not the conversation.
+        "idle" | "system" | "compaction" | "synthetic" | "model-switched" | "location-switched"
+        | "agent-switched" | "skill" | "shell" => {}
+        _ => out.push(Block {
+            id: format!("{}:unknown", head.id),
+            role: kind.to_string(),
+            kind: "unknown".to_string(),
+            at_ms: head.at_ms,
+            text: None,
+            tool: None,
+            raw: Some(truncate(data)),
+        }),
+    }
+}
+
+/// The parts of a message that keeps them in the other table.
+fn expand_v2_parts(conn: &Connection, head: &MessageHead, out: &mut Vec<Block>) {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT ordinal, data FROM session_part WHERE message_id = ?1 ORDER BY ordinal",
+    ) else {
+        return;
+    };
+    let Ok(rows) = stmt.query_map([&head.id], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    }) else {
+        return;
+    };
+    for row in rows.flatten() {
+        let (ordinal, data) = row;
+        let Ok(part) = serde_json::from_str::<Value>(&data) else {
+            continue;
+        };
+        let id = format!("{}:part:{ordinal}", head.id);
+        if let Some(block) = item_block(&id, "assistant", head.at_ms, &part, &data) {
+            out.push(block);
+        }
+    }
+}
+
+/// One piece of content, from either model's shape: both are `{ type, ... }`.
+fn item_block(id: &str, role: &str, at_ms: i64, item: &Value, raw: &str) -> Option<Block> {
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+    let plain = |kind: &str, role: &str, text: Option<String>| Block {
         id: id.to_string(),
-        role: message_role(conn, roles, message_id),
+        role: role.to_string(),
         kind: kind.to_string(),
         at_ms,
         text,
@@ -147,67 +420,123 @@ fn opencode_block(
     Some(match kind {
         // Bookkeeping, not content: turn boundaries and the token counts they carry.
         "step-start" | "step-finish" | "compaction" => return None,
-        "text" => plain("text", part.get("text").and_then(Value::as_str).map(str::to_string)),
+        "text" => plain(
+            "text",
+            role,
+            item.get("text").and_then(Value::as_str).map(str::to_string),
+        ),
         "reasoning" => plain(
             "reasoning",
-            part.get("text").and_then(Value::as_str).map(str::to_string),
+            role,
+            item.get("text").and_then(Value::as_str).map(str::to_string),
         ),
-        "tool" => {
-            let state = part.get("state").cloned().unwrap_or(Value::Null);
-            Block {
-                id: id.to_string(),
-                role: "tool".to_string(),
-                kind: "tool".to_string(),
-                at_ms,
-                text: None,
-                tool: Some(ToolBlock {
-                    name: part
-                        .get("tool")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool")
-                        .to_string(),
-                    status: state
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    input: state.get("input").map(|input| input.to_string()),
-                    output: state
-                        .get("output")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                }),
-                raw: None,
-            }
-        }
-        // The payload is a data URL of unbounded size; only what the file is gets through.
-        "file" => plain(
-            "file",
-            Some(
-                match (
-                    part.get("filename").and_then(Value::as_str),
-                    part.get("mime").and_then(Value::as_str),
-                ) {
-                    (Some(name), Some(mime)) => format!("{name} ({mime})"),
-                    (Some(name), None) => name.to_string(),
-                    _ => "file".to_string(),
-                },
-            ),
-        ),
-        // The record of a file change. It carries the file names and a hash, never the diff:
-        // the change itself is in the `tool` part that made it, so this says only what moved.
-        "patch" => plain("patch", Some(patch_files(part))),
+        "tool" => tool_block(id, at_ms, item),
+        "file" => plain("file", role, Some(file_label(item))),
+        // The record of a file change. It carries the file names and a hash, never the diff: the
+        // change itself is in the `tool` part that made it, so this says only what moved.
+        "patch" => plain("patch", role, Some(patch_files(item))),
         _ => Block {
             id: id.to_string(),
-            role: message_role(conn, roles, message_id),
+            role: role.to_string(),
             kind: "unknown".to_string(),
             at_ms,
             text: None,
             tool: None,
-            raw: Some(truncate(data)),
+            raw: Some(truncate(raw)),
         },
     })
 }
+
+fn tool_block(id: &str, at_ms: i64, item: &Value) -> Block {
+    let state = item.get("state").cloned().unwrap_or(Value::Null);
+    Block {
+        id: id.to_string(),
+        role: "tool".to_string(),
+        kind: "tool".to_string(),
+        at_ms,
+        text: None,
+        tool: Some(ToolBlock {
+            name: item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string(),
+            status: state
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            input: tool_input(state.get("input")),
+            output: tool_output(&state),
+        }),
+        raw: None,
+    }
+}
+
+/// A call's arguments as text: an object serialised, or the raw string a streaming call carries
+/// before its JSON has finished arriving.
+fn tool_input(input: Option<&Value>) -> Option<String> {
+    match input {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(other) => Some(other.to_string()),
+    }
+}
+
+/// A call's answer: v2 keeps it as content blocks, v1 as a string, and a failure as an error.
+fn tool_output(state: &Value) -> Option<String> {
+    if let Some(items) = state.get("content").and_then(Value::as_array) {
+        let text = items
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    if let Some(text) = state.get("output").and_then(Value::as_str) {
+        return Some(text.to_string());
+    }
+    state.get("error").map(|error| {
+        error
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| error.to_string())
+    })
+}
+
+/// What a file is, from either model's attachment shape. The payload is never included.
+fn file_label(file: &Value) -> String {
+    match (
+        file.get("name").or_else(|| file.get("filename")).and_then(Value::as_str),
+        file.get("mime").and_then(Value::as_str),
+    ) {
+        (Some(name), Some(mime)) => format!("{name} ({mime})"),
+        (Some(name), None) => name.to_string(),
+        (None, Some(mime)) => format!("file ({mime})"),
+        (None, None) => "file".to_string(),
+    }
+}
+
+/// The files a `patch` part names, as one line.
+fn patch_files(part: &Value) -> String {
+    let files: Vec<&str> = part
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    match files.as_slice() {
+        [] => "patch".to_string(),
+        [only] => (*only).to_string(),
+        many => truncate(&many.join(", ")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// claude
+// ---------------------------------------------------------------------------
 
 /// One page of a claude session, oldest first.
 ///
@@ -218,9 +547,11 @@ fn opencode_block(
 pub fn claude_page(
     store_root: &Path,
     session_id: &str,
-    before_ms: Option<i64>,
+    cursor: Option<&str>,
     limit: u32,
 ) -> Result<ConversationPage, String> {
+    // claude's cursor is the timestamp of the oldest block on the page.
+    let before_ms = cursor.and_then(|text| text.parse::<i64>().ok());
     let path = claude_transcript(store_root, session_id)
         .ok_or_else(|| format!("no transcript for session {session_id}"))?;
     let length = std::fs::metadata(&path)
@@ -245,11 +576,11 @@ pub fn claude_page(
         }
         let blocks = claude_blocks(&lines, before_ms, limit);
         if blocks.len() as u32 >= limit || start == 0 {
-            let next_before_ms = blocks.first().map(|block| block.at_ms);
+            let next_cursor = blocks.first().map(|block| block.at_ms.to_string());
             return Ok(ConversationPage {
                 blocks,
                 has_more: start > 0,
-                next_before_ms,
+                next_cursor,
             });
         }
         window = window.saturating_mul(4);
@@ -280,6 +611,9 @@ fn claude_transcript(store_root: &Path, session_id: &str) -> Option<std::path::P
 ///
 /// Lines are walked newest first because a tool's result arrives on a line of its own, after the
 /// call it answers; remembering the results on the way back lets each call be given its own.
+///
+/// A line is taken whole: cutting one in half would lose the rest of it, since the next page asks
+/// for lines strictly older than the boundary.
 fn claude_blocks(lines: &[&str], before_ms: Option<i64>, limit: u32) -> Vec<Block> {
     let mut results: HashMap<String, (String, String)> = HashMap::new();
     let mut blocks: Vec<Block> = Vec::new();
@@ -331,7 +665,6 @@ fn claude_blocks(lines: &[&str], before_ms: Option<i64>, limit: u32) -> Vec<Bloc
             break;
         }
     }
-    blocks.truncate(limit as usize);
     blocks.reverse();
     blocks
 }
@@ -343,11 +676,13 @@ fn claude_line_blocks(
     content: Option<&Value>,
     results: &HashMap<String, (String, String)>,
 ) -> Vec<Block> {
+    // A line without a uuid still needs an identity of its own: every block of a line is built
+    // from this prefix, and a fixed one made two lines' blocks share ids.
     let id_base = value
         .get("uuid")
         .and_then(Value::as_str)
-        .unwrap_or("line")
-        .to_string();
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("line-{at_ms}"));
     let mut out = Vec::new();
     let mut push = |kind: &str, role: &str, text: Option<String>, tool: Option<ToolBlock>, raw: Option<String>, index: usize| {
         out.push(Block {
@@ -426,23 +761,6 @@ fn tool_result_text(item: &Value) -> String {
     }
 }
 
-/// The files a `patch` part names, as one line.
-///
-/// The part itself is `{ hash, files: [path] }` and holds no diff - the change is in the `tool`
-/// part that made it - so this is what the pane can honestly show for it.
-fn patch_files(part: &Value) -> String {
-    let files: Vec<&str> = part
-        .get("files")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    match files.as_slice() {
-        [] => "patch".to_string(),
-        [only] => (*only).to_string(),
-        many => truncate(&many.join(", ")),
-    }
-}
-
 fn truncate(text: &str) -> String {
     if text.len() <= MAX_RAW_BYTES {
         return text.to_string();
@@ -461,17 +779,17 @@ fn truncate(text: &str) -> String {
 pub async fn agent_conversation(
     tool: String,
     session_id: String,
-    before_ms: Option<i64>,
+    cursor: Option<String>,
     limit: Option<u32>,
 ) -> Result<ConversationPage, String> {
-    let limit = limit.unwrap_or(200).clamp(1, 500);
+    let limit = limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     match tool.as_str() {
         "opencode" => {
             let store = super::opencode::default_db_path().ok_or(
                 "cannot locate the home directory, so the opencode store is unknown",
             )?;
             crate::modules::fs::blocking(move || {
-                opencode_page(&store, &session_id, before_ms, limit)
+                opencode_page(&store, &session_id, cursor.as_deref(), limit)
             })
             .await
         }
@@ -480,7 +798,7 @@ pub async fn agent_conversation(
                 .map(|home| home.join(".claude"))
                 .ok_or("cannot locate the home directory, so the claude store is unknown")?;
             crate::modules::fs::blocking(move || {
-                claude_page(&root, &session_id, before_ms, limit)
+                claude_page(&root, &session_id, cursor.as_deref(), limit)
             })
             .await
         }
@@ -492,98 +810,390 @@ pub async fn agent_conversation(
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    /// A store with the two tables opencode writes and the six parts the tests need.
-    fn fixture_store() -> (tempfile::TempDir, PathBuf) {
+
+    const V1_TABLES: &str = "
+        CREATE TABLE message (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT
+        );
+        CREATE TABLE part (
+            id TEXT PRIMARY KEY,
+            message_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT
+        );";
+
+    const V2_TABLES: &str = "
+        CREATE TABLE session_message (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            type TEXT NOT NULL,
+            seq INTEGER,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT
+        );
+        CREATE TABLE session_part (
+            message_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            call_id TEXT,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT
+        );";
+
+    fn empty_store() -> (tempfile::TempDir, PathBuf, Connection) {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("opencode.db");
         let conn = Connection::open(&path).expect("open");
-        conn.execute_batch(
-            "CREATE TABLE message (
-                id TEXT PRIMARY KEY,
-                session_id TEXT NOT NULL,
-                time_created INTEGER NOT NULL,
-                time_updated INTEGER NOT NULL,
-                data TEXT
-            );
-            CREATE TABLE part (
-                id TEXT PRIMARY KEY,
-                message_id TEXT NOT NULL,
-                session_id TEXT NOT NULL,
-                time_created INTEGER NOT NULL,
-                time_updated INTEGER NOT NULL,
-                data TEXT
-            );",
+        (dir, path, conn)
+    }
+
+    fn v1_message(conn: &Connection, id: &str, session: &str, role: &str, at: i64) {
+        conn.execute(
+            "INSERT INTO message (id, session_id, time_created, time_updated, data)
+             VALUES (?1, ?2, ?3, ?3, ?4)",
+            rusqlite::params![
+                id,
+                session,
+                at,
+                format!("{{\"role\":\"{role}\",\"time\":{{\"created\":{at}}}}}")
+            ],
         )
-        .expect("create tables");
+        .expect("insert message");
+    }
 
-        let message = |id: &str, role: &str, at: i64| {
-            conn.execute(
-                "INSERT INTO message (id, session_id, time_created, time_updated, data)
-                 VALUES (?1, 'ses_1', ?2, ?2, ?3)",
-                rusqlite::params![
-                    id,
-                    at,
-                    format!("{{\"role\":\"{role}\",\"time\":{{\"created\":{at}}}}}")
-                ],
-            )
-            .expect("insert message");
-        };
-        message("m1", "user", 1000);
-        message("m2", "assistant", 2000);
+    fn v1_part(conn: &Connection, id: &str, message: &str, session: &str, at: i64, data: &str) {
+        conn.execute(
+            "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+            rusqlite::params![id, message, session, at, data],
+        )
+        .expect("insert part");
+    }
 
-        let part = |id: &str, message_id: &str, at: i64, data: String| {
-            conn.execute(
-                "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
-                 VALUES (?1, ?2, 'ses_1', ?3, ?3, ?4)",
-                rusqlite::params![id, message_id, at, data],
-            )
-            .expect("insert part");
-        };
-        part("p0", "m1", 1000, r#"{"type":"step-start"}"#.to_string());
-        part("p1", "m1", 1001, r#"{"type":"text","text":"hello"}"#.to_string());
-        part(
+    fn v2_message(conn: &Connection, id: &str, session: &str, kind: &str, at: i64, data: &str) {
+        conn.execute(
+            "INSERT INTO session_message
+                (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES (?1, ?2, ?3, 0, ?4, ?4, ?5)",
+            rusqlite::params![id, session, kind, at, data],
+        )
+        .expect("insert session message");
+    }
+
+    fn v2_part(
+        conn: &Connection,
+        message: &str,
+        session: &str,
+        ordinal: i64,
+        kind: &str,
+        at: i64,
+        data: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO session_part
+                (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?5, ?6)",
+            rusqlite::params![message, session, ordinal, kind, at, data],
+        )
+        .expect("insert session part");
+    }
+
+    /// A store holding only the older model: the reader must work with no v2 table at all.
+    fn v1_fixture() -> (tempfile::TempDir, PathBuf) {
+        let (dir, path, conn) = empty_store();
+        conn.execute_batch(V1_TABLES).expect("tables");
+        v1_message(&conn, "m1", "ses_1", "user", 1000);
+        v1_message(&conn, "m2", "ses_1", "assistant", 2000);
+        v1_part(&conn, "p0", "m1", "ses_1", 1000, r#"{"type":"step-start"}"#);
+        v1_part(&conn, "p1", "m1", "ses_1", 1001, r#"{"type":"text","text":"hello"}"#);
+        v1_part(
+            &conn,
             "p2",
             "m2",
+            "ses_1",
             2000,
-            r#"{"type":"tool","tool":"edit","callID":"c1","state":{"status":"completed","input":{"filePath":"a.rs"},"output":"done"}}"#
-                .to_string(),
+            r#"{"type":"tool","tool":"edit","callID":"c1","state":{"status":"completed","input":{"filePath":"a.rs"},"output":"done"}}"#,
         );
-        // Four megabytes of payload: it must never reach a block.
-        part(
+        v1_part(
+            &conn,
             "p3",
             "m2",
+            "ses_1",
             2001,
-            format!(
+            &format!(
                 r#"{{"type":"file","mime":"image/png","filename":"shot.png","url":"data:image/png;base64,{}"}}"#,
                 "A".repeat(4 * 1024 * 1024)
             ),
         );
-        part(
+        v1_part(
+            &conn,
             "p4",
             "m2",
+            "ses_1",
             2002,
-            r#"{"type":"weird-new-type","payload":"future"}"#.to_string(),
+            r#"{"type":"weird-new-type","payload":"future"}"#,
         );
-        part(
+        v1_part(
+            &conn,
             "p5",
             "m2",
+            "ses_1",
             2003,
-            r#"{"type":"step-finish","tokens":{"total":10}}"#.to_string(),
+            r#"{"type":"step-finish","tokens":{"total":10}}"#,
         );
-        part(
+        v1_part(
+            &conn,
             "p6",
             "m2",
+            "ses_1",
             2004,
-            r#"{"type":"patch","hash":"fc41c022","files":["D:/work/a.rs","D:/work/b.rs"]}"#
-                .to_string(),
+            r#"{"type":"patch","hash":"fc41c022","files":["D:/work/a.rs","D:/work/b.rs"]}"#,
         );
+        drop(conn);
+        (dir, path)
+    }
+
+    /// A session in today's model: one message with inline content, one with `session_part` rows.
+    fn v2_fixture() -> (tempfile::TempDir, PathBuf) {
+        let (dir, path, conn) = empty_store();
+        conn.execute_batch(&format!("{V1_TABLES}{V2_TABLES}"))
+            .expect("tables");
+        v2_message(
+            &conn,
+            "msg_1",
+            "ses_v2",
+            "user",
+            1000,
+            &format!(
+                r#"{{"time":{{"created":1000}},"text":"what broke?","files":[{{"data":"{}","mime":"image/png","name":"shot.png"}}]}}"#,
+                "A".repeat(4 * 1024 * 1024)
+            ),
+        );
+        v2_message(
+            &conn,
+            "msg_2",
+            "ses_v2",
+            "assistant",
+            2000,
+            r#"{"content":[{"type":"text","text":"looking"}]}"#,
+        );
+        v2_message(&conn, "msg_3", "ses_v2", "assistant", 3000, r#"{"content":[]}"#);
+        v2_part(
+            &conn,
+            "msg_3",
+            "ses_v2",
+            0,
+            "reasoning",
+            3000,
+            r#"{"type":"reasoning","text":"hmm"}"#,
+        );
+        v2_part(
+            &conn,
+            "msg_3",
+            "ses_v2",
+            1,
+            "tool",
+            3000,
+            r#"{"type":"tool","id":"c1","name":"shell","state":{"status":"completed","input":{"command":"ls"},"content":[{"type":"text","text":"ok"}]}}"#,
+        );
+        v2_part(
+            &conn,
+            "msg_3",
+            "ses_v2",
+            2,
+            "text",
+            3000,
+            r#"{"type":"text","text":"done"}"#,
+        );
+        drop(conn);
+        (dir, path)
+    }
+
+    /// One message in both models, one only in the older one.
+    fn migrated_fixture() -> (tempfile::TempDir, PathBuf) {
+        let (dir, path, conn) = empty_store();
+        conn.execute_batch(&format!("{V1_TABLES}{V2_TABLES}"))
+            .expect("tables");
+        v1_message(&conn, "msg_shared", "ses_both", "assistant", 1000);
+        v1_part(
+            &conn,
+            "p_shared",
+            "msg_shared",
+            "ses_both",
+            1000,
+            r#"{"type":"text","text":"the same reply"}"#,
+        );
+        v2_message(
+            &conn,
+            "msg_shared",
+            "ses_both",
+            "assistant",
+            1000,
+            r#"{"content":[{"type":"text","text":"the same reply"}]}"#,
+        );
+        v1_message(&conn, "msg_old", "ses_both", "assistant", 500);
+        v1_part(
+            &conn,
+            "p_old",
+            "msg_old",
+            "ses_both",
+            500,
+            r#"{"type":"text","text":"only in v1"}"#,
+        );
+        drop(conn);
+        (dir, path)
+    }
+
+    /// Two messages written in the same millisecond.
+    fn same_ms_fixture() -> (tempfile::TempDir, PathBuf) {
+        let (dir, path, conn) = empty_store();
+        conn.execute_batch(&format!("{V1_TABLES}{V2_TABLES}"))
+            .expect("tables");
+        for (id, text) in [("msg_a", "first"), ("msg_b", "second")] {
+            v2_message(
+                &conn,
+                id,
+                "ses_ms",
+                "assistant",
+                1000,
+                &format!(r#"{{"content":[{{"type":"text","text":"{text}"}}]}}"#),
+            );
+        }
+        drop(conn);
+        (dir, path)
+    }
+
+    /// A call whose arguments have not finished arriving.
+    fn streaming_input_fixture() -> (tempfile::TempDir, PathBuf) {
+        let (dir, path, conn) = empty_store();
+        conn.execute_batch(&format!("{V1_TABLES}{V2_TABLES}"))
+            .expect("tables");
+        v2_message(&conn, "msg_s", "ses_stream", "assistant", 1000, r#"{"content":[]}"#);
+        v2_part(
+            &conn,
+            "msg_s",
+            "ses_stream",
+            0,
+            "tool",
+            1000,
+            r#"{"type":"tool","id":"c1","name":"shell","state":{"status":"streaming","input":"{\"command\": \"ls\""}}"#,
+        );
+        drop(conn);
         (dir, path)
     }
 
     #[test]
-    fn a_page_holds_only_content_parts_in_display_order() {
-        let (_temp, store) = fixture_store();
-        let page = opencode_page(&store, "ses_1", None, 200).expect("page");
+    fn a_v2_session_reads_inline_content_and_parts_alike() {
+        let (_temp, store) = v2_fixture();
+        let page = opencode_page(&store, "ses_v2", None, 60).expect("page");
+        let kinds: Vec<&str> = page.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["text", "file", "text", "reasoning", "tool", "text"],
+            "inline content and parts both reach the page"
+        );
+        assert_eq!(page.blocks[0].role, "user");
+        assert!(!page.has_more);
+    }
+
+    #[test]
+    fn a_v2_attachment_carries_no_payload() {
+        let (_temp, store) = v2_fixture();
+        let page = opencode_page(&store, "ses_v2", None, 60).expect("page");
+        let file = page
+            .blocks
+            .iter()
+            .find(|b| b.kind == "file")
+            .expect("file block");
+        assert_eq!(file.text.as_deref(), Some("shot.png (image/png)"));
+        assert!(
+            file.text.as_ref().map(|text| text.len()).unwrap_or(0) < 200,
+            "the 4 MiB data URL must not survive into the block"
+        );
+    }
+
+    #[test]
+    fn a_message_v1_also_has_is_not_shown_twice() {
+        let (_temp, store) = migrated_fixture();
+        let page = opencode_page(&store, "ses_both", None, 60).expect("page");
+        let texts: Vec<&str> = page
+            .blocks
+            .iter()
+            .filter_map(|b| b.text.as_deref())
+            .collect();
+        assert_eq!(
+            texts.iter().filter(|text| **text == "the same reply").count(),
+            1,
+            "v2 is authoritative for a message it holds"
+        );
+    }
+
+    #[test]
+    fn a_message_only_v1_has_still_shows() {
+        let (_temp, store) = migrated_fixture();
+        let page = opencode_page(&store, "ses_both", None, 60).expect("page");
+        assert!(
+            page.blocks
+                .iter()
+                .any(|b| b.text.as_deref() == Some("only in v1")),
+            "v1 still supplies the messages v2 does not have"
+        );
+    }
+
+    #[test]
+    fn a_page_never_splits_one_message() {
+        let (_temp, store) = v2_fixture();
+        let first = opencode_page(&store, "ses_v2", None, 1).expect("first");
+        // The newest message owns three blocks; a page of one message keeps all three.
+        assert_eq!(first.blocks.len(), 3);
+        assert!(first.has_more);
+        let older =
+            opencode_page(&store, "ses_v2", first.next_cursor.as_deref(), 60).expect("older");
+        assert!(!older.blocks.is_empty());
+        assert!(older
+            .blocks
+            .iter()
+            .all(|block| first.blocks.iter().all(|first| first.id != block.id)));
+    }
+
+    #[test]
+    fn two_messages_in_one_millisecond_both_survive_paging() {
+        let (_temp, store) = same_ms_fixture();
+        let first = opencode_page(&store, "ses_ms", None, 1).expect("first");
+        let second =
+            opencode_page(&store, "ses_ms", first.next_cursor.as_deref(), 1).expect("second");
+        assert_eq!(first.blocks.len(), 1);
+        assert_eq!(second.blocks.len(), 1);
+        assert_ne!(first.blocks[0].id, second.blocks[0].id);
+    }
+
+    #[test]
+    fn a_streaming_tool_input_that_is_still_a_string_does_not_break_the_block() {
+        let (_temp, store) = streaming_input_fixture();
+        let page = opencode_page(&store, "ses_stream", None, 60).expect("page");
+        let tool = page
+            .blocks
+            .iter()
+            .find(|b| b.kind == "tool")
+            .expect("tool block");
+        let tool = tool.tool.as_ref().expect("payload");
+        assert_eq!(tool.status, "streaming");
+        assert!(tool.input.as_deref().unwrap_or("").contains("command"));
+    }
+
+    #[test]
+    fn a_v1_store_with_no_v2_table_still_reads() {
+        let (_temp, store) = v1_fixture();
+        let page = opencode_page(&store, "ses_1", None, 60).expect("page");
         let kinds: Vec<&str> = page.blocks.iter().map(|b| b.kind.as_str()).collect();
         assert_eq!(kinds, ["text", "tool", "file", "unknown", "patch"]);
         assert_eq!(page.blocks[0].role, "user");
@@ -592,9 +1202,34 @@ mod tests {
     }
 
     #[test]
+    fn a_v1_file_part_carries_no_payload() {
+        let (_temp, store) = v1_fixture();
+        let page = opencode_page(&store, "ses_1", None, 60).expect("page");
+        let file = page
+            .blocks
+            .iter()
+            .find(|b| b.kind == "file")
+            .expect("file block");
+        assert_eq!(file.text.as_deref(), Some("shot.png (image/png)"));
+        assert!(file.raw.is_none());
+    }
+
+    #[test]
+    fn an_unknown_part_type_becomes_raw_text_bounded() {
+        let (_temp, store) = v1_fixture();
+        let page = opencode_page(&store, "ses_1", None, 60).expect("page");
+        let unknown = page
+            .blocks
+            .iter()
+            .find(|b| b.kind == "unknown")
+            .expect("unknown block");
+        assert!(unknown.raw.as_ref().expect("raw").len() <= MAX_RAW_BYTES);
+    }
+
+    #[test]
     fn a_patch_part_names_the_files_it_changed_and_claims_no_diff() {
-        let (_temp, store) = fixture_store();
-        let page = opencode_page(&store, "ses_1", None, 200).expect("page");
+        let (_temp, store) = v1_fixture();
+        let page = opencode_page(&store, "ses_1", None, 60).expect("page");
         let patch = page
             .blocks
             .iter()
@@ -609,43 +1244,18 @@ mod tests {
     }
 
     #[test]
-    fn a_file_part_carries_no_payload() {
-        let (_temp, store) = fixture_store();
-        let page = opencode_page(&store, "ses_1", None, 200).expect("page");
-        let file = page
-            .blocks
-            .iter()
-            .find(|b| b.kind == "file")
-            .expect("file block");
-        assert_eq!(file.text.as_deref(), Some("shot.png (image/png)"));
-        assert!(file.raw.is_none());
-        assert!(
-            file.text.as_ref().map(|text| text.len()).unwrap_or(0) < 200,
-            "the 4 MiB data URL must not survive into the block"
-        );
-    }
-
-    #[test]
-    fn an_unknown_part_type_becomes_raw_text_bounded() {
-        let (_temp, store) = fixture_store();
-        let page = opencode_page(&store, "ses_1", None, 200).expect("page");
-        let unknown = page
-            .blocks
-            .iter()
-            .find(|b| b.kind == "unknown")
-            .expect("unknown block");
-        assert!(unknown.raw.as_ref().expect("raw").len() <= MAX_RAW_BYTES);
-    }
-
-    #[test]
     fn a_page_reports_more_and_where_to_continue() {
-        let (_temp, store) = fixture_store();
-        let first = opencode_page(&store, "ses_1", None, 2).expect("first page");
+        let (_temp, store) = v1_fixture();
+        let first = opencode_page(&store, "ses_1", None, 1).expect("first page");
         assert!(first.has_more);
-        let boundary = first.next_before_ms.expect("boundary");
-        let next = opencode_page(&store, "ses_1", Some(boundary), 2).expect("second page");
+        let cursor = first.next_cursor.expect("cursor");
+        let next = opencode_page(&store, "ses_1", Some(&cursor), 5).expect("second page");
         assert!(!next.blocks.is_empty());
-        assert!(next.blocks.iter().all(|block| block.at_ms < boundary));
+        assert!(!next.has_more, "the older message is the last one");
+        assert!(next
+            .blocks
+            .iter()
+            .all(|block| first.blocks.iter().all(|first| first.id != block.id)));
     }
 
     /// A transcript under a project directory the session's own cwd does not name.
@@ -707,5 +1317,17 @@ mod tests {
     fn the_transcript_is_found_under_another_project_directory() {
         let (_temp, root) = claude_fixture();
         assert!(claude_page(&root, "ses-abc", None, 50).is_ok());
+    }
+
+    #[test]
+    fn a_claude_page_hands_back_the_oldest_timestamp_as_its_cursor() {
+        let (_temp, root) = claude_fixture();
+        let page = claude_page(&root, "ses-abc", None, 2).expect("page");
+        let cursor = page.next_cursor.expect("cursor");
+        let next = claude_page(&root, "ses-abc", Some(&cursor), 50).expect("older");
+        assert!(next
+            .blocks
+            .iter()
+            .all(|block| page.blocks.iter().all(|first| first.id != block.id)));
     }
 }
