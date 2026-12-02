@@ -1,4 +1,5 @@
 import { cn } from "@/lib/utils";
+import { ChatStack } from "@/modules/chat";
 import { EditorStack, GitDiffStack } from "@/modules/editor";
 import { GitHistoryStack } from "@/modules/git-history";
 import { ProjectsView } from "@/modules/projects";
@@ -138,6 +139,7 @@ export function WorkspaceSurface({
   const isGitHistoryTab = kind === "git-history";
   const isProjectsTab = kind === "projects";
   const isNotesTab = kind === "notes";
+  const isChatTab = kind === "chat";
   const transitionVariant = usePreferencesStore((s) => s.sessionTransition);
   /**
    * Whether the transition is covering the pane right now. Only then are the panes hidden:
@@ -275,6 +277,12 @@ export function WorkspaceSurface({
         aria-hidden={!isNotesTab}
       >
         <NotesStack tabs={tabs} activeId={activeId} onUpdate={onNotesUpdate} />
+      </div>
+      <div
+        className={cn(LAYER, !isChatTab && "invisible pointer-events-none")}
+        aria-hidden={!isChatTab}
+      >
+        <ChatStack tabs={tabs} activeId={activeId} />
       </div>
       <div
         className={cn(

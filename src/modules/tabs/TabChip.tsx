@@ -32,6 +32,7 @@ import {
   GitCompareIcon,
   Globe02Icon,
   IncognitoIcon,
+  MessageMultiple01Icon,
   NoteIcon,
   PencilEdit02Icon,
   Tick02Icon,
@@ -550,6 +551,16 @@ export function TabIcon({ tab }: { tab: Tab }) {
     return (
       <HugeiconsIcon
         icon={NoteIcon}
+        size={14}
+        strokeWidth={2}
+        className="shrink-0"
+      />
+    );
+  }
+  if (tab.kind === "chat") {
+    return (
+      <HugeiconsIcon
+        icon={MessageMultiple01Icon}
         size={14}
         strokeWidth={2}
         className="shrink-0"

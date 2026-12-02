@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { ChatTool } from "@/modules/chat/lib/tools";
 import { envForPath, type WorkspaceEnv } from "@/modules/workspace";
 
 export type ReadResult =
@@ -923,6 +924,45 @@ export type GitBranchListResult = {
   branches: GitBranchEntry[];
 };
 
+/** A tool call inside a transcript: what was asked, and what came back. */
+export type ConversationToolBlock = {
+  name: string;
+  /** `pending` / `running` / `completed` / `error`, as the store wrote it. */
+  status: string;
+  /** The call's arguments as JSON text; the pane pretty-prints it. */
+  input: string | null;
+  output: string | null;
+};
+
+/**
+ * One piece of a transcript.
+ *
+ * `kind` is the pane's vocabulary, not the store's: opencode's `part` types and claude's
+ * content blocks both come back as one of these, and anything this build does not know
+ * arrives as `unknown` with its original JSON in `raw`.
+ */
+export type ConversationBlock = {
+  id: string;
+  /** `user` / `assistant` / `tool`. */
+  role: string;
+  kind: "text" | "reasoning" | "tool" | "file" | "unknown";
+  atMs: number;
+  /** Markdown for `text`, the thinking for `reasoning`, `name (mime)` for `file`. */
+  text: string | null;
+  tool: ConversationToolBlock | null;
+  /** The original JSON, for a kind this build does not know. */
+  raw: string | null;
+};
+
+/** One page of a transcript, oldest first. */
+export type ConversationPage = {
+  blocks: ConversationBlock[];
+  /** Whether there is an older page behind this one. */
+  hasMore: boolean;
+  /** Where the next older page starts; `null` when this page reached the beginning. */
+  nextBeforeMs: number | null;
+};
+
 export const native = {
   workspaceCurrentDir: () => invoke<string>("workspace_current_dir"),
   /**
@@ -940,6 +980,25 @@ export const native = {
       workspace: env ?? envForPath(path),
     }),
   notesDir: () => invoke<string>("notes_dir"),
+  /**
+   * One page of a stored session's transcript, oldest first.
+   *
+   * Read-only: the store is opened read-only and a transcript file is only read. `beforeMs`
+   * pages backwards through the session; without it the newest page comes back, which is what
+   * the pane paints first.
+   */
+  agentConversation: (
+    tool: ChatTool,
+    sessionId: string,
+    beforeMs?: number | null,
+    limit?: number,
+  ) =>
+    invoke<ConversationPage>("agent_conversation", {
+      tool,
+      sessionId,
+      beforeMs: beforeMs ?? null,
+      limit: limit ?? null,
+    }),
   readFile: (path: string) =>
     invoke<ReadResult>("fs_read_file", {
       path,

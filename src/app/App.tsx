@@ -34,6 +34,7 @@ import {
   type SearchInlineHandle,
   type SearchTarget,
 } from "@/modules/header";
+import { isChatTool } from "@/modules/chat";
 import {
   type AgentSession,
   LauncherPanel,
@@ -393,6 +394,7 @@ export default function App() {
     openProjectsTab,
     renameProjectsTab,
     openNotesTab,
+    openChatTab,
     openCommitFileDiffTab,
     closeTab,
     closeTabs,
@@ -1112,6 +1114,18 @@ export default function App() {
       })();
     },
     [newAgentTab, showSessionOpening, hideSessionOpening, setActiveId],
+  );
+
+  /**
+   * Open a session's transcript in a pane of this app's own, rather than resuming it in a
+   * terminal. Only the tools whose store holds a readable transcript are offered.
+   */
+  const handleOpenChat = useCallback(
+    (session: AgentSession) => {
+      if (!isChatTool(session.tool)) return;
+      openChatTab(session.tool, session.id, session.title || session.id);
+    },
+    [openChatTab],
   );
 
   /**
@@ -2253,6 +2267,7 @@ export default function App() {
                         <LauncherPanel
                           activeSessionId={activeSessionId}
                           onOpenSession={handleOpenSession}
+                          onOpenChat={handleOpenChat}
                           onOpenWorktree={handleOpenWorktree}
                           tabs={tabs}
                           workspaceRoot={explorerRoot}

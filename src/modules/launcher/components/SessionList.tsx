@@ -10,6 +10,7 @@ import {
   AgentStateMarquee,
   type AgentStateDot as AgentState,
 } from "@/modules/terminal/AgentStateDot";
+import { isChatTool } from "@/modules/chat";
 import { useLanguage, useT } from "@/modules/i18n";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import type { SessionListDensity } from "@/modules/settings/store";
@@ -34,6 +35,11 @@ import type { CardAnchor } from "../lib/cardPlacement";
  *  current workspace root, and without a root only the absolute path is offered. */
 export type SessionRowActions = {
   onOpen: (session: AgentSession) => void;
+  /**
+   * Read this session's transcript in a pane of the app's own. Offered only for the tools
+   * whose store holds one, so the item is absent for the rest rather than failing on click.
+   */
+  onOpenInChat?: (session: AgentSession) => void;
   /** Place this session in its own git worktree and open it there. */
   onWorktree?: (session: AgentSession) => void;
   onCopyAbsolute: (session: AgentSession) => void;
@@ -354,6 +360,13 @@ const SessionButton = memo(function SessionButton({
             <ContextMenuItem onSelect={() => actions.onOpen(session)}>
               {t("launcher.open")}
             </ContextMenuItem>
+            {actions.onOpenInChat && isChatTool(session.tool) ? (
+              <ContextMenuItem
+                onSelect={() => actions.onOpenInChat?.(session)}
+              >
+                {t("launcher.openInChat")}
+              </ContextMenuItem>
+            ) : null}
             {actions.onWorktree ? (
               <ContextMenuItem
                 onSelect={() => actions.onWorktree?.(session)}

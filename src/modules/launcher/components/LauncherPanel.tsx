@@ -134,6 +134,11 @@ type Props = {
   activeSessionId: string | null;
   onOpenSession: (session: AgentSession) => void;
   /**
+   * Read this session's transcript in a pane of the app's own instead of resuming it in a
+   * terminal. Omitted hides the menu item.
+   */
+  onOpenChat?: (session: AgentSession) => void;
+  /**
    * Place a session in its own worktree and open it there. Returns the command's own
    * sentence on failure, or null once the session is running; omitted hides the menu
    * item, which is the case when the panel is used without a terminal behind it.
@@ -152,6 +157,7 @@ type Props = {
 export function LauncherPanel({
   activeSessionId,
   onOpenSession,
+  onOpenChat,
   onOpenWorktree,
   tabs,
   workspaceRoot = null,
@@ -346,6 +352,7 @@ export function LauncherPanel({
   const rowActions = useMemo<SessionRowActions>(
     () => ({
       onOpen: onOpenSession,
+      ...(onOpenChat ? { onOpenInChat: onOpenChat } : {}),
       // Only offered when there is a terminal to open into: the panel is also used
       // without one, and a menu item that cannot work should not be there.
       ...(onOpenWorktree
@@ -380,7 +387,7 @@ export function LauncherPanel({
       onInfo: (session) => setInfoKey(sessionKey(session)),
       canCopyRelative: relativeToRoot(workspaceRoot, "") !== null,
     }),
-    [onOpenSession, onOpenWorktree, t, workspaceRoot],
+    [onOpenSession, onOpenChat, onOpenWorktree, t, workspaceRoot],
   );
 
   /**

@@ -1,6 +1,7 @@
 import { isMarkdownPath } from "@/lib/utils";
 import { type PaneCount, createPanePlan } from "./panePlan";
 import { useT } from "@/modules/i18n";
+import type { ChatTool } from "@/modules/chat/lib/tools";
 import type { AgentTool } from "@/modules/launcher/lib/types";
 import type { WorkspaceEnv } from "@/modules/workspace";
 import {
@@ -162,6 +163,20 @@ export type GitCommitFileDiffTab = TabBase & {
   originalPath: string | null;
 };
 
+/**
+ * A stored session drawn as a transcript: its messages, its tool calls and the files they
+ * changed, in a pane of this app's own rather than on the agent's screen. One tab per
+ * session, so asking for a session that is already open comes back to that pane.
+ */
+export type ChatTab = TabBase & {
+  id: number;
+  kind: "chat";
+  /** Whose store the transcript is read from. */
+  tool: ChatTool;
+  sessionId: string;
+  title: string;
+};
+
 export type Tab =
   | TerminalTab
   | EditorTab
@@ -171,6 +186,7 @@ export type Tab =
   | GitHistoryTab
   | ProjectsTab
   | NotesTab
+  | ChatTab
   | GitCommitFileDiffTab;
 
 export type TabPatch = Partial<{
@@ -665,6 +681,33 @@ export function planNotesTabOpen(
   };
 }
 
+/**
+ * The chat pane for one stored session. One tab per session: a second request for the
+ * same transcript would be a second read of the same file, side by side.
+ */
+export function planChatTabOpen(
+  tabs: Tab[],
+  tool: ChatTool,
+  sessionId: string,
+  title: string,
+  allocId: () => number,
+): { tabs: Tab[]; targetId: number } {
+  const existing = tabs.find(
+    (tab) =>
+      tab.kind === "chat" && tab.tool === tool && tab.sessionId === sessionId,
+  );
+  if (existing) return { tabs, targetId: existing.id };
+
+  const id = allocId();
+  return {
+    tabs: [
+      ...tabs,
+      { id, kind: "chat", tool, sessionId, title } satisfies ChatTab,
+    ],
+    targetId: id,
+  };
+}
+
 export function useTabs(initial?: Partial<TerminalTab>) {
   const t = useT();
   // The names a tab falls back to when there is nothing better to show: a
@@ -1081,6 +1124,23 @@ export function useTabs(initial?: Partial<TerminalTab>) {
     return plan.targetId;
   }, []);
 
+  /** Open a stored session as a transcript pane; one tab per session. */
+  const openChatTab = useCallback(
+    (tool: ChatTool, sessionId: string, title: string) => {
+      const curr = tabsRef.current;
+      const plan = planChatTabOpen(curr, tool, sessionId, title, () =>
+        nextIdRef.current++,
+      );
+      if (plan.tabs !== curr) {
+        tabsRef.current = plan.tabs;
+        setTabs(plan.tabs);
+      }
+      setActiveId(plan.targetId);
+      return plan.targetId;
+    },
+    [],
+  );
+
   /**
    * Rename the projects panel, if it is open. The panel calls this as its own tab strip
    * moves, so the tab chip and the window title name the list on screen rather than
@@ -1430,6 +1490,7 @@ export function useTabs(initial?: Partial<TerminalTab>) {
     openProjectsTab,
     renameProjectsTab,
     openNotesTab,
+    openChatTab,
     openCommitFileDiffTab,
     closeTab,
     closeTabs,

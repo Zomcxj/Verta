@@ -19,6 +19,7 @@ export {
   type GitHistoryTab,
   type ProjectsTab,
   type NotesTab,
+  type ChatTab,
   type GitCommitFileDiffTab,
 } from "./lib/useTabs";
 export { useTabRestore, useTabPersistence } from "./lib/useTabRestore";

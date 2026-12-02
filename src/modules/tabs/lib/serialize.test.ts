@@ -150,6 +150,33 @@ describe("hydrateTabs", () => {
     expect(t.activePath).toBeNull();
   });
 
+  it("round-trips a chat tab: tool, session, label", () => {
+    const tab: Tab = {
+      id: 3,
+      kind: "chat",
+      tool: "opencode",
+      sessionId: "ses_1",
+      title: "Verta Go",
+    };
+    const restored = hydrateTabs(serializeTabs([tab]), allocId, "Preview");
+    expect(restored).toHaveLength(1);
+    const t = restored[0];
+    expect(t.kind).toBe("chat");
+    if (t.kind !== "chat") throw new Error("not chat");
+    expect(t.tool).toBe("opencode");
+    expect(t.sessionId).toBe("ses_1");
+    expect(t.title).toBe("Verta Go");
+    // A restored pane reads its transcript on activation, like a restored terminal.
+    expect(t.cold).toBe(true);
+  });
+
+  it("drops a chat tab naming a tool the pane cannot read", () => {
+    const saved = [
+      { kind: "chat", tool: "pi", sessionId: "ses_1", title: "pi" },
+    ] as unknown as SerializedTab[];
+    expect(hydrateTabs(saved, allocId, "Preview")).toHaveLength(0);
+  });
+
   it("skips a corrupted entry instead of failing the whole restore", () => {
     const saved = [
       null,

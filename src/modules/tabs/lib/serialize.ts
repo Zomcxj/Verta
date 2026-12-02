@@ -1,6 +1,7 @@
 import { isLeaf, type PaneNode, type SplitDir } from "@/modules/terminal/lib/panes";
 import { IS_WINDOWS } from "@/lib/platform";
 import type {
+  ChatTab,
   EditorTab,
   MarkdownTab,
   NotesTab,
@@ -8,6 +9,7 @@ import type {
   Tab,
   TerminalTab,
 } from "@/modules/tabs/lib/useTabs";
+import { isChatTool } from "@/modules/chat/lib/tools";
 import type { AgentTool } from "@/modules/launcher/lib/types";
 import type { WorkspaceEnv } from "@/modules/workspace";
 import { envForPath } from "@/modules/workspace";
@@ -42,6 +44,12 @@ export type SerializedTab =
       root: string;
       title?: string;
       activePath?: string | null;
+    }
+  | {
+      kind: "chat";
+      tool: AgentTool;
+      sessionId: string;
+      title?: string;
     };
 
 function basename(path: string): string {
@@ -82,6 +90,7 @@ export function isSerializableTab(tab: Tab): boolean {
     case "preview":
     case "markdown":
     case "notes":
+    case "chat":
       return true;
     default:
       return false;
@@ -112,6 +121,13 @@ function serializeTab(tab: Tab): SerializedTab | null {
         root: tab.root,
         title: tab.title,
         ...(tab.activePath !== null && { activePath: tab.activePath }),
+      };
+    case "chat":
+      return {
+        kind: "chat",
+        tool: tab.tool,
+        sessionId: tab.sessionId,
+        title: tab.title,
       };
     default:
       return null;
@@ -302,6 +318,19 @@ function hydrateTab(
         root: s.root,
         activePath: s.activePath ?? null,
       } satisfies NotesTab;
+    case "chat": {
+      // A tool this build cannot read has no transcript to show, so the tab is dropped
+      // rather than restored empty.
+      if (!isChatTool(s.tool)) return null;
+      return {
+        id: allocId(),
+        kind: "chat",
+        cold: true,
+        tool: s.tool,
+        sessionId: s.sessionId,
+        title: s.title ?? s.sessionId,
+      } satisfies ChatTab;
+    }
     default:
       return null;
   }
