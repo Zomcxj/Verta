@@ -10,6 +10,7 @@ import {
   useState,
 } from "react";
 import { BlockView } from "./BlockView";
+import { Composer } from "./Composer";
 import { mergeOlder, shouldStickToBottom } from "./lib/paging";
 
 /** How many blocks one read brings back. */
@@ -210,6 +211,7 @@ export function ChatPane({ tab, visible }: Props) {
           </div>
         )}
       </div>
+      <Composer tool={tab.tool} sessionId={tab.sessionId} />
     </div>
   );
 }
