@@ -206,6 +206,223 @@ fn opencode_block(
     })
 }
 
+/// One page of a claude session, oldest first.
+///
+/// The transcript is `projects/<flattened cwd>/<session-id>.jsonl`, and a session's file can sit
+/// under a directory named after a cwd it does not report today - so the id is what is searched
+/// for, not the project. The file is read from its end in growing windows: a real transcript is
+/// tens of megabytes and only its tail is needed for a page.
+pub fn claude_page(
+    store_root: &Path,
+    session_id: &str,
+    before_ms: Option<i64>,
+    limit: u32,
+) -> Result<ConversationPage, String> {
+    let path = claude_transcript(store_root, session_id)
+        .ok_or_else(|| format!("no transcript for session {session_id}"))?;
+    let length = std::fs::metadata(&path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?
+        .len();
+    let mut window: u64 = 1 << 20;
+    loop {
+        let start = length.saturating_sub(window);
+        let mut file = std::fs::File::open(&path)
+            .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+        use std::io::{Read, Seek, SeekFrom};
+        file.seek(SeekFrom::Start(start))
+            .map_err(|error| format!("cannot seek {}: {error}", path.display()))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines: Vec<&str> = text.split('\n').filter(|line| !line.trim().is_empty()).collect();
+        if start > 0 && !lines.is_empty() {
+            // The first line of a window that does not start at byte 0 is a fragment.
+            lines.remove(0);
+        }
+        let blocks = claude_blocks(&lines, before_ms, limit);
+        if blocks.len() as u32 >= limit || start == 0 {
+            let next_before_ms = blocks.first().map(|block| block.at_ms);
+            return Ok(ConversationPage {
+                blocks,
+                has_more: start > 0,
+                next_before_ms,
+            });
+        }
+        window = window.saturating_mul(4);
+    }
+}
+
+/// The transcript file for a session, wherever the project directory that holds it is named.
+///
+/// `transcripts/` is searched beside `projects/` because both exist in the wild (the same note
+/// `claude.rs` makes for the session list).
+fn claude_transcript(store_root: &Path, session_id: &str) -> Option<std::path::PathBuf> {
+    let file = format!("{session_id}.jsonl");
+    for folder in ["projects", "transcripts"] {
+        let Ok(entries) = std::fs::read_dir(store_root.join(folder)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let candidate = entry.path().join(&file);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// The content blocks in `lines`, oldest first, at most `limit` of them.
+///
+/// Lines are walked newest first because a tool's result arrives on a line of its own, after the
+/// call it answers; remembering the results on the way back lets each call be given its own.
+fn claude_blocks(lines: &[&str], before_ms: Option<i64>, limit: u32) -> Vec<Block> {
+    let mut results: HashMap<String, (String, String)> = HashMap::new();
+    let mut blocks: Vec<Block> = Vec::new();
+    for line in lines.iter().rev() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        let Some(message) = value.get("message") else {
+            continue;
+        };
+        let content = message.get("content");
+        // A tool's answer is not a message of its own.
+        if let Some(items) = content.and_then(Value::as_array) {
+            for item in items {
+                if item.get("type").and_then(Value::as_str) == Some("tool_result") {
+                    if let Some(id) = item.get("tool_use_id").and_then(Value::as_str) {
+                        let output = tool_result_text(item);
+                        let status = if item.get("is_error").and_then(Value::as_bool) == Some(true)
+                        {
+                            "error"
+                        } else {
+                            "completed"
+                        };
+                        results.insert(id.to_string(), (output, status.to_string()));
+                    }
+                }
+            }
+        }
+        if kind != "user" && kind != "assistant" {
+            continue;
+        }
+        // A system-reminder is injected by the tool, not typed by the person reading this.
+        if value.get("isMeta").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let at_ms = value
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(super::stats::iso_ms)
+            .unwrap_or(0);
+        if before_ms.is_some_and(|boundary| at_ms >= boundary) {
+            continue;
+        }
+        let mut line_blocks = claude_line_blocks(&value, kind, at_ms, content, &results);
+        line_blocks.reverse();
+        blocks.extend(line_blocks);
+        if blocks.len() as u32 >= limit {
+            break;
+        }
+    }
+    blocks.truncate(limit as usize);
+    blocks.reverse();
+    blocks
+}
+
+fn claude_line_blocks(
+    value: &Value,
+    kind: &str,
+    at_ms: i64,
+    content: Option<&Value>,
+    results: &HashMap<String, (String, String)>,
+) -> Vec<Block> {
+    let id_base = value
+        .get("uuid")
+        .and_then(Value::as_str)
+        .unwrap_or("line")
+        .to_string();
+    let mut out = Vec::new();
+    let mut push = |kind: &str, role: &str, text: Option<String>, tool: Option<ToolBlock>, raw: Option<String>, index: usize| {
+        out.push(Block {
+            id: format!("{id_base}-{index}"),
+            role: role.to_string(),
+            kind: kind.to_string(),
+            at_ms,
+            text,
+            tool,
+            raw,
+        });
+    };
+    match content {
+        Some(Value::String(text)) => push("text", kind, Some(text.clone()), None, None, 0),
+        Some(Value::Array(items)) => {
+            for (index, item) in items.iter().enumerate() {
+                match item.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text" => push(
+                        "text",
+                        kind,
+                        item.get("text").and_then(Value::as_str).map(str::to_string),
+                        None,
+                        None,
+                        index,
+                    ),
+                    "thinking" => push(
+                        "reasoning",
+                        kind,
+                        item.get("thinking").and_then(Value::as_str).map(str::to_string),
+                        None,
+                        None,
+                        index,
+                    ),
+                    "tool_use" => {
+                        let call = item.get("id").and_then(Value::as_str).unwrap_or("");
+                        let answered = results.get(call);
+                        push(
+                            "tool",
+                            "tool",
+                            None,
+                            Some(ToolBlock {
+                                name: item
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool")
+                                    .to_string(),
+                                status: answered
+                                    .map(|(_, status)| status.clone())
+                                    .unwrap_or_else(|| "pending".to_string()),
+                                input: item.get("input").map(|input| input.to_string()),
+                                output: answered.map(|(output, _)| output.clone()),
+                            }),
+                            None,
+                            index,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// A tool result's content: a string, or a list of text blocks.
+fn tool_result_text(item: &Value) -> String {
+    match item.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 fn truncate(text: &str) -> String {
     if text.len() <= MAX_RAW_BYTES {
         return text.to_string();
@@ -228,12 +445,27 @@ pub async fn agent_conversation(
     limit: Option<u32>,
 ) -> Result<ConversationPage, String> {
     let limit = limit.unwrap_or(200).clamp(1, 500);
-    let store = match tool.as_str() {
-        "opencode" => super::opencode::default_db_path()
-            .ok_or("cannot locate the home directory, so the opencode store is unknown")?,
-        other => return Err(format!("unsupported tool: {other}")),
-    };
-    crate::modules::fs::blocking(move || opencode_page(&store, &session_id, before_ms, limit)).await
+    match tool.as_str() {
+        "opencode" => {
+            let store = super::opencode::default_db_path().ok_or(
+                "cannot locate the home directory, so the opencode store is unknown",
+            )?;
+            crate::modules::fs::blocking(move || {
+                opencode_page(&store, &session_id, before_ms, limit)
+            })
+            .await
+        }
+        "claude" => {
+            let root = dirs::home_dir()
+                .map(|home| home.join(".claude"))
+                .ok_or("cannot locate the home directory, so the claude store is unknown")?;
+            crate::modules::fs::blocking(move || {
+                claude_page(&root, &session_id, before_ms, limit)
+            })
+            .await
+        }
+        other => Err(format!("unsupported tool: {other}")),
+    }
 }
 
 #[cfg(test)]
@@ -370,5 +602,66 @@ mod tests {
         let next = opencode_page(&store, "ses_1", Some(boundary), 2).expect("second page");
         assert!(!next.blocks.is_empty());
         assert!(next.blocks.iter().all(|block| block.at_ms < boundary));
+    }
+
+    /// A transcript under a project directory the session's own cwd does not name.
+    fn claude_fixture() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let projects = dir.path().join("projects").join("C--elsewhere");
+        std::fs::create_dir_all(&projects).expect("project dir");
+        let lines = [
+            r#"{"type":"mode","mode":"normal","sessionId":"ses-abc"}"#,
+            r#"{"type":"user","isMeta":false,"timestamp":"2026-11-11T01:00:00.000Z","message":{"role":"user","content":"fix the login bug"}}"#,
+            r#"{"type":"user","isMeta":true,"timestamp":"2026-11-11T01:00:01.000Z","message":{"role":"user","content":"<system-reminder>injected</system-reminder>"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-11T01:00:05.000Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"look at the form"},{"type":"tool_use","id":"t1","name":"Bash","input":{"cmd":"ls"}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-11-11T01:00:06.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok","is_error":false}]}}"#,
+        ];
+        std::fs::write(projects.join("ses-abc.jsonl"), lines.join("\n") + "\n")
+            .expect("write transcript");
+        let root = dir.path().to_path_buf();
+        (dir, root)
+    }
+
+    #[test]
+    fn claude_reads_backwards_and_keeps_only_content_lines() {
+        let (_temp, root) = claude_fixture();
+        let page = claude_page(&root, "ses-abc", None, 50).expect("page");
+        let kinds: Vec<&str> = page.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["text", "reasoning", "tool"]);
+        assert_eq!(page.blocks[0].role, "user");
+    }
+
+    #[test]
+    fn a_meta_user_line_is_not_shown_as_something_the_user_typed() {
+        let (_temp, root) = claude_fixture();
+        let page = claude_page(&root, "ses-abc", None, 50).expect("page");
+        assert!(
+            !page
+                .blocks
+                .iter()
+                .any(|b| b.text.as_deref().unwrap_or("").contains("system-reminder")),
+            "system-reminder lines are injected, not typed"
+        );
+    }
+
+    #[test]
+    fn a_tool_use_picks_up_the_result_that_answers_it() {
+        let (_temp, root) = claude_fixture();
+        let page = claude_page(&root, "ses-abc", None, 50).expect("page");
+        let tool = page
+            .blocks
+            .iter()
+            .find(|b| b.kind == "tool")
+            .expect("tool block");
+        let tool = tool.tool.as_ref().expect("tool payload");
+        assert_eq!(tool.name, "Bash");
+        assert_eq!(tool.status, "completed");
+        assert_eq!(tool.output.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn the_transcript_is_found_under_another_project_directory() {
+        let (_temp, root) = claude_fixture();
+        assert!(claude_page(&root, "ses-abc", None, 50).is_ok());
     }
 }
