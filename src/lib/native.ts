@@ -945,9 +945,10 @@ export type ConversationBlock = {
   id: string;
   /** `user` / `assistant` / `tool`. */
   role: string;
-  kind: "text" | "reasoning" | "tool" | "file" | "unknown";
+  kind: "text" | "reasoning" | "tool" | "file" | "patch" | "unknown";
   atMs: number;
-  /** Markdown for `text`, the thinking for `reasoning`, `name (mime)` for `file`. */
+  /** Markdown for `text`, the thinking for `reasoning`, `name (mime)` for `file`, the file
+   * names for `patch`. */
   text: string | null;
   tool: ConversationToolBlock | null;
   /** The original JSON, for a kind this build does not know. */

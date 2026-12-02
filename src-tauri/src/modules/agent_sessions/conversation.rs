@@ -194,6 +194,9 @@ fn opencode_block(
                 },
             ),
         ),
+        // The record of a file change. It carries the file names and a hash, never the diff:
+        // the change itself is in the `tool` part that made it, so this says only what moved.
+        "patch" => plain("patch", Some(patch_files(part))),
         _ => Block {
             id: id.to_string(),
             role: message_role(conn, roles, message_id),
@@ -423,6 +426,23 @@ fn tool_result_text(item: &Value) -> String {
     }
 }
 
+/// The files a `patch` part names, as one line.
+///
+/// The part itself is `{ hash, files: [path] }` and holds no diff - the change is in the `tool`
+/// part that made it - so this is what the pane can honestly show for it.
+fn patch_files(part: &Value) -> String {
+    let files: Vec<&str> = part
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    match files.as_slice() {
+        [] => "patch".to_string(),
+        [only] => (*only).to_string(),
+        many => truncate(&many.join(", ")),
+    }
+}
+
 fn truncate(text: &str) -> String {
     if text.len() <= MAX_RAW_BYTES {
         return text.to_string();
@@ -550,6 +570,13 @@ mod tests {
             2003,
             r#"{"type":"step-finish","tokens":{"total":10}}"#.to_string(),
         );
+        part(
+            "p6",
+            "m2",
+            2004,
+            r#"{"type":"patch","hash":"fc41c022","files":["D:/work/a.rs","D:/work/b.rs"]}"#
+                .to_string(),
+        );
         (dir, path)
     }
 
@@ -558,10 +585,27 @@ mod tests {
         let (_temp, store) = fixture_store();
         let page = opencode_page(&store, "ses_1", None, 200).expect("page");
         let kinds: Vec<&str> = page.blocks.iter().map(|b| b.kind.as_str()).collect();
-        assert_eq!(kinds, ["text", "tool", "file", "unknown"]);
+        assert_eq!(kinds, ["text", "tool", "file", "unknown", "patch"]);
         assert_eq!(page.blocks[0].role, "user");
         assert_eq!(page.blocks[0].text.as_deref(), Some("hello"));
         assert!(!page.has_more);
+    }
+
+    #[test]
+    fn a_patch_part_names_the_files_it_changed_and_claims_no_diff() {
+        let (_temp, store) = fixture_store();
+        let page = opencode_page(&store, "ses_1", None, 200).expect("page");
+        let patch = page
+            .blocks
+            .iter()
+            .find(|b| b.kind == "patch")
+            .expect("patch block");
+        assert_eq!(
+            patch.text.as_deref(),
+            Some("D:/work/a.rs, D:/work/b.rs"),
+            "the file names are all the part carries"
+        );
+        assert!(patch.raw.is_none(), "a known kind is not dumped as JSON");
     }
 
     #[test]

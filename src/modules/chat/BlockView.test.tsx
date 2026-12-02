@@ -62,6 +62,16 @@ describe("BlockView", () => {
     expect(out).toContain("weird");
   });
 
+  it("names the files a patch touched without pretending to show the change", () => {
+    const out = html(
+      block({ kind: "patch", text: "D:/work/a.rs, D:/work/b.rs" }),
+    );
+    expect(out).toContain("a.rs");
+    // The part carries a hash and file names, never a diff; the pane must not invent one.
+    expect(out).not.toContain("@@");
+    expect(out).not.toContain("<pre");
+  });
+
   it("keeps a reasoning block collapsed to its preview", () => {
     const thought = block({
       kind: "reasoning",

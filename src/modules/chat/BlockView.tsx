@@ -25,7 +25,9 @@ export function BlockView({ block }: Props) {
     case "tool":
       return <ToolCallBlock block={block} />;
     case "file":
-      return <FileBlock block={block} />;
+      return <RowBlock block={block} labelKey="chat.file" kind="file" />;
+    case "patch":
+      return <RowBlock block={block} labelKey="chat.patch" kind="patch" />;
     default:
       return <UnknownBlock block={block} />;
   }
@@ -102,17 +104,27 @@ function ToolCallBlock({ block }: { block: ConversationBlock }) {
 }
 
 /**
- * An attachment. Only what the file is: the payload itself is a data URL of unbounded size,
- * and putting it in the document is how a pane freezes on one screenshot.
+ * A file part or the record of a file change: a label and one line naming what it is.
+ *
+ * An attachment carries its bytes as a data URL of unbounded size, and a patch carries only
+ * file names - so neither puts a payload in the document. A screenshot is named, not inlined.
  */
-function FileBlock({ block }: { block: ConversationBlock }) {
+function RowBlock({
+  block,
+  labelKey,
+  kind,
+}: {
+  block: ConversationBlock;
+  labelKey: "chat.file" | "chat.patch";
+  kind: "file" | "patch";
+}) {
   const t = useT();
   return (
     <div
-      data-chat-file=""
+      data-chat-row={kind}
       className="flex min-w-0 items-center gap-2 rounded-md border border-border/50 px-2 py-1 text-[11px]"
     >
-      <span className="shrink-0 text-muted-foreground">{t("chat.file")}</span>
+      <span className="shrink-0 text-muted-foreground">{t(labelKey)}</span>
       <span className="truncate">{block.text}</span>
     </div>
   );
