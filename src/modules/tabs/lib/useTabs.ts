@@ -175,6 +175,12 @@ export type ChatTab = TabBase & {
   tool: ChatTool;
   sessionId: string;
   title: string;
+  /**
+   * The directory the session lives in. claude resumes inside it - its sessions are stored per
+   * project directory - and opencode ignores it. Absent on a tab restored from before this field
+   * existed, which is why sending to such a claude tab is refused rather than guessed.
+   */
+  cwd?: string;
 };
 
 export type Tab =
@@ -690,6 +696,7 @@ export function planChatTabOpen(
   tool: ChatTool,
   sessionId: string,
   title: string,
+  cwd: string | null,
   allocId: () => number,
 ): { tabs: Tab[]; targetId: number } {
   const existing = tabs.find(
@@ -702,7 +709,14 @@ export function planChatTabOpen(
   return {
     tabs: [
       ...tabs,
-      { id, kind: "chat", tool, sessionId, title } satisfies ChatTab,
+      {
+        id,
+        kind: "chat",
+        tool,
+        sessionId,
+        title,
+        ...(cwd !== null && { cwd }),
+      } satisfies ChatTab,
     ],
     targetId: id,
   };
@@ -1126,9 +1140,9 @@ export function useTabs(initial?: Partial<TerminalTab>) {
 
   /** Open a stored session as a transcript pane; one tab per session. */
   const openChatTab = useCallback(
-    (tool: ChatTool, sessionId: string, title: string) => {
+    (tool: ChatTool, sessionId: string, title: string, cwd: string | null = null) => {
       const curr = tabsRef.current;
-      const plan = planChatTabOpen(curr, tool, sessionId, title, () =>
+      const plan = planChatTabOpen(curr, tool, sessionId, title, cwd, () =>
         nextIdRef.current++,
       );
       if (plan.tabs !== curr) {

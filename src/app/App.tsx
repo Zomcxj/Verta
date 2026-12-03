@@ -1123,7 +1123,12 @@ export default function App() {
   const handleOpenChat = useCallback(
     (session: AgentSession) => {
       if (!isChatTool(session.tool)) return;
-      openChatTab(session.tool, session.id, session.title || session.id);
+      openChatTab(
+        session.tool,
+        session.id,
+        session.title || session.id,
+        session.cwd,
+      );
     },
     [openChatTab],
   );

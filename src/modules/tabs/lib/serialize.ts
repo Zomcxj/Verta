@@ -50,6 +50,8 @@ export type SerializedTab =
       tool: AgentTool;
       sessionId: string;
       title?: string;
+      /** The directory the session lives in; absent in data written before it was stored. */
+      cwd?: string;
     };
 
 function basename(path: string): string {
@@ -128,6 +130,7 @@ function serializeTab(tab: Tab): SerializedTab | null {
         tool: tab.tool,
         sessionId: tab.sessionId,
         title: tab.title,
+        ...(tab.cwd !== undefined && { cwd: tab.cwd }),
       };
     default:
       return null;
@@ -329,6 +332,7 @@ function hydrateTab(
         tool: s.tool,
         sessionId: s.sessionId,
         title: s.title ?? s.sessionId,
+        ...(s.cwd !== undefined && { cwd: s.cwd }),
       } satisfies ChatTab;
     }
     default:

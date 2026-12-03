@@ -29,6 +29,10 @@ export function isChatTool(tool: string): tool is ChatTool {
 export function canOpenInChat(session: {
   tool: string;
   distro: string | null;
+  parentId: string | null;
 }): boolean {
-  return session.distro === null && isChatTool(session.tool);
+  if (session.distro !== null || !isChatTool(session.tool)) return false;
+  // A claude subagent is not a session: its row's id is an agent id, which `--resume` refuses.
+  // opencode's child sessions carry real session ids, so they stay readable and sendable.
+  return !(session.tool === "claude" && session.parentId !== null);
 }

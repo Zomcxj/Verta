@@ -170,6 +170,29 @@ describe("hydrateTabs", () => {
     expect(t.cold).toBe(true);
   });
 
+  it("round-trips the directory a chat tab runs in", () => {
+    const tab: Tab = {
+      id: 3,
+      kind: "chat",
+      tool: "claude",
+      sessionId: "2f1c0b1e-0000-4000-8000-000000000000",
+      title: "daily task",
+      cwd: "F:/work",
+    };
+    const restored = hydrateTabs(serializeTabs([tab]), allocId, "Preview")[0];
+    if (restored?.kind !== "chat") throw new Error("not chat");
+    expect(restored.cwd).toBe("F:/work");
+  });
+
+  it("restores a chat tab that never carried a directory, without one", () => {
+    const saved = [
+      { kind: "chat", tool: "opencode", sessionId: "ses_1", title: "Verta" },
+    ] as SerializedTab[];
+    const restored = hydrateTabs(saved, allocId, "Preview")[0];
+    if (restored?.kind !== "chat") throw new Error("not chat");
+    expect(restored.cwd).toBeUndefined();
+  });
+
   it("drops a chat tab naming a tool the pane cannot read", () => {
     const saved = [
       { kind: "chat", tool: "pi", sessionId: "ses_1", title: "pi" },
