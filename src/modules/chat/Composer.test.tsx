@@ -83,9 +83,9 @@ describe("Composer", () => {
     expect(stop.some((label) => html.includes(label))).toBe(true);
   });
 
-  it("keeps sending unavailable for a tool it cannot send to, and says why", () => {
+  it("keeps sending unavailable for a session it cannot resume, and says why", () => {
     vi.stubGlobal("localStorage", memoryStorage());
-    const reason = eitherLanguage("chat.sendUnsupported")[0];
+    const reason = eitherLanguage("chat.cwdUnknown")[0];
     const html = renderToString(
       createElement(Composer, {
         tool: "claude",
@@ -111,6 +111,7 @@ describe("PermissionCards", () => {
             input: null,
           },
         ],
+        answers: "three",
         onReply: async () => {},
       }),
     );
@@ -126,10 +127,37 @@ describe("PermissionCards", () => {
     }
   });
 
+  it("offers claude two answers and opencode three", () => {
+    const request = {
+      id: "per_1",
+      action: "Bash",
+      resources: ["rm -rf build"],
+      message: null,
+      input: { command: "rm -rf build" },
+    };
+    const draw = (answers: "two" | "three") =>
+      renderToString(
+        createElement(PermissionCards, {
+          requests: [request],
+          answers,
+          onReply: async () => {},
+        }),
+      );
+    const always = eitherLanguage("chat.permissionAllowAlways");
+    const allow = eitherLanguage("chat.permissionAllow");
+    const two = draw("two");
+    const three = draw("three");
+    // claude's protocol has no "and every one after this", so that button is not offered.
+    expect(always.some((label) => two.includes(label))).toBe(false);
+    expect(always.some((label) => three.includes(label))).toBe(true);
+    expect(allow.some((label) => two.includes(label))).toBe(true);
+  });
+
   it("draws nothing when nothing is waiting", () => {
     const html = renderToString(
       createElement(PermissionCards, {
         requests: [],
+        answers: "three",
         onReply: async () => {},
       }),
     );

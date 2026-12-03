@@ -55,6 +55,13 @@ export function ChatPane({ tab, visible }: Props) {
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reading, setReading] = useState(true);
+  /** What claude_state said on open: whether it is installed, and whether someone else has it. */
+  const [claude, setClaude] = useState<{
+    installed: boolean;
+    busy: boolean;
+  } | null>(null);
+  /** A stop the reader asked for. The transcript has no such marker, so this screen owns it. */
+  const [stopped, setStopped] = useState(false);
   /** One read at a time: a scroll gesture is one request, not one per frame. */
   const inFlight = useRef(false);
   /** Whether the reader was at the bottom before the last update. */
@@ -160,6 +167,7 @@ export function ChatPane({ tab, visible }: Props) {
       .claudeState(tab.sessionId)
       .then((state) => {
         if (cancelled) return;
+        setClaude({ installed: state.installed, busy: state.busy });
         setLive((current) => ({
           ...current,
           running: state.running,
@@ -255,26 +263,65 @@ export function ChatPane({ tab, visible }: Props) {
    */
   const send = useCallback(
     async (text: string) => {
+      if (tab.tool === "claude") {
+        if (tab.cwd === undefined) throw new Error(t("chat.cwdUnknown"));
+        await native.claudeSend(tab.sessionId, tab.cwd, text);
+        setStopped(false);
+        // claude announces a process, not a turn: the second message into the same process gets
+        // no `init` line, so the turn is marked running here rather than waited for.
+        setLive((current) => ({
+          ...current,
+          running: true,
+          blocks: [...current.blocks, optimisticUser(text, Date.now())],
+        }));
+        return;
+      }
       await native.chatSend(tab.sessionId, text);
       setLive((current) => ({
         ...current,
         blocks: [...current.blocks, optimisticUser(text, Date.now())],
       }));
     },
-    [tab.sessionId],
+    [tab.cwd, tab.sessionId, tab.tool, t],
   );
 
   const stop = useCallback(async () => {
     // claude's stop is a process kill; the session stays resumable, so nothing is lost.
-    if (tab.tool === "claude") await native.claudeStop(tab.sessionId);
-    else await native.chatInterrupt(tab.sessionId);
+    if (tab.tool === "claude") {
+      await native.claudeStop(tab.sessionId);
+      setStopped(true);
+    } else {
+      await native.chatInterrupt(tab.sessionId);
+    }
   }, [tab.tool, tab.sessionId]);
 
   const replyPermission = useCallback(
-    async (requestId: string, decision: "once" | "always" | "reject") => {
+    async (
+      requestId: string,
+      decision: "once" | "always" | "reject" | "allow" | "deny",
+    ) => {
+      if (tab.tool === "claude") {
+        if (decision !== "allow" && decision !== "deny") return;
+        // The allow has to hand the tool's own arguments back; the card is the last place they
+        // are still around.
+        const asked = live.permissions.find((item) => item.id === requestId);
+        await native.claudePermissionReply(
+          tab.sessionId,
+          requestId,
+          decision,
+          asked?.input ?? null,
+        );
+        // claude's stream has no "replied" line, so the card is taken down here.
+        setLive((current) => ({
+          ...current,
+          permissions: current.permissions.filter((item) => item.id !== requestId),
+        }));
+        return;
+      }
+      if (decision === "allow" || decision === "deny") return;
       await native.chatPermissionReply(tab.sessionId, requestId, decision);
     },
-    [tab.sessionId],
+    [live.permissions, tab.sessionId, tab.tool],
   );
 
   const loadOlder = useCallback(() => {
@@ -353,6 +400,25 @@ export function ChatPane({ tab, visible }: Props) {
     if (stick.current) virtualizer.scrollToIndex(last, { align: "end" });
   }, [blocks, virtualizer]);
 
+  /**
+   * Why a claude send is not offered, if it is not.
+   *
+   * A tab restored from before the directory was stored cannot be resumed at all - and guessing a
+   * directory would run the agent in the wrong repository, which is the most expensive mistake
+   * this pane can make. `busy` is someone else's turn: two processes on one transcript overwrite
+   * each other's work.
+   */
+  const claudeUnavailable =
+    tab.tool !== "claude"
+      ? null
+      : tab.cwd === undefined
+        ? t("chat.cwdUnknown")
+        : claude?.installed === false
+          ? t("chat.claudeMissing")
+          : claude?.busy === true && !live.running
+            ? t("chat.claudeBusy")
+            : null;
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="shrink-0 truncate border-b border-border/60 px-3 py-1.5 text-xs text-muted-foreground">
@@ -394,14 +460,23 @@ export function ChatPane({ tab, visible }: Props) {
             })}
           </div>
         )}
-        <PermissionCards requests={live.permissions} onReply={replyPermission} />
+        {stopped ? (
+          <p data-chat-stopped="" className="pb-2 text-[10px] text-muted-foreground">
+            {t("chat.stopped")}
+          </p>
+        ) : null}
+        <PermissionCards
+          requests={live.permissions}
+          answers={tab.tool === "claude" ? "two" : "three"}
+          onReply={replyPermission}
+        />
       </div>
       <Composer
         tool={tab.tool}
         sessionId={tab.sessionId}
-        onSend={tab.tool === "opencode" ? send : undefined}
+        onSend={claudeUnavailable === null ? send : undefined}
         onStop={live.running ? stop : undefined}
-        unavailable={t("chat.sendUnsupported")}
+        unavailable={claudeUnavailable}
       />
     </div>
   );

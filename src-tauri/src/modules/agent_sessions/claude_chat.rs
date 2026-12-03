@@ -34,6 +34,9 @@ pub struct ClaudeState {
     /// Whether *this app* has a process for the session. A turn started in a terminal is not
     /// reported here: the pane only ever reflects what it started itself.
     pub running: bool,
+    /// Whether another claude process is working on the session, which is a reason not to start
+    /// a second one: two processes appending to one transcript overwrite each other's turns.
+    pub busy: bool,
     pub pending: Vec<PermissionRequest>,
 }
 
@@ -142,13 +145,19 @@ pub(crate) fn permission_request(request_id: &str, request: &Value) -> Permissio
 /// keeps (`~/.claude/sessions`) is the only thing that knows, and `None` there means this version
 /// has no registry - which is not a busy answer.
 pub(crate) fn refuse_if_busy(busy: Option<&[String]>, session_id: &str) -> Result<(), String> {
-    match busy {
-        Some(ids) if ids.iter().any(|id| id == session_id) => Err(
+    if is_busy(busy, session_id) {
+        Err(
             "this session is running somewhere else (a terminal, most likely); close that first"
                 .to_string(),
-        ),
-        _ => Ok(()),
+        )
+    } else {
+        Ok(())
     }
+}
+
+/// Whether another claude process is working on this session.
+pub(crate) fn is_busy(busy: Option<&[String]>, session_id: &str) -> bool {
+    matches!(busy, Some(ids) if ids.iter().any(|id| id == session_id))
 }
 
 /// The claude program on this machine, if there is one.
@@ -159,6 +168,11 @@ pub(crate) fn claude_program() -> Option<PathBuf> {
 /// claude's own state directory, where its run registry lives.
 fn claude_config_dir() -> Option<PathBuf> {
     Some(dirs::home_dir()?.join(".claude"))
+}
+
+/// The sessions claude itself says are busy, or `None` when this version keeps no registry.
+fn busy_now() -> Option<Vec<String>> {
+    claude_config_dir().and_then(|dir| super::claude_status::busy_session_ids(&dir))
 }
 
 /// Kill a process and everything it started.
@@ -314,8 +328,7 @@ pub async fn claude_send(
     cwd: String,
     text: String,
 ) -> Result<(), String> {
-    let busy = claude_config_dir().and_then(|dir| super::claude_status::busy_session_ids(&dir));
-    refuse_if_busy(busy.as_deref(), &session_id)?;
+    refuse_if_busy(busy_now().as_deref(), &session_id)?;
     let started = sessions().lock().expect("claude sessions").contains_key(&session_id);
     if !started {
         let (child, stdin) = spawn(&app, &session_id, &cwd)?;
@@ -387,6 +400,7 @@ pub async fn claude_state(session_id: String) -> Result<ClaudeState, String> {
     Ok(ClaudeState {
         installed: claude_program().is_some(),
         running: session.is_some(),
+        busy: is_busy(busy_now().as_deref(), &session_id),
         pending: session.map(|session| session.pending.clone()).unwrap_or_default(),
     })
 }
@@ -490,6 +504,9 @@ mod tests {
             refuse_if_busy(None, "ses_busy").is_ok(),
             "no registry on this machine is not a busy answer"
         );
+        assert!(is_busy(Some(&busy), "ses_busy"));
+        assert!(!is_busy(Some(&busy), "ses_free"));
+        assert!(!is_busy(None, "ses_busy"));
     }
 
     #[cfg(windows)]

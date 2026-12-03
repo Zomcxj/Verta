@@ -982,6 +982,8 @@ export type ClaudeState = {
   installed: boolean;
   /** This app has a process for the session right now. */
   running: boolean;
+  /** Another claude process is working on the session; a second one would overwrite its turns. */
+  busy: boolean;
   /** Tool requests the CLI is blocked on, if a pane was reopened mid-turn. */
   pending: PermissionRequest[];
 };
