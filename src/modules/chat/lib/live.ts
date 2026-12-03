@@ -10,6 +10,12 @@ export type LiveState = {
   running: boolean;
   blocks: ConversationBlock[];
   permissions: PermissionRequest[];
+  /**
+   * The claude message whose deltas are being appended. Its `message_start` names it, and the
+   * `assistant` line that settles it carries the same id - so the streamed block and the settled
+   * block are the same block, not two.
+   */
+  streamingMessage?: string;
 };
 
 /** A transcript that has just been read, with nothing running and nothing to approve. */
@@ -164,6 +170,7 @@ export function applyEvent(state: LiveState, payload: unknown): LiveState {
             action: text(data.action) ?? "",
             resources,
             message: text(data.message),
+            input: null,
           },
         ],
       };
@@ -235,4 +242,256 @@ function withTool(
   const blocks = state.blocks.slice();
   blocks[index] = { ...block, tool: update(block.tool) };
   return { ...state, blocks };
+}
+
+// ---------------------------------------------------------------------------
+// claude
+// ---------------------------------------------------------------------------
+
+/**
+ * Apply one line of claude's stream-json output.
+ *
+ * claude has no event bus: the lines are the CLI's own protocol, and the shapes the pane uses are
+ * `system:init`, the `stream_event` deltas, the settled `assistant` message, the `user` line that
+ * carries a tool's result, `control_request` for a tool that needs approval, and `result` at the
+ * end of a turn. Anything else - status lines, cost updates - returns the same state.
+ */
+export function applyClaudeLine(state: LiveState, line: unknown): LiveState {
+  let value = line;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return state;
+    }
+  }
+  if (typeof value !== "object" || value === null) return state;
+  const record = value as Record<string, unknown>;
+  const type = typeof record.type === "string" ? record.type : null;
+  if (type === null) return state;
+
+  switch (type) {
+    case "system": {
+      if (record.subtype !== "init") return state;
+      return state.running ? state : { ...state, running: true };
+    }
+    case "stream_event":
+      return withClaudeDelta(state, record.event);
+    case "assistant":
+      return withClaudeAssistant(state, record.message);
+    case "user":
+      return withClaudeToolResult(state, record.message);
+    case "control_request":
+      return withClaudeRequest(state, record);
+    case "result":
+      return state.running ? { ...state, running: false } : state;
+    default:
+      return state;
+  }
+}
+
+/** One token chunk of the reply or of the thought behind it. */
+function withClaudeDelta(state: LiveState, event: unknown): LiveState {
+  if (typeof event !== "object" || event === null) return state;
+  const record = event as { type?: unknown; message?: unknown; delta?: unknown };
+  if (record.type === "message_start") {
+    const id = messageIdOf(record.message) ?? state.streamingMessage;
+    return id === undefined || id === state.streamingMessage
+      ? state
+      : { ...state, streamingMessage: id };
+  }
+  if (record.type !== "content_block_delta") return state;
+  const delta = record.delta;
+  if (typeof delta !== "object" || delta === null) return state;
+  const { type, text } = delta as { type?: unknown; text?: unknown };
+  if (typeof text !== "string") return state;
+  const kind =
+    type === "thinking_delta"
+      ? "reasoning"
+      : type === "text_delta"
+        ? "text"
+        : null;
+  if (kind === null) return state;
+  return withClaudeText(state, kind, text, false);
+}
+
+/** The whole message, which settles whatever the deltas had accumulated. */
+function withClaudeAssistant(state: LiveState, message: unknown): LiveState {
+  if (typeof message !== "object" || message === null) return state;
+  const record = message as { id?: unknown; content?: unknown };
+  const id = messageIdOf(message) ?? state.streamingMessage ?? "current";
+  if (!Array.isArray(record.content)) return state;
+  let next: LiveState = { ...state, streamingMessage: id };
+  for (const item of record.content) {
+    if (typeof item !== "object" || item === null) continue;
+    const block = item as {
+      type?: unknown;
+      text?: unknown;
+      thinking?: unknown;
+      id?: unknown;
+      name?: unknown;
+      input?: unknown;
+    };
+    if (block.type === "text" && typeof block.text === "string") {
+      next = withClaudeText(next, "text", block.text, true);
+    } else if (block.type === "thinking" && typeof block.thinking === "string") {
+      next = withClaudeText(next, "reasoning", block.thinking, true);
+    } else if (block.type === "tool_use" && typeof block.id === "string") {
+      next = withClaudeTool(next, block.id, {
+        name: typeof block.name === "string" ? block.name : "tool",
+        status: "running",
+        input:
+          block.input === undefined || block.input === null
+            ? null
+            : JSON.stringify(block.input),
+        output: null,
+      });
+    }
+  }
+  return next;
+}
+
+/** The line that answers a tool call. */
+function withClaudeToolResult(state: LiveState, message: unknown): LiveState {
+  if (typeof message !== "object" || message === null) return state;
+  const content = (message as { content?: unknown }).content;
+  if (!Array.isArray(content)) return state;
+  let next = state;
+  for (const item of content) {
+    if (typeof item !== "object" || item === null) continue;
+    const result = item as {
+      type?: unknown;
+      tool_use_id?: unknown;
+      content?: unknown;
+      is_error?: unknown;
+    };
+    if (result.type !== "tool_result" || typeof result.tool_use_id !== "string") {
+      continue;
+    }
+    const output =
+      typeof result.content === "string"
+        ? result.content
+        : contentText(result.content);
+    next = withClaudeTool(next, result.tool_use_id, (tool) => ({
+      ...tool,
+      status: result.is_error === true ? "error" : "completed",
+      output: output ?? tool.output,
+    }));
+  }
+  return next;
+}
+
+/** A tool that stopped to ask. */
+function withClaudeRequest(state: LiveState, record: Record<string, unknown>): LiveState {
+  const requestId =
+    typeof record.request_id === "string" ? record.request_id : null;
+  const request = record.request;
+  if (requestId === null || typeof request !== "object" || request === null) {
+    return state;
+  }
+  const asked = request as { subtype?: unknown; tool_name?: unknown; input?: unknown };
+  if (asked.subtype !== "can_use_tool") return state;
+  if (state.permissions.some((pending) => pending.id === requestId)) return state;
+  const resources: string[] = [];
+  if (typeof asked.input === "object" && asked.input !== null) {
+    for (const value of Object.values(asked.input)) {
+      if (typeof value === "string") resources.push(value);
+      else if (Array.isArray(value)) {
+        for (const item of value) {
+          if (typeof item === "string") resources.push(item);
+        }
+      }
+    }
+  }
+  return {
+    ...state,
+    permissions: [
+      ...state.permissions,
+      {
+        id: requestId,
+        action: typeof asked.tool_name === "string" ? asked.tool_name : "tool",
+        resources,
+        message: null,
+        input: asked.input ?? null,
+      },
+    ],
+  };
+}
+
+/** Append to, or replace, the block one message keeps for one kind of content. */
+function withClaudeText(
+  state: LiveState,
+  kind: "text" | "reasoning",
+  text: string,
+  replace: boolean,
+): LiveState {
+  const id = `live:${state.streamingMessage ?? "current"}:${kind}`;
+  const index = state.blocks.findIndex((block) => block.id === id);
+  if (index === -1) {
+    return {
+      ...state,
+      blocks: [
+        ...state.blocks,
+        {
+          id,
+          role: "assistant",
+          kind,
+          atMs: 0,
+          text,
+          tool: null,
+          raw: null,
+        },
+      ],
+    };
+  }
+  const blocks = state.blocks.slice();
+  blocks[index] = {
+    ...blocks[index],
+    text: replace ? text : `${blocks[index].text ?? ""}${text}`,
+  };
+  return { ...state, blocks };
+}
+
+/** Upsert one tool block, keyed by the call's own id. */
+function withClaudeTool(
+  state: LiveState,
+  callId: string,
+  update:
+    | NonNullable<ConversationBlock["tool"]>
+    | ((tool: NonNullable<ConversationBlock["tool"]>) => NonNullable<ConversationBlock["tool"]>),
+): LiveState {
+  const index = state.blocks.findIndex((block) => block.id === callId);
+  if (index === -1) {
+    if (typeof update === "function") return state;
+    return {
+      ...state,
+      blocks: [
+        ...state.blocks,
+        {
+          id: callId,
+          role: "tool",
+          kind: "tool",
+          atMs: 0,
+          text: null,
+          tool: update,
+          raw: null,
+        },
+      ],
+    };
+  }
+  const block = state.blocks[index];
+  if (block.tool === null) return state;
+  const blocks = state.blocks.slice();
+  blocks[index] = {
+    ...block,
+    tool: typeof update === "function" ? update(block.tool) : update,
+  };
+  return { ...state, blocks };
+}
+
+/** The id claude gives one message, when the shape carries one. */
+function messageIdOf(message: unknown): string | undefined {
+  if (typeof message !== "object" || message === null) return undefined;
+  const id = (message as { id?: unknown }).id;
+  return typeof id === "string" ? id : undefined;
 }

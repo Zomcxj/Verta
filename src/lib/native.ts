@@ -972,6 +972,8 @@ export type PermissionRequest = {
   /** What it would touch: paths, commands, hosts. */
   resources: string[];
   message: string | null;
+  /** The arguments the tool would run with; claude's allow hands them back unchanged. */
+  input: unknown;
 };
 
 /** What a claude pane knows before it offers to send. */

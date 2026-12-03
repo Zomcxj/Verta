@@ -14,7 +14,7 @@ import {
 import { BlockView } from "./BlockView";
 import { Composer } from "./Composer";
 import { PermissionCards } from "./PermissionCards";
-import { applyEvent, emptyLive, type LiveState } from "./lib/live";
+import { applyClaudeLine, applyEvent, emptyLive, type LiveState } from "./lib/live";
 import { optimisticUser } from "./lib/optimistic";
 import { mergeOlder, shouldStickToBottom } from "./lib/paging";
 
@@ -135,6 +135,7 @@ export function ChatPane({ tab, visible }: Props) {
    * control the reader needs.
    */
   useEffect(() => {
+    if (tab.tool !== "opencode") return;
     let cancelled = false;
     void runningSessionIds(null).then((running) => {
       if (cancelled || running === null) return;
@@ -144,7 +145,34 @@ export function ChatPane({ tab, visible }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [tab.sessionId]);
+  }, [tab.tool, tab.sessionId]);
+
+  /**
+   * The same question for claude, asked of a different place.
+   *
+   * claude has no service: the only thing that knows whether a turn is in flight, or whether the
+   * CLI is blocked on a tool request the pane never drew, is this app's own process registry.
+   */
+  useEffect(() => {
+    if (tab.tool !== "claude" || !visible) return;
+    let cancelled = false;
+    void native
+      .claudeState(tab.sessionId)
+      .then((state) => {
+        if (cancelled) return;
+        setLive((current) => ({
+          ...current,
+          running: state.running,
+          permissions: state.pending,
+        }));
+      })
+      .catch(() => {
+        // No claude on this machine is a state the composer explains; the transcript still reads.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, tab.tool, tab.sessionId]);
 
   // The stream: one subscription per session, held while this pane exists.
   useEffect(() => {
@@ -156,6 +184,33 @@ export function ChatPane({ tab, visible }: Props) {
         else unlisten.push(off);
       });
     };
+    if (tab.tool === "claude") {
+      // claude's lines are its own protocol, not a service's event names.
+      keep(
+        listen<{ sessionId: string; line: string }>("claude://event", (event) => {
+          if (disposed) return;
+          if (event.payload?.sessionId !== tab.sessionId) return;
+          setLive((current) => applyClaudeLine(current, event.payload.line));
+        }),
+      );
+      keep(
+        listen<{ sessionId: string }>("claude://exit", (event) => {
+          if (disposed) return;
+          if (event.payload?.sessionId !== tab.sessionId) return;
+          // The process is gone; whatever it managed to write is in the transcript now.
+          setLive((current) =>
+            current.running ? { ...current, running: false } : current,
+          );
+          resync();
+        }),
+      );
+      return () => {
+        disposed = true;
+        for (const off of unlisten) off();
+        // Closing the pane closes the turn: a claude process left behind keeps spending quota.
+        void native.claudeClose(tab.sessionId).catch(() => undefined);
+      };
+    }
     keep(
       listen<string>("chat://event", (event) => {
         if (disposed) return;
@@ -178,7 +233,7 @@ export function ChatPane({ tab, visible }: Props) {
       for (const off of unlisten) off();
       void native.chatUnwatch(tab.sessionId).catch(() => undefined);
     };
-  }, [tab.sessionId, resync]);
+  }, [tab.tool, tab.sessionId, resync]);
 
   // A turn that has just ended: whatever it wrote is in the store now.
   useEffect(() => {
@@ -210,8 +265,10 @@ export function ChatPane({ tab, visible }: Props) {
   );
 
   const stop = useCallback(async () => {
-    await native.chatInterrupt(tab.sessionId);
-  }, [tab.sessionId]);
+    // claude's stop is a process kill; the session stays resumable, so nothing is lost.
+    if (tab.tool === "claude") await native.claudeStop(tab.sessionId);
+    else await native.chatInterrupt(tab.sessionId);
+  }, [tab.tool, tab.sessionId]);
 
   const replyPermission = useCallback(
     async (requestId: string, decision: "once" | "always" | "reject") => {
@@ -343,9 +400,7 @@ export function ChatPane({ tab, visible }: Props) {
         tool={tab.tool}
         sessionId={tab.sessionId}
         onSend={tab.tool === "opencode" ? send : undefined}
-        onStop={
-          tab.tool === "opencode" && live.running ? stop : undefined
-        }
+        onStop={live.running ? stop : undefined}
         unavailable={t("chat.sendUnsupported")}
       />
     </div>

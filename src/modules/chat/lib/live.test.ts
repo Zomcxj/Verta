@@ -1,6 +1,6 @@
 import type { ConversationBlock } from "@/lib/native";
 import { describe, expect, it } from "vitest";
-import { applyEvent, emptyLive } from "./live";
+import { applyClaudeLine, applyEvent, emptyLive } from "./live";
 
 function event(type: string, data: Record<string, unknown>, created = 1000) {
   return { id: "evt_1", created, type, data };
@@ -182,5 +182,129 @@ describe("applyEvent", () => {
       "earlier",
       "new reply",
     ]);
+  });
+});
+
+describe("applyClaudeLine", () => {
+  function line(value: unknown) {
+    return JSON.stringify(value);
+  }
+
+  function start(id = "m1") {
+    return line({
+      type: "stream_event",
+      event: { type: "message_start", message: { id, content: [] } },
+    });
+  }
+
+  function delta(kind: "text_delta" | "thinking_delta", text: string) {
+    return line({
+      type: "stream_event",
+      event: { type: "content_block_delta", delta: { type: kind, text } },
+    });
+  }
+
+  it("accumulates claude's text deltas into one block", () => {
+    let state = emptyLive([]);
+    state = applyClaudeLine(state, start());
+    state = applyClaudeLine(state, delta("text_delta", "hel"));
+    state = applyClaudeLine(state, delta("text_delta", "lo"));
+    expect(state.blocks).toHaveLength(1);
+    expect(state.blocks[0].kind).toBe("text");
+    expect(state.blocks[0].text).toBe("hello");
+  });
+
+  it("keeps a thought apart from the answer it belongs to", () => {
+    let state = emptyLive([]);
+    state = applyClaudeLine(state, start());
+    state = applyClaudeLine(state, delta("thinking_delta", "hmm"));
+    state = applyClaudeLine(state, delta("text_delta", "done"));
+    expect(state.blocks.map((block) => block.kind)).toEqual([
+      "reasoning",
+      "text",
+    ]);
+  });
+
+  it("settles a block from the whole assistant message", () => {
+    let state = emptyLive([]);
+    state = applyClaudeLine(state, start("m1"));
+    state = applyClaudeLine(state, delta("text_delta", "partial"));
+    state = applyClaudeLine(
+      state,
+      line({
+        type: "assistant",
+        message: { id: "m1", content: [{ type: "text", text: "complete" }] },
+      }),
+    );
+    const texts = state.blocks
+      .filter((block) => block.kind === "text")
+      .map((block) => block.text);
+    expect(texts).toEqual(["complete"]);
+  });
+
+  it("fills a tool block from the result that answers it", () => {
+    let state = applyClaudeLine(
+      emptyLive([]),
+      line({
+        type: "assistant",
+        message: {
+          id: "m1",
+          content: [
+            { type: "tool_use", id: "t1", name: "Bash", input: { command: "ls" } },
+          ],
+        },
+      }),
+    );
+    expect(state.blocks[0].tool).toMatchObject({ name: "Bash", status: "running" });
+    expect(state.blocks[0].tool?.input).toContain("ls");
+    state = applyClaudeLine(
+      state,
+      line({
+        type: "user",
+        message: {
+          content: [
+            { type: "tool_result", tool_use_id: "t1", content: "ok", is_error: false },
+          ],
+        },
+      }),
+    );
+    expect(state.blocks[0].tool).toMatchObject({ status: "completed", output: "ok" });
+  });
+
+  it("turns a tool request into a permission", () => {
+    const state = applyClaudeLine(
+      emptyLive([]),
+      line({
+        type: "control_request",
+        request_id: "req_1",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Bash",
+          input: { command: "rm -rf build" },
+        },
+      }),
+    );
+    expect(state.permissions).toHaveLength(1);
+    expect(state.permissions[0].action).toBe("Bash");
+    expect(state.permissions[0].resources.join(" ")).toContain("rm -rf build");
+  });
+
+  it("starts the turn at init and ends it at result", () => {
+    let state = applyClaudeLine(
+      emptyLive([]),
+      line({ type: "system", subtype: "init", session_id: "s" }),
+    );
+    expect(state.running).toBe(true);
+    state = applyClaudeLine(state, line({ type: "result", subtype: "success" }));
+    expect(state.running).toBe(false);
+  });
+
+  it("ignores a line it does not know, without copying the state", () => {
+    const state = emptyLive([]);
+    expect(
+      applyClaudeLine(state, line({ type: "system", subtype: "status" })),
+    ).toBe(state);
+    expect(applyClaudeLine(state, "not json")).toBe(state);
+    expect(applyClaudeLine(state, 42)).toBe(state);
   });
 });

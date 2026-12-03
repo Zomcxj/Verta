@@ -39,6 +39,9 @@ pub struct PermissionRequest {
     pub action: String,
     pub resources: Vec<String>,
     pub message: Option<String>,
+    /// The arguments the tool would run with. claude's allow has to hand them back as
+    /// `updatedInput`, and the pane is the only place that still has them; opencode has none.
+    pub input: Option<serde_json::Value>,
 }
 
 /// What a subscription reports to the pane.
@@ -242,6 +245,7 @@ fn permission_from_json(item: &serde_json::Value) -> PermissionRequest {
             .get("message")
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
+        input: None,
     }
 }
 
@@ -643,6 +647,7 @@ mod tests {
                 action: "shell".to_string(),
                 resources: vec!["rm -rf build".to_string()],
                 message: Some("delete build output".to_string()),
+                input: None,
             }]
         );
         assert_eq!(fixture.requests()[0].path, "/api/session/ses_1/permission");

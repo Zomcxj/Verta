@@ -132,6 +132,7 @@ pub(crate) fn permission_request(request_id: &str, request: &Value) -> Permissio
             .get("decision_reason")
             .and_then(Value::as_str)
             .map(str::to_string),
+        input: request.get("input").cloned(),
     }
 }
 
@@ -468,6 +469,7 @@ mod tests {
         assert_eq!(shown.action, "Bash");
         assert!(shown.resources.iter().any(|item| item == "rm -rf build"));
         assert!(shown.resources.iter().any(|item| item == "clean"));
+        assert_eq!(shown.input.expect("input")["command"], "rm -rf build");
     }
 
     #[test]

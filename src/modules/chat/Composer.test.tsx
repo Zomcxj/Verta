@@ -108,6 +108,7 @@ describe("PermissionCards", () => {
             action: "shell",
             resources: ["rm -rf build"],
             message: null,
+            input: null,
           },
         ],
         onReply: async () => {},
