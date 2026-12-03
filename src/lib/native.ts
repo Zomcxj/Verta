@@ -974,6 +974,16 @@ export type PermissionRequest = {
   message: string | null;
 };
 
+/** What a claude pane knows before it offers to send. */
+export type ClaudeState = {
+  /** claude is installed on this machine. */
+  installed: boolean;
+  /** This app has a process for the session right now. */
+  running: boolean;
+  /** Tool requests the CLI is blocked on, if a pane was reopened mid-turn. */
+  pending: PermissionRequest[];
+};
+
 export const native = {
   workspaceCurrentDir: () => invoke<string>("workspace_current_dir"),
   /**
@@ -1036,6 +1046,35 @@ export const native = {
    */
   chatWatch: (sessionId: string) => invoke<void>("chat_watch", { sessionId }),
   chatUnwatch: (sessionId: string) => invoke<void>("chat_unwatch", { sessionId }),
+  /**
+   * Send one message into a claude session.
+   *
+   * claude has no service: this app holds a process per session and writes one JSON line into it.
+   * `cwd` is the session's own directory, because that is where `--resume` has to run.
+   */
+  claudeSend: (sessionId: string, cwd: string, text: string) =>
+    invoke<void>("claude_send", { sessionId, cwd, text }),
+  /** Stop the turn by killing its process tree; the session stays resumable. */
+  claudeStop: (sessionId: string) =>
+    invoke<void>("claude_stop", { sessionId }),
+  claudePermissionReply: (
+    sessionId: string,
+    requestId: string,
+    decision: "allow" | "deny",
+    input?: unknown,
+  ) =>
+    invoke<void>("claude_permission_reply", {
+      sessionId,
+      requestId,
+      decision,
+      input: input ?? null,
+    }),
+  /** The pane is gone: kill its process. */
+  claudeClose: (sessionId: string) =>
+    invoke<void>("claude_close", { sessionId }),
+  /** What the pane asks before offering a send button. */
+  claudeState: (sessionId: string) =>
+    invoke<ClaudeState>("claude_state", { sessionId }),
   readFile: (path: string) =>
     invoke<ReadResult>("fs_read_file", {
       path,

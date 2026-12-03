@@ -654,6 +654,11 @@ pub fn run() {
             agent_sessions::chat_service::chat_permission_reply,
             agent_sessions::chat_service::chat_watch,
             agent_sessions::chat_service::chat_unwatch,
+            agent_sessions::claude_chat::claude_send,
+            agent_sessions::claude_chat::claude_stop,
+            agent_sessions::claude_chat::claude_permission_reply,
+            agent_sessions::claude_chat::claude_close,
+            agent_sessions::claude_chat::claude_state,
             agent_sessions::agent_sessions_delete,
             agent_sessions::agent_usage_events,
             agent_versions::agent_versions_check,
@@ -712,6 +717,8 @@ pub fn run() {
                     if let Some(state) = app.try_state::<control::ControlState>() {
                         state.shutdown();
                     }
+                    // A claude process left behind would keep spending the reader's quota.
+                    agent_sessions::claude_chat::kill_all();
                 }
                 // macOS delivers "Open With" files here, not as argv (cold and
                 // warm start, several at once). Seed the drain-once state and
