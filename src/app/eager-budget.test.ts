@@ -61,9 +61,11 @@ describe("startup bundle budget", () => {
     expect(lock).not.toMatch(/(?:@xterm\/|xterm-addon-|\bxterm@)/);
   });
 
+  // The scan walks the whole source graph; under a full parallel run that is seconds, not
+  // milliseconds, and the default five is not enough for it to finish.
   it("main window does not eagerly pull editor/AI/markdown stacks", () => {
     expect(heavyEagerHits("src/main.tsx")).toEqual([]);
-  });
+  }, 20_000);
 
   it("settings window does not eagerly pull editor/AI/markdown stacks", () => {
     expect(heavyEagerHits("src/settings/main.tsx")).toEqual([]);

@@ -86,6 +86,7 @@ describe("compositing budget", () => {
     expect(files).toContain(join("styles", "globals.css"));
   });
 
+  // Reads every source file; under a full parallel run that outlasts the default five seconds.
   it("creates no layer by default outside the allowlist", () => {
     const offenders: string[] = [];
     for (const file of files) {
@@ -99,7 +100,7 @@ describe("compositing budget", () => {
     expect(offenders, "add a reason to ALLOWED or remove the layer").toEqual(
       [],
     );
-  });
+  }, 20_000);
 
   it("keeps the allowlist honest", () => {
     for (const [file, { allows }] of Object.entries(ALLOWED)) {
