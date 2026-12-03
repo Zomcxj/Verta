@@ -15,6 +15,7 @@ import { BlockView } from "./BlockView";
 import { Composer } from "./Composer";
 import { PermissionCards } from "./PermissionCards";
 import { applyClaudeLine, applyEvent, emptyLive, type LiveState } from "./lib/live";
+import { loadDensity, nextDensity, saveDensity, type Density } from "./lib/density";
 import { optimisticUser } from "./lib/optimistic";
 import { mergeOlder, shouldStickToBottom } from "./lib/paging";
 
@@ -62,6 +63,8 @@ export function ChatPane({ tab, visible }: Props) {
   } | null>(null);
   /** A stop the reader asked for. The transcript has no such marker, so this screen owns it. */
   const [stopped, setStopped] = useState(false);
+  /** Whether thoughts and tool calls are one grey line, gone, or opened. */
+  const [density, setDensity] = useState<Density>(loadDensity);
   /** One read at a time: a scroll gesture is one request, not one per frame. */
   const inFlight = useRef(false);
   /** Whether the reader was at the bottom before the last update. */
@@ -421,15 +424,33 @@ export function ChatPane({ tab, visible }: Props) {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="shrink-0 truncate border-b border-border/60 px-3 py-1.5 text-xs text-muted-foreground">
-        {tab.title}
+      <div className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-1.5 text-xs text-muted-foreground">
+        <span className="min-w-0 flex-1 truncate">{tab.title}</span>
+        <button
+          type="button"
+          data-chat-density={density}
+          title={t("chat.densityHint")}
+          onClick={() => {
+            const next = nextDensity(density);
+            setDensity(next);
+            saveDensity(next);
+          }}
+          className="shrink-0 rounded border border-border/60 px-1.5 py-0.5 text-[10px] hover:bg-accent/40"
+        >
+          {t(`chat.density.${density}`)}
+        </button>
       </div>
       <div
         ref={scrollRef}
         onScroll={onScroll}
         data-chat-transcript=""
-        className="min-h-0 flex-1 overflow-y-auto px-3 py-2"
+        className="min-h-0 flex-1 overflow-y-auto px-4 py-3"
       >
+        {/* One reading column, whatever the pane is wide: a transcript stretched across a wide
+            window is a wall of text, and a bubble on the far right loses the turn it answers.
+            The size is the editor's own (13px), not the browser's 16: this is a panel beside the
+            code that produced it, and prose that outsizes the code reads as a different app. */}
+        <div className="mx-auto w-full max-w-3xl text-[13px] leading-relaxed [&_h1]:text-[15px] [&_h2]:text-[14px] [&_h3]:text-[13px] [&_pre]:text-[12px] [&_code]:text-[12px] [&_table]:text-[12px]">
         {error ? (
           <p className="text-xs text-destructive">
             {t("chat.loadFailed", { error })}
@@ -451,17 +472,17 @@ export function ChatPane({ tab, visible }: Props) {
                   key={item.key}
                   data-index={item.index}
                   ref={virtualizer.measureElement}
-                  className="absolute inset-x-0 top-0 pb-2"
+                  className="absolute inset-x-0 top-0"
                   style={{ transform: `translateY(${item.start}px)` }}
                 >
-                  <BlockView block={block} />
+                  <BlockView block={block} density={density} />
                 </div>
               );
             })}
           </div>
         )}
         {stopped ? (
-          <p data-chat-stopped="" className="pb-2 text-[10px] text-muted-foreground">
+          <p data-chat-stopped="" className="pt-1 pb-2 text-[10px] text-muted-foreground">
             {t("chat.stopped")}
           </p>
         ) : null}
@@ -470,6 +491,7 @@ export function ChatPane({ tab, visible }: Props) {
           answers={tab.tool === "claude" ? "two" : "three"}
           onReply={replyPermission}
         />
+        </div>
       </div>
       <Composer
         tool={tab.tool}

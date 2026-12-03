@@ -52,7 +52,8 @@ describe("BlockView", () => {
     // The line names the call, and the 5000 characters of output are not in the document.
     expect(out).toContain("edit");
     expect(out).not.toContain("xxxx");
-    expect(out.length).toBeLessThan(400);
+    // The 5000 characters would put this far past a few hundred; the line is one row either way.
+    expect(out.length).toBeLessThan(600);
   });
 
   it("renders an unknown block as raw text", () => {

@@ -2,28 +2,40 @@ import { cn } from "@/lib/utils";
 import type { ConversationBlock } from "@/lib/native";
 import { useT } from "@/modules/i18n";
 import { MarkdownRender } from "@/modules/markdown/MarkdownRender";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { chatBlockSummary, clampForDisplay, prettyJson } from "./lib/blocks";
+import type { Density } from "./lib/density";
 
 type Props = {
   block: ConversationBlock;
+  /** How much of a call's machinery is on screen. Collapsed, one grey line per call. */
+  density?: Density;
 };
 
 /**
  * One piece of a transcript, drawn by what it is rather than by which store it came from.
  *
- * Everything a tool carried - its arguments and its answer - starts collapsed: a tool part can
- * hold a whole file, and a pane that opens with it all in the document is unreadable and slow.
- * What is always on screen is the one line that says which call it was.
+ * The transcript is read as a conversation, not as a log: what the reader said is a bubble on the
+ * right, what came back is plain text at a reading width. Everything a tool carried - its
+ * arguments and its answer - starts collapsed and sits one shade quieter than the prose, so a turn
+ * with eight tool calls still reads as an answer. A tool part can hold a whole file, and a pane
+ * that opens with all of it in the document is unreadable and slow.
  */
-export function BlockView({ block }: Props) {
+export function BlockView({ block, density = "collapsed" }: Props) {
+  // A reader who hides the machinery is reading the conversation, not the work: the thoughts and
+  // the calls go entirely, while files and patches stay - those are what the answer is about.
+  const showMachinery = density !== "hidden";
   switch (block.kind) {
     case "text":
       return <TextBlock block={block} />;
     case "reasoning":
-      return <ReasoningBlock block={block} />;
+      return showMachinery ? (
+        <ReasoningBlock block={block} density={density} />
+      ) : null;
     case "tool":
-      return <ToolCallBlock block={block} />;
+      return showMachinery ? (
+        <ToolCallBlock block={block} density={density} />
+      ) : null;
     case "file":
       return <RowBlock block={block} labelKey="chat.file" kind="file" />;
     case "patch":
@@ -37,35 +49,48 @@ export function BlockView({ block }: Props) {
  * The body of the conversation: the user's words and the assistant's answer, as markdown.
  *
  * `path` is empty on purpose: a transcript is not a file, so relative images in it have
- * nothing to resolve against.
+ * nothing to resolve against. Neither side is labelled - a bubble on the right and prose on the
+ * left say who is speaking without a heading over every paragraph.
  */
 function TextBlock({ block }: { block: ConversationBlock }) {
-  const t = useT();
-  const role =
-    block.role === "user" ? t("chat.roleUser") : t("chat.roleAssistant");
+  const text = block.text ?? "";
+  if (block.role === "user") {
+    return (
+      <div data-chat-role="user" className="flex justify-end pb-3">
+        <div className="max-w-[85%] rounded-2xl bg-accent/50 px-3 py-2">
+          <MarkdownRender content={text} path="" />
+        </div>
+      </div>
+    );
+  }
   return (
-    <div
-      data-chat-role={block.role}
-      className={cn(
-        "flex flex-col gap-1",
-        block.role === "user" && "rounded-md bg-accent/40 px-3 py-2",
-      )}
-    >
-      <span className="text-[10px] font-medium text-muted-foreground">
-        {role}
-      </span>
-      <MarkdownRender content={block.text ?? ""} path="" />
+    <div data-chat-role={block.role} className="pb-2">
+      <MarkdownRender content={text} path="" />
     </div>
   );
 }
 
 /** What the agent was thinking: a preview line, and the whole thought on request. */
-function ReasoningBlock({ block }: { block: ConversationBlock }) {
+function ReasoningBlock({
+  block,
+  density,
+}: {
+  block: ConversationBlock;
+  density: Density;
+}) {
   const t = useT();
+  const text = block.text ?? "";
+  // A thought with no words in it is not a thought: drawing one leaves an empty control sitting
+  // in the middle of the answer.
+  if (text.trim() === "") return null;
   return (
-    <Disclosure label={t("chat.reasoning")} summary={chatBlockSummary(block)}>
+    <Disclosure
+      label={t("chat.reasoning")}
+      summary={chatBlockSummary(block)}
+      defaultOpen={density === "expanded"}
+    >
       <pre className="whitespace-pre-wrap break-words text-[11px] text-muted-foreground">
-        {block.text}
+        {text}
       </pre>
     </Disclosure>
   );
@@ -75,7 +100,13 @@ function ReasoningBlock({ block }: { block: ConversationBlock }) {
  * A tool call: which tool, whether it finished, and - only once opened - what it was given
  * and what it answered.
  */
-function ToolCallBlock({ block }: { block: ConversationBlock }) {
+function ToolCallBlock({
+  block,
+  density,
+}: {
+  block: ConversationBlock;
+  density: Density;
+}) {
   const t = useT();
   const tool = block.tool;
   if (!tool) return null;
@@ -86,6 +117,7 @@ function ToolCallBlock({ block }: { block: ConversationBlock }) {
       label={t("chat.tool")}
       summary={chatBlockSummary(block)}
       tone={tool.status === "error" ? "error" : "plain"}
+      defaultOpen={density === "expanded"}
     >
       <div className="flex flex-col gap-2">
         {input.text ? (
@@ -122,10 +154,10 @@ function RowBlock({
   return (
     <div
       data-chat-row={kind}
-      className="flex min-w-0 items-center gap-2 rounded-md border border-border/50 px-2 py-1 text-[11px]"
+      className="flex min-w-0 items-center gap-2 pb-1 text-[11px] text-muted-foreground"
     >
-      <span className="shrink-0 text-muted-foreground">{t(labelKey)}</span>
-      <span className="truncate">{block.text}</span>
+      <span className="shrink-0">{t(labelKey)}</span>
+      <span className="truncate font-mono opacity-70">{block.text}</span>
     </div>
   );
 }
@@ -145,35 +177,55 @@ function UnknownBlock({ block }: { block: ConversationBlock }) {
   );
 }
 
-/** A collapsed block: one line that names it, and its body only when asked for. */
+/**
+ * A collapsed block: one quiet line that names it, and its body only when asked for.
+ *
+ * Closed, it is a dot and a line of grey text with no box at all - a turn can hold a dozen of
+ * these, and a dozen boxes would read louder than the answer they belong to.
+ */
 function Disclosure({
   label,
   summary,
   tone = "plain",
+  defaultOpen = false,
   children,
 }: {
   label: string;
   summary: string;
   tone?: "plain" | "error";
+  defaultOpen?: boolean;
   children: React.ReactNode;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
+  // Switching density is a new decision about this block, so it replaces the old one.
+  useEffect(() => {
+    setOpen(defaultOpen);
+  }, [defaultOpen]);
   return (
     <div
       data-chat-disclosure=""
       className={cn(
-        "min-w-0 rounded-md border bg-card/40",
-        tone === "error" ? "border-destructive/50" : "border-border/50",
+        "min-w-0 pb-0.5",
+        open && "mb-1 rounded-md border bg-card/40",
+        open && (tone === "error" ? "border-destructive/50" : "border-border/50"),
       )}
     >
       <button
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((was) => !was)}
-        className="flex w-full min-w-0 items-center gap-2 px-2 py-1 text-left text-[11px] hover:bg-accent/40"
+        className="flex w-full min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-[11px] text-muted-foreground hover:bg-accent/40"
       >
-        <span className="shrink-0 text-muted-foreground">{label}</span>
-        <span className="min-w-0 flex-1 truncate font-mono">{summary}</span>
+        <span
+          className={cn(
+            "size-1.5 shrink-0 rounded-full",
+            tone === "error" ? "bg-destructive" : "bg-muted-foreground/40",
+          )}
+        />
+        <span className="shrink-0">{label}</span>
+        <span className="min-w-0 flex-1 truncate font-mono opacity-60">
+          {summary}
+        </span>
       </button>
       {open ? (
         <div className="min-w-0 border-t border-border/50 px-2 py-1.5">

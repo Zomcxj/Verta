@@ -103,7 +103,7 @@ export function Composer({ tool, sessionId, onSend, onStop, unavailable }: Props
     <div className="shrink-0 border-t border-border/60 px-3 py-2">
       <textarea
         value={text}
-        rows={3}
+        rows={2}
         placeholder={t("chat.draftPlaceholder")}
         onChange={(event) => setText(event.target.value)}
         onKeyDown={(event) => {
