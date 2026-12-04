@@ -1,6 +1,6 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { listen } from "@tauri-apps/api/event";
-import { native } from "@/lib/native";
+import { type Attachment, native } from "@/lib/native";
 import { useT } from "@/modules/i18n";
 import { runningSessionIds } from "@/modules/launcher/lib/sessions";
 import type { ChatTab } from "@/modules/tabs";
@@ -265,10 +265,10 @@ export function ChatPane({ tab, visible }: Props) {
    * the transcript alone; the store's own copy replaces it on the next read.
    */
   const send = useCallback(
-    async (text: string) => {
+    async (text: string, attachments: Attachment[]) => {
       if (tab.tool === "claude") {
         if (tab.cwd === undefined) throw new Error(t("chat.cwdUnknown"));
-        await native.claudeSend(tab.sessionId, tab.cwd, text);
+        await native.claudeSend(tab.sessionId, tab.cwd, text, attachments);
         setStopped(false);
         // claude announces a process, not a turn: the second message into the same process gets
         // no `init` line, so the turn is marked running here rather than waited for.
@@ -279,7 +279,7 @@ export function ChatPane({ tab, visible }: Props) {
         }));
         return;
       }
-      await native.chatSend(tab.sessionId, text);
+      await native.chatSend(tab.sessionId, text, attachments);
       setLive((current) => ({
         ...current,
         blocks: [...current.blocks, optimisticUser(text, Date.now())],

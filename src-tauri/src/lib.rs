@@ -659,6 +659,7 @@ pub fn run() {
             agent_sessions::claude_chat::claude_permission_reply,
             agent_sessions::claude_chat::claude_close,
             agent_sessions::claude_chat::claude_state,
+            agent_sessions::attachment::chat_attach,
             agent_sessions::agent_sessions_delete,
             agent_sessions::agent_usage_events,
             agent_versions::agent_versions_check,

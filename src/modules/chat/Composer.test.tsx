@@ -69,6 +69,22 @@ describe("Composer", () => {
     expect(html).toMatch(/disabled/);
   });
 
+  it("offers a way to attach a file beside the box", () => {
+    vi.stubGlobal("localStorage", memoryStorage());
+    const html = renderToString(
+      createElement(Composer, {
+        tool: "claude",
+        sessionId: "ses-abc",
+        onSend: async () => {},
+      }),
+    );
+    expect(eitherLanguage("chat.attach").some((label) => html.includes(label))).toBe(
+      true,
+    );
+    // No chip is drawn before anything is attached.
+    expect(html).not.toContain("data-chat-attachment");
+  });
+
   it("offers a stop button while a turn is running", () => {
     vi.stubGlobal("localStorage", memoryStorage());
     const html = renderToString(

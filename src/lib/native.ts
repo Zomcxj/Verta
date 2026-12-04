@@ -976,6 +976,21 @@ export type PermissionRequest = {
   input: unknown;
 };
 
+/**
+ * A file the reader attached to a message.
+ *
+ * Rust decides the kind and refuses what cannot be carried, so the pane never has to guess from
+ * an extension - and the same description drives both transports.
+ */
+export type Attachment = {
+  path: string;
+  /** The file's own name, which is what the agent is told it is. */
+  name: string;
+  mime: string;
+  kind: "image" | "pdf" | "text";
+  size: number;
+};
+
 /** What a claude pane knows before it offers to send. */
 export type ClaudeState = {
   /** claude is installed on this machine. */
@@ -1031,8 +1046,12 @@ export const native = {
    * The pane reads the store and never writes it; the service is the only writer. The call
    * returns once the message is queued, not when the agent has finished.
    */
-  chatSend: (sessionId: string, text: string) =>
-    invoke<void>("chat_send", { sessionId, text }),
+  chatSend: (sessionId: string, text: string, attachments?: Attachment[]) =>
+    invoke<void>("chat_send", {
+      sessionId,
+      text,
+      attachments: attachments ?? null,
+    }),
   /** Stop the session's agent; `false` means nothing was running. */
   chatInterrupt: (sessionId: string) =>
     invoke<boolean>("chat_interrupt", { sessionId }),
@@ -1056,8 +1075,18 @@ export const native = {
    * claude has no service: this app holds a process per session and writes one JSON line into it.
    * `cwd` is the session's own directory, because that is where `--resume` has to run.
    */
-  claudeSend: (sessionId: string, cwd: string, text: string) =>
-    invoke<void>("claude_send", { sessionId, cwd, text }),
+  claudeSend: (
+    sessionId: string,
+    cwd: string,
+    text: string,
+    attachments?: Attachment[],
+  ) =>
+    invoke<void>("claude_send", {
+      sessionId,
+      cwd,
+      text,
+      attachments: attachments ?? null,
+    }),
   /** Stop the turn by killing its process tree; the session stays resumable. */
   claudeStop: (sessionId: string) =>
     invoke<void>("claude_stop", { sessionId }),
@@ -1076,6 +1105,14 @@ export const native = {
   /** The pane is gone: kill its process. */
   claudeClose: (sessionId: string) =>
     invoke<void>("claude_close", { sessionId }),
+  /**
+   * Describe a file the reader means to attach, and refuse it here if it cannot be carried.
+   *
+   * Rust measures and classifies it once: the same answer decides how claude receives it (a
+   * content block or inlined text) and how opencode does (a `file:` URL).
+   */
+  chatAttach: (path: string) =>
+    invoke<Attachment>("chat_attach", { path }),
   /** What the pane asks before offering a send button. */
   claudeState: (sessionId: string) =>
     invoke<ClaudeState>("claude_state", { sessionId }),

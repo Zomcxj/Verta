@@ -149,12 +149,30 @@ async fn read_json(response: reqwest::Response) -> Result<serde_json::Value, Str
 ///
 /// `steer` delivers before the agent's next model call, so a message typed while it works is not
 /// held until the whole turn ends.
+///
+/// Attachments travel as `file:` URLs rather than as bytes: the service runs on this machine and
+/// opens them itself, so a 10 MB PDF costs nothing to send and the agent reads it the way it reads
+/// any other file in the project. The service's own limit is 20 MB per file.
 pub async fn send_prompt(
     service: &ServiceEndpoint,
     session_id: &str,
     text: &str,
+    attachments: &[super::attachment::Attachment],
 ) -> Result<(), String> {
     let client = client(Some(ONESHOT_TIMEOUT))?;
+    let mut body = serde_json::json!({ "text": text, "delivery": "steer" });
+    if !attachments.is_empty() {
+        let files: Vec<serde_json::Value> = attachments
+            .iter()
+            .map(|attachment| {
+                serde_json::json!({
+                    "uri": super::attachment::file_url(std::path::Path::new(&attachment.path)),
+                    "name": attachment.name,
+                })
+            })
+            .collect();
+        body["files"] = serde_json::Value::Array(files);
+    }
     let response = client
         .post(format!(
             "{}/api/session/{}/prompt",
@@ -163,7 +181,7 @@ pub async fn send_prompt(
         ))
         .basic_auth(SERVICE_USER, Some(&service.password))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(serde_json::json!({ "text": text, "delivery": "steer" }).to_string())
+        .body(body.to_string())
         .send()
         .await
         .map_err(|error| format!("cannot reach the opencode service: {error}"))?;
@@ -416,9 +434,19 @@ fn watch_state(session_id: &str, state: &str) -> serde_json::Value {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn chat_send(session_id: String, text: String) -> Result<(), String> {
+pub async fn chat_send(
+    session_id: String,
+    text: String,
+    attachments: Option<Vec<super::attachment::Attachment>>,
+) -> Result<(), String> {
     let service = endpoint()?;
-    send_prompt(&service, &session_id, &text).await
+    send_prompt(
+        &service,
+        &session_id,
+        &text,
+        &attachments.unwrap_or_default(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -589,7 +617,7 @@ mod tests {
     #[tokio::test]
     async fn a_prompt_goes_to_the_sessions_prompt_route_with_basic_auth() {
         let fixture = fixture_service(vec![(204, "")]);
-        send_prompt(&fixture.endpoint(), "ses_1", "hello")
+        send_prompt(&fixture.endpoint(), "ses_1", "hello", &[])
             .await
             .expect("send");
         let seen = fixture.requests();
@@ -602,9 +630,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_attached_file_travels_as_a_file_url_the_service_opens_itself() {
+        use super::super::attachment::{Attachment, AttachmentKind};
+        let fixture = fixture_service(vec![(204, "")]);
+        let attachment = Attachment {
+            path: r"D:\work\my spec.pdf".to_string(),
+            name: "my spec.pdf".to_string(),
+            mime: "application/pdf".to_string(),
+            kind: AttachmentKind::Pdf,
+            size: 1234,
+        };
+        send_prompt(&fixture.endpoint(), "ses_1", "read this", &[attachment])
+            .await
+            .expect("send");
+        let seen = fixture.requests();
+        // The bytes stay on disk: the service is local and opens the path itself.
+        assert!(
+            seen[0].body.contains("\"uri\":\"file:///D:/work/my%20spec.pdf\""),
+            "{}",
+            seen[0].body
+        );
+        assert!(seen[0].body.contains("\"name\":\"my spec.pdf\""), "{}", seen[0].body);
+        assert!(seen[0].body.contains("\"text\":\"read this\""), "{}", seen[0].body);
+    }
+
+    #[tokio::test]
+    async fn a_message_with_nothing_attached_sends_no_files_field() {
+        let fixture = fixture_service(vec![(204, "")]);
+        send_prompt(&fixture.endpoint(), "ses_1", "hello", &[])
+            .await
+            .expect("send");
+        assert!(!fixture.requests()[0].body.contains("files"));
+    }
+
+    #[tokio::test]
     async fn a_refused_prompt_carries_the_services_own_sentence() {
         let fixture = fixture_service(vec![(404, r#"{"message":"session not found"}"#)]);
-        let error = send_prompt(&fixture.endpoint(), "ses_missing", "hello")
+        let error = send_prompt(&fixture.endpoint(), "ses_missing", "hello", &[])
             .await
             .expect_err("refused");
         assert!(error.contains("session not found"), "{error}");

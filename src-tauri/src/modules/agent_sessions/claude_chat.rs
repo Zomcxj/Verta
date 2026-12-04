@@ -65,12 +65,56 @@ pub(crate) fn claude_args(session_id: &str) -> Vec<String> {
 }
 
 /// The one stdin line that is a user message. Exactly one line: the stream is line-delimited.
-pub(crate) fn user_line(text: &str) -> String {
-    serde_json::json!({
+///
+/// The order is attachments first, then the words: an image the message is about has to be in
+/// front of the sentence that refers to it. Text files are inlined with their names, because
+/// that is how a model is told which file it is reading; pictures and PDFs travel as base64
+/// content blocks, which is the only shape this CLI carries them in (verified against the
+/// installed claude: an image block is seen, a `text/plain` document block is silently dropped,
+/// a PDF document block is read).
+pub(crate) fn user_line_with(
+    text: &str,
+    attachments: &[super::attachment::Attachment],
+) -> Result<String, String> {
+    use super::attachment::{base64_of, text_of, AttachmentKind};
+
+    let mut content: Vec<serde_json::Value> = Vec::new();
+    for attachment in attachments {
+        let path = std::path::Path::new(&attachment.path);
+        match attachment.kind {
+            AttachmentKind::Text => {
+                let body = text_of(path)?;
+                content.push(serde_json::json!({
+                    "type": "text",
+                    "text": format!("<file name=\"{}\">
+{}
+</file>", attachment.name, body),
+                }));
+            }
+            kind => {
+                let data = base64_of(path)?;
+                let block = if kind == AttachmentKind::Pdf {
+                    "document"
+                } else {
+                    "image"
+                };
+                content.push(serde_json::json!({
+                    "type": block,
+                    "source": {
+                        "type": "base64",
+                        "media_type": attachment.mime,
+                        "data": data,
+                    },
+                }));
+            }
+        }
+    }
+    content.push(serde_json::json!({ "type": "text", "text": text }));
+    Ok(serde_json::json!({
         "type": "user",
-        "message": { "role": "user", "content": [{ "type": "text", "text": text }] },
+        "message": { "role": "user", "content": content },
     })
-    .to_string()
+    .to_string())
 }
 
 /// The one stdin line that answers a tool request.
@@ -327,8 +371,11 @@ pub async fn claude_send(
     session_id: String,
     cwd: String,
     text: String,
+    attachments: Option<Vec<super::attachment::Attachment>>,
 ) -> Result<(), String> {
     refuse_if_busy(busy_now().as_deref(), &session_id)?;
+    // Built before the process is started: an unreadable attachment must not leave a child behind.
+    let line = user_line_with(&text, &attachments.unwrap_or_default())?;
     let started = sessions().lock().expect("claude sessions").contains_key(&session_id);
     if !started {
         let (child, stdin) = spawn(&app, &session_id, &cwd)?;
@@ -344,7 +391,7 @@ pub async fn claude_send(
                 },
             );
     }
-    write_line(&session_id, &user_line(&text))
+    write_line(&session_id, &line)
 }
 
 #[tauri::command]
@@ -436,7 +483,7 @@ mod tests {
 
     #[test]
     fn a_user_message_is_one_stream_json_line() {
-        let line = user_line("hello \"world\"\nsecond line");
+        let line = user_line_with("hello \"world\"\nsecond line", &[]).expect("line");
         let value: Value = serde_json::from_str(&line).expect("json");
         assert_eq!(value["type"], "user");
         assert_eq!(value["message"]["role"], "user");
