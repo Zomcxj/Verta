@@ -19,7 +19,13 @@ type Props = {
   sessionId: string;
   /** Sends the text and whatever is attached; absent for a tool this pane cannot send to. */
   onSend?: (text: string, attachments: Attachment[]) => Promise<void>;
-  /** Present while a turn is running: the primary button stops it instead of sending. */
+  /**
+   * Present while a turn is running: a stop button appears beside the send button.
+   *
+   * Beside, not instead of: both agents take a message while they are working - opencode delivers
+   * it before its next model call, claude queues it - and having to stop a turn to say one more
+   * thing is a cost the reader should not pay for the button's simplicity.
+   */
   onStop?: () => Promise<void>;
   /** Why sending is unavailable, shown as the disabled button's own explanation. */
   unavailable?: string | null;
@@ -280,22 +286,21 @@ export function Composer({
               title={t("chat.stop")}
               aria-label={t("chat.stop")}
               onClick={stop}
-              className="grid size-7 shrink-0 place-items-center rounded-full bg-foreground text-background hover:opacity-90 disabled:opacity-50"
+              className="grid size-7 shrink-0 place-items-center rounded-full border border-border/70 text-muted-foreground hover:bg-accent/60 hover:text-foreground disabled:opacity-50"
             >
               <HugeiconsIcon icon={StopIcon} size={12} strokeWidth={2} />
             </button>
-          ) : (
-            <button
-              type="button"
-              disabled={!canSend}
-              title={onSend === undefined ? (unavailable ?? undefined) : t("chat.send")}
-              aria-label={t("chat.send")}
-              onClick={send}
-              className="grid size-7 shrink-0 place-items-center rounded-full bg-foreground text-background hover:opacity-90 disabled:opacity-30"
-            >
-              <HugeiconsIcon icon={ArrowUp01Icon} size={14} strokeWidth={2} />
-            </button>
-          )}
+          ) : null}
+          <button
+            type="button"
+            disabled={!canSend}
+            title={onSend === undefined ? (unavailable ?? undefined) : t("chat.send")}
+            aria-label={t("chat.send")}
+            onClick={send}
+            className="grid size-7 shrink-0 place-items-center rounded-full bg-foreground text-background hover:opacity-90 disabled:opacity-30"
+          >
+            <HugeiconsIcon icon={ArrowUp01Icon} size={14} strokeWidth={2} />
+          </button>
         </div>
       </div>
       {unavailable === null || unavailable === undefined ? null : (

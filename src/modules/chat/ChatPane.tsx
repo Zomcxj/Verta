@@ -494,6 +494,7 @@ export function ChatPane({ tab, visible }: Props) {
                   style={{ transform: `translateY(${item.start}px)` }}
                 >
                   <BlockView
+                    source={{ tool: tab.tool, sessionId: tab.sessionId }}
                     block={block}
                     density={density}
                     running={live.running}
@@ -524,11 +525,13 @@ export function ChatPane({ tab, visible }: Props) {
         // Inside the box, on its own row: what the next turn runs with belongs with the message
         // about to be sent, not in the header above the transcript.
         settings={
-          tab.tool === "claude" ? (
+          tab.tool === "claude" || tab.tool === "opencode" ? (
             <SessionSettings
+              tool={tab.tool}
               sessionId={tab.sessionId}
+              cwd={tab.cwd}
               reported={live.model}
-              disabled={live.running}
+              running={live.running}
             />
           ) : undefined
         }

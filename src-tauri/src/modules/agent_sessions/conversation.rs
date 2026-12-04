@@ -520,6 +520,27 @@ fn file_label(file: &Value) -> String {
     }
 }
 
+/// Whether a file part carries a picture this pane could draw on request.
+///
+/// The payload is a data URL of unbounded size, so a page never carries it: the pane draws the
+/// name and asks for the bytes only when the reader clicks. `None` means the payload is not
+/// something an `<img>` can take.
+pub(crate) fn image_url_of(file: &Value) -> Option<String> {
+    let url = file.get("url").and_then(Value::as_str)?;
+    let mime = file
+        .get("mime")
+        .and_then(Value::as_str)
+        .unwrap_or("image/png");
+    if !mime.starts_with("image/") {
+        return None;
+    }
+    // Already a data URL on this machine; a plain path would need a scheme the webview can load.
+    if url.starts_with("data:") {
+        return Some(url.to_string());
+    }
+    None
+}
+
 /// The files a `patch` part names, as one line.
 fn patch_files(part: &Value) -> String {
     let files: Vec<&str> = part
@@ -716,6 +737,23 @@ fn claude_line_blocks(
                         None,
                         index,
                     ),
+                    // A picture the reader sent or a tool returned: a file block, so the pane draws
+                    // it as one and asks for the bytes only when it is clicked.
+                    "image" => {
+                        let mime = item
+                            .get("source")
+                            .and_then(|source| source.get("media_type"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("image/png");
+                        push(
+                            "file",
+                            kind,
+                            Some(format!("image ({mime})")),
+                            None,
+                            None,
+                            index,
+                        );
+                    }
                     "tool_use" => {
                         let call = item.get("id").and_then(Value::as_str).unwrap_or("");
                         let answered = results.get(call);
@@ -770,6 +808,64 @@ fn truncate(text: &str) -> String {
         end -= 1;
     }
     text[..end].to_string()
+}
+
+/// The bytes of one picture in a transcript, as a data URL, for a block the reader clicked.
+///
+/// Read on demand rather than with the page: a page holds dozens of blocks and an attachment can be
+/// megabytes, so a page that carried its pictures would be the whole conversation in one response.
+#[tauri::command]
+pub async fn conversation_image(
+    tool: String,
+    session_id: String,
+    block_id: String,
+) -> Result<Option<String>, String> {
+    match tool.as_str() {
+        "opencode" => {
+            let store = super::opencode::default_db_path().ok_or(
+                "cannot locate the home directory, so the opencode store is unknown",
+            )?;
+            crate::modules::fs::blocking(move || {
+                opencode_image(&store, &session_id, &block_id)
+            })
+            .await
+        }
+        // A claude transcript keeps a picture as base64 in the line itself, and the pane reads
+        // that line as part of the page it already has; there is nothing more to fetch.
+        "claude" => Ok(None),
+        other => Err(format!("unsupported tool: {other}")),
+    }
+}
+
+/// One opencode attachment's data URL, by the block id the page gave it.
+///
+/// The block id is `<part id>:file:<index>` for a message's `files` array and the part id itself
+/// for a `file` part, so the part is found by its own id rather than by searching the session.
+fn opencode_image(store: &Path, session_id: &str, block_id: &str) -> Result<Option<String>, String> {
+    let conn = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("cannot open the opencode store: {error}"))?;
+    let part_id = block_id.split(":file:").next().unwrap_or(block_id);
+    let mut stmt = conn
+        .prepare("SELECT data FROM part WHERE id = ?1 AND session_id = ?2")
+        .map_err(|error| format!("cannot read the opencode store: {error}"))?;
+    let body: Option<String> = stmt
+        .query_row([part_id, session_id], |row| row.get(0))
+        .ok();
+    let Some(body) = body else {
+        return Ok(None);
+    };
+    let Ok(part) = serde_json::from_str::<Value>(&body) else {
+        return Ok(None);
+    };
+    if let Some(files) = part.get("files").and_then(Value::as_array) {
+        let index: usize = block_id
+            .rsplit(":file:")
+            .next()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        return Ok(files.get(index).and_then(image_url_of));
+    }
+    Ok(image_url_of(&part))
 }
 
 /// One page of a session's transcript, normalized for the chat pane.

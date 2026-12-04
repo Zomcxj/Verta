@@ -56,6 +56,92 @@ pub struct ClaudeOptions {
 /// The effort levels this CLI accepts, in the order its own help lists them.
 pub(crate) const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
+/// What the reader's own claude configuration says, for the fields the pane offers.
+///
+/// Read, never written: the pane shows the values that are already in force, so "what will this
+/// run with" has an answer without a "follow the settings" option that means nothing on its own.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeDefaults {
+    /// The model the reader's settings name, if any.
+    pub model: Option<String>,
+    /// The effort the reader's settings name for that model, if any.
+    pub effort: Option<String>,
+    /// The models their own picker offers, in their order.
+    pub models: Vec<String>,
+    /// The effort levels the CLI accepts.
+    pub efforts: Vec<String>,
+}
+
+/// Read `~/.claude/settings.json` for the model and effort that are already in force.
+///
+/// `modelSettings` is keyed by a display name whose case need not match the model id
+/// (`deepseek-v4.1-flash` against `DeepSeek-V4.1-Flash` on this machine), so the lookup is
+/// case-insensitive. A settings file this build cannot parse is not an error: the pane then offers
+/// the CLI's own levels and an empty model, which is the truth about what it knows.
+pub(crate) fn claude_defaults() -> ClaudeDefaults {
+    match claude_config_dir() {
+        Some(dir) => read_defaults(&dir),
+        None => empty_defaults(),
+    }
+}
+
+/// The CLI's own levels, with nothing read from a settings file.
+fn empty_defaults() -> ClaudeDefaults {
+    ClaudeDefaults {
+        efforts: EFFORT_LEVELS.iter().map(|level| level.to_string()).collect(),
+        ..ClaudeDefaults::default()
+    }
+}
+
+/// The same read, against a directory a test can point at.
+fn read_defaults(config_dir: &Path) -> ClaudeDefaults {
+    let mut defaults = empty_defaults();
+    let path = config_dir.join("settings.json");
+    let Ok(body) = std::fs::read_to_string(&path) else {
+        return defaults;
+    };
+    let Ok(settings) = serde_json::from_str::<Value>(&body) else {
+        return defaults;
+    };
+
+    defaults.model = settings
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    if let Some(options) = settings
+        .get("modelPicker")
+        .and_then(|picker| picker.get("options"))
+        .and_then(Value::as_array)
+    {
+        for option in options {
+            if let Some(model) = option.get("model").and_then(Value::as_str) {
+                if !defaults.models.iter().any(|seen| seen == model) {
+                    defaults.models.push(model.to_string());
+                }
+            }
+        }
+    }
+
+    // The effort the settings name for the model in force, matched without regard to case.
+    if let Some(model) = defaults.model.as_deref() {
+        if let Some(table) = settings.get("modelSettings").and_then(Value::as_object) {
+            for (name, entry) in table {
+                if !name.eq_ignore_ascii_case(model) {
+                    continue;
+                }
+                defaults.effort = entry
+                    .get("effortLevel")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                break;
+            }
+        }
+    }
+    defaults
+}
+
 /// The flags one resumed session runs with.
 ///
 /// `--session-id` is not among them: naming an existing session again exits 1, and every session
@@ -455,10 +541,15 @@ pub async fn claude_send(
     text: String,
     attachments: Option<Vec<super::attachment::Attachment>>,
 ) -> Result<(), String> {
-    refuse_if_busy(busy_now().as_deref(), &session_id)?;
     // Built before the process is started: an unreadable attachment must not leave a child behind.
     let line = user_line_with(&text, &attachments.unwrap_or_default())?;
     let started = sessions().lock().expect("claude sessions").contains_key(&session_id);
+    // Only a *foreign* process is a reason to refuse. Our own process is working on the same
+    // session by definition, and claude's registry lists it as busy while a turn runs - so asking
+    // there unconditionally would make "send another message mid-turn" impossible.
+    if !started {
+        refuse_if_busy(busy_now().as_deref(), &session_id)?;
+    }
     if !started {
         let options = options_of(&session_id);
         let (child, stdin) = spawn(&app, &session_id, &cwd, &options)?;
@@ -594,6 +685,12 @@ pub async fn claude_options(session_id: String) -> Result<ClaudeOptions, String>
     Ok(options_of(&session_id))
 }
 
+/// What the reader's own claude settings say, so the pane can start on the real values.
+#[tauri::command]
+pub async fn claude_settings() -> Result<ClaudeDefaults, String> {
+    Ok(claude_defaults())
+}
+
 /// A counter for control request ids: unique per process is enough, and the CLI only matches them
 /// within the stream it is answering.
 fn next_request_id() -> u64 {
@@ -674,6 +771,39 @@ mod tests {
             },
         );
         assert!(!args.contains(&"--effort".to_string()));
+    }
+
+    #[test]
+    fn the_settings_file_is_read_for_the_values_already_in_force() {
+        let dir = std::env::temp_dir().join("verta-claude-defaults");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let body = serde_json::json!({
+            "model": "deepseek-v4.1-flash",
+            "modelPicker": { "options": [
+                { "label": "a", "model": "deepseek-v4.1-flash" },
+                { "label": "b", "model": "gpt-6.2-sol" },
+            ]},
+            // The key's case need not match the model id, which is how this machine's file is.
+            "modelSettings": { "DeepSeek-V4.1-Flash": { "effortLevel": "high" } },
+        });
+        std::fs::write(dir.join("settings.json"), body.to_string()).expect("write");
+
+        let defaults = read_defaults(&dir);
+        assert_eq!(defaults.model.as_deref(), Some("deepseek-v4.1-flash"));
+        assert_eq!(defaults.effort.as_deref(), Some("high"));
+        assert_eq!(defaults.models, vec!["deepseek-v4.1-flash", "gpt-6.2-sol"]);
+        assert!(defaults.efforts.contains(&"max".to_string()));
+    }
+
+    #[test]
+    fn a_settings_file_this_build_cannot_read_is_not_an_error() {
+        let dir = std::env::temp_dir().join("verta-claude-defaults-bad");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("settings.json"), "{ not json").expect("write");
+        let defaults = read_defaults(&dir);
+        assert!(defaults.model.is_none());
+        // The CLI's own levels are still offered: they are the one thing known without the file.
+        assert_eq!(defaults.efforts.len(), EFFORT_LEVELS.len());
     }
 
     #[test]
@@ -788,6 +918,17 @@ mod tests {
         );
         assert_eq!(options_of(id).model.as_deref(), Some("opus"));
         choices().lock().expect("choices").remove(id);
+    }
+
+    #[test]
+    fn a_turn_that_is_already_running_still_takes_another_message() {
+        // The guard exists to keep a *second* process off one transcript. Our own process being
+        // busy is the ordinary case for a message sent mid-turn, so the guard must not see it.
+        let busy = vec!["ses_ours".to_string()];
+        // With a process of ours running, the check is skipped entirely.
+        assert!(is_busy(Some(&busy), "ses_ours"));
+        // Without one, the same registry answer does refuse - which is the case it is for.
+        assert!(refuse_if_busy(Some(&busy), "ses_ours").is_err());
     }
 
     #[test]

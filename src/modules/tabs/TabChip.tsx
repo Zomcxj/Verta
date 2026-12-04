@@ -32,7 +32,6 @@ import {
   GitCompareIcon,
   Globe02Icon,
   IncognitoIcon,
-  MessageMultiple01Icon,
   NoteIcon,
   PencilEdit02Icon,
   Tick02Icon,
@@ -567,14 +566,9 @@ export function TabIcon({ tab }: { tab: Tab }) {
     );
   }
   if (tab.kind === "chat") {
-    return (
-      <HugeiconsIcon
-        icon={MessageMultiple01Icon}
-        size={14}
-        strokeWidth={2}
-        className="shrink-0"
-      />
-    );
+    // The agent the conversation is with, not a generic speech bubble: a strip holding a claude
+    // chat, an opencode chat and a terminal for each has to be readable at a glance.
+    return <AgentIcon agent={tab.tool} size={14} className="shrink-0" />;
   }
   return <TerminalTabIcon tab={tab} />;
 }

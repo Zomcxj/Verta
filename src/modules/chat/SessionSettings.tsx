@@ -1,4 +1,11 @@
-import { EFFORT_LEVELS, type ClaudeOptions, type Effort, native } from "@/lib/native";
+import {
+  type ClaudeOptions,
+  type ClaudeSettings,
+  EFFORT_LEVELS,
+  type OpencodeModel,
+  type OpencodeSessionModel,
+  native,
+} from "@/lib/native";
 import { useT } from "@/modules/i18n";
 import { useEffect, useState } from "react";
 import {
@@ -9,112 +16,148 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 
-/** The value that stands for "whatever your own claude configuration says". */
-const UNSET = "unset";
-
 type Props = {
+  /** Which protocol the two controls speak: the two agents spell both differently. */
+  tool: "claude" | "opencode";
   sessionId: string;
-  /** The model the CLI says it is running, which is what the reader sees when one is known. */
+  /** The directory an opencode session lives in; its model catalogue is per directory. */
+  cwd?: string;
+  /** The model the CLI says it is running, which wins over anything saved. */
   reported: string | undefined;
-  disabled: boolean;
+  /**
+   * Whether a turn is in flight.
+   *
+   * Not a reason to disable the controls: both agents accept a change mid-turn, they just mean
+   * different things by it. opencode applies it from the next model call; claude switches model in
+   * place but has to restart its process to change effort, which ends the turn it was running.
+   */
+  running: boolean;
 };
 
+/** How a model is named in the opencode list: the provider, then the model. */
+function modelLabel(provider: string, model: string): string {
+  return `${provider} / ${model}`;
+}
+
 /**
- * Which model and how much thinking, for one claude session.
+ * Which model and how much thinking, for one session.
  *
- * Two different mechanisms behind one control, because the CLI offers two: a model switch is a
- * control request the running process answers in place, while effort only exists as a start-up
- * flag, so changing it restarts the process (`--resume` keeps the conversation). The pane says so
- * rather than pretending both are the same.
+ * Two agents, two protocols, one pair of controls. opencode answers both from its service and
+ * takes the change in place (`/api/session/{id}/model`); claude switches model through a
+ * `set_model` control request but has no such channel for effort, so that one restarts its process
+ * (`--resume` keeps the conversation).
  *
- * The model is a text field, not a list: this machine's claude is pointed at a proxy whose names
- * (`deepseek-v4.1-flash`, `gpt-6.2-sol`) are not the CLI's own aliases, and a fixed list would
- * offer names that do not exist here.
+ * Both start on the reader's own configuration rather than on an empty "follow the settings"
+ * option: claude's is read from its settings file, opencode's is what the session already says it
+ * is using. A value that is on screen is a value that is true.
  */
-export function SessionSettings({ sessionId, reported, disabled }: Props) {
+export function SessionSettings({ tool, sessionId, cwd, reported, running }: Props) {
   const t = useT();
-  const [options, setOptions] = useState<ClaudeOptions>({
-    model: null,
-    effort: null,
-  });
-  const [model, setModel] = useState("");
+  return tool === "claude" ? (
+    <ClaudeSettingsControls
+      sessionId={sessionId}
+      reported={reported}
+      running={running}
+      t={t}
+    />
+  ) : (
+    <OpencodeSettingsControls sessionId={sessionId} cwd={cwd} t={t} />
+  );
+}
+
+type Labels = ReturnType<typeof useT>;
+
+/** claude: the models the reader's picker names, and the CLI's own effort levels. */
+function ClaudeSettingsControls({
+  sessionId,
+  reported,
+  running,
+  t,
+}: {
+  sessionId: string;
+  reported: string | undefined;
+  running: boolean;
+  t: Labels;
+}) {
+  const [settings, setSettings] = useState<ClaudeSettings | null>(null);
+  const [chosen, setChosen] = useState<ClaudeOptions>({ model: null, effort: null });
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    void native
-      .claudeOptions(sessionId)
-      .then((loaded) => {
+    void Promise.all([
+      native.claudeSettings(),
+      native.claudeOptions(sessionId),
+    ])
+      .then(([own, session]) => {
         if (cancelled) return;
-        setOptions(loaded);
-        setModel(loaded.model ?? "");
+        setSettings(own);
+        setChosen(session);
       })
       .catch(() => {
-        // No process and no choice yet: the fields start empty, which is the truth.
+        // No settings file and no process: the CLI's own levels are still worth offering.
       });
     return () => {
       cancelled = true;
     };
   }, [sessionId]);
 
-  // What the CLI reports is the truth about what is running, so it wins over the saved choice.
-  const shownModel = reported ?? options.model ?? "";
+  // What the CLI reports is the truth about what is running; the saved choice fills the gap.
+  const model = reported ?? chosen.model ?? settings?.model ?? "";
+  const effort = chosen.effort ?? settings?.effort ?? "";
+  const models = settings?.models ?? [];
+  const efforts = settings?.efforts ?? [...EFFORT_LEVELS];
 
   return (
-    <div className="flex min-w-0 items-center gap-1 text-[10px]">
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          const wanted = model.trim();
-          if (wanted === "" || wanted === shownModel) return;
-          setError(null);
-          void native.claudeSetModel(sessionId, wanted).catch((failure: unknown) => {
-            setError(String(failure));
-          });
-        }}
-      >
-        <input
-          value={model}
-          disabled={disabled}
-          placeholder={shownModel || t("chat.modelPlaceholder")}
-          aria-label={t("chat.model")}
-          onChange={(event) => setModel(event.target.value)}
-          onBlur={(event) => {
-            const wanted = event.target.value.trim();
-            if (wanted === "" || wanted === shownModel) return;
-            setError(null);
-            void native.claudeSetModel(sessionId, wanted).catch((failure: unknown) => {
-              setError(String(failure));
-            });
-          }}
-          className="h-6 w-40 rounded-md bg-transparent px-1 font-mono text-[11px] text-muted-foreground outline-none hover:bg-accent/60 focus:bg-accent/60 disabled:opacity-50"
-        />
-      </form>
+    <>
       <Select
-        value={options.effort ?? UNSET}
-        disabled={disabled}
-        onValueChange={(value) => {
+        value={model}
+        disabled={models.length === 0}
+        onValueChange={(next) => {
           setError(null);
-          const effort = value === UNSET ? null : (value as Effort);
+          setChosen((current) => ({ ...current, model: next }));
           void native
-            .claudeSetEffort(sessionId, effort ?? "")
-            .then(() => setOptions((current) => ({ ...current, effort })))
+            .claudeSetModel(sessionId, next)
             .catch((failure: unknown) => setError(String(failure)));
         }}
       >
         <SelectTrigger
-          className="h-6 w-24 gap-1 rounded-md border-0 bg-transparent px-1 text-[11px] text-muted-foreground hover:bg-accent/60"
+          className="h-6 max-w-44 gap-1 rounded-md border-0 bg-transparent px-1 font-mono text-[11px] text-muted-foreground hover:bg-accent/60"
+          aria-label={t("chat.model")}
+        >
+          <SelectValue placeholder={model || t("chat.model")} />
+        </SelectTrigger>
+        <SelectContent>
+          {(models.includes(model) || model === "" ? models : [model, ...models]).map(
+            (name) => (
+              <SelectItem key={name} value={name} className="font-mono text-xs">
+                {name}
+              </SelectItem>
+            ),
+          )}
+        </SelectContent>
+      </Select>
+      <Select
+        value={effort}
+        disabled={effort === ""}
+        onValueChange={(next) => {
+          setError(null);
+          setChosen((current) => ({ ...current, effort: next }));
+          void native
+            .claudeSetEffort(sessionId, next)
+            .catch((failure: unknown) => setError(String(failure)));
+        }}
+      >
+        <SelectTrigger
+          className="h-6 w-20 gap-1 rounded-md border-0 bg-transparent px-1 text-[11px] text-muted-foreground capitalize hover:bg-accent/60"
           aria-label={t("chat.effort")}
-          title={t("chat.effortHint")}
+          title={running ? t("chat.effortRestarts") : t("chat.effortHint")}
         >
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value={UNSET} className="text-xs">
-            {t("chat.effortDefault")}
-          </SelectItem>
-          {EFFORT_LEVELS.map((level) => (
-            <SelectItem key={level} value={level} className="text-xs">
+          {efforts.map((level) => (
+            <SelectItem key={level} value={level} className="text-xs capitalize">
               {level}
             </SelectItem>
           ))}
@@ -125,6 +168,145 @@ export function SessionSettings({ sessionId, reported, disabled }: Props) {
           {error}
         </span>
       )}
-    </div>
+    </>
+  );
+}
+
+/** opencode: both controls come from the service, and both are changed through it. */
+function OpencodeSettingsControls({
+  sessionId,
+  cwd,
+  t,
+}: {
+  sessionId: string;
+  cwd?: string;
+  t: Labels;
+}) {
+  const [current, setCurrent] = useState<OpencodeSessionModel | null>(null);
+  const [models, setModels] = useState<OpencodeModel[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([
+      native.chatModel(sessionId, cwd ?? null),
+      native.chatModels(cwd ?? null),
+    ])
+      .then(([session, catalogue]) => {
+        if (cancelled) return;
+        setCurrent(session);
+        setModels(catalogue);
+      })
+      .catch(() => {
+        // No service is a state the composer already explains; the controls stay empty.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [cwd, sessionId]);
+
+  const provider = current?.providerID ?? "";
+  const model = current?.model ?? "";
+  const variant = current?.variant ?? "";
+  // The variants belong to the model, so they come from the catalogue entry for it.
+  const variants =
+    models.find((item) => item.id === model && item.providerID === provider)?.variants ??
+    current?.variants ??
+    [];
+
+  const apply = (next: {
+    provider?: string;
+    model?: string;
+    variant?: string;
+  }) => {
+    const wanted = {
+      provider: next.provider ?? provider,
+      model: next.model ?? model,
+      variant: next.variant ?? variant,
+    };
+    if (wanted.provider === "" || wanted.model === "") return;
+    setError(null);
+    setCurrent((seen) =>
+      seen === null
+        ? seen
+        : {
+            ...seen,
+            providerID: wanted.provider,
+            model: wanted.model,
+            variant: wanted.variant,
+            variants: next.model === undefined ? seen.variants : [],
+          },
+    );
+    void native
+      .chatSetModel(
+        sessionId,
+        wanted.provider,
+        wanted.model,
+        wanted.variant === "" ? null : wanted.variant,
+      )
+      .catch((failure: unknown) => setError(String(failure)));
+  };
+
+  return (
+    <>
+      <Select
+        value={model === "" ? "" : modelLabel(provider, model)}
+        disabled={models.length === 0}
+        onValueChange={(next) => {
+          const picked = models.find(
+            (item) => modelLabel(item.providerID, item.id) === next,
+          );
+          if (picked === undefined) return;
+          // A model with variants starts on its first one; the old variant may not exist on it.
+          apply({
+            provider: picked.providerID,
+            model: picked.id,
+            variant: picked.variants[0] ?? "",
+          });
+        }}
+      >
+        <SelectTrigger
+          className="h-6 max-w-56 gap-1 rounded-md border-0 bg-transparent px-1 font-mono text-[11px] text-muted-foreground hover:bg-accent/60"
+          aria-label={t("chat.model")}
+        >
+          <SelectValue placeholder={t("chat.model")} />
+        </SelectTrigger>
+        <SelectContent>
+          {models.map((item) => (
+            <SelectItem
+              key={`${item.providerID}/${item.id}`}
+              value={modelLabel(item.providerID, item.id)}
+              className="font-mono text-xs"
+            >
+              {modelLabel(item.providerID, item.id)}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <Select
+        value={variant}
+        disabled={variants.length === 0}
+        onValueChange={(next) => apply({ variant: next })}
+      >
+        <SelectTrigger
+          className="h-6 w-20 gap-1 rounded-md border-0 bg-transparent px-1 text-[11px] text-muted-foreground capitalize hover:bg-accent/60"
+          aria-label={t("chat.effort")}
+        >
+          <SelectValue placeholder={t("chat.effort")} />
+        </SelectTrigger>
+        <SelectContent>
+          {variants.map((level) => (
+            <SelectItem key={level} value={level} className="text-xs capitalize">
+              {level}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      {error === null ? null : (
+        <span className="max-w-40 truncate text-destructive" title={error}>
+          {error}
+        </span>
+      )}
+    </>
   );
 }

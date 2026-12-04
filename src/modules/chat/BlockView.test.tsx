@@ -5,6 +5,8 @@ import type { ConversationBlock } from "@/lib/native";
 import { BlockView } from "./BlockView";
 import { chatBlockSummary } from "./lib/blocks";
 
+const SOURCE = { tool: "opencode", sessionId: "ses_1" };
+
 function block(over: Partial<ConversationBlock>): ConversationBlock {
   return {
     id: "b1",
@@ -19,10 +21,22 @@ function block(over: Partial<ConversationBlock>): ConversationBlock {
 }
 
 function html(value: ConversationBlock): string {
-  return renderToString(createElement(BlockView, { block: value }));
+  return renderToString(createElement(BlockView, { source: SOURCE, block: value }));
 }
 
 describe("BlockView", () => {
+  it("draws a picture only when it is asked for", () => {
+    // A page holds dozens of blocks and an attachment can be megabytes: the line is all that is
+    // drawn until the reader clicks, and no <img> is in the document before that.
+    const shot = block({ kind: "file", text: "shot.png (image/png)" });
+    const out = html(shot);
+    expect(out).toContain("shot.png");
+    expect(out).not.toContain("<img");
+    // A file that is not a picture has nothing to open, so it is not a button either.
+    const notes = block({ kind: "file", text: "notes.md (text/markdown)" });
+    expect(html(notes)).not.toContain("<button");
+  });
+
   it("does not put a file payload in the document", () => {
     const file = block({
       kind: "file",

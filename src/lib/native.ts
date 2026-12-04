@@ -991,15 +991,46 @@ export type Attachment = {
   size: number;
 };
 
+/** One model opencode offers in a directory, with the variants it accepts. */
+export type OpencodeModel = {
+  id: string;
+  providerID: string;
+  name: string;
+  variants: string[];
+};
+
+/** An opencode session's model, as the service reports it. */
+export type OpencodeSessionModel = {
+  model: string | null;
+  providerID: string | null;
+  variant: string | null;
+  variants: string[];
+};
+
+/** What the reader's own claude settings say, so a pane starts on the real values. */
+export type ClaudeSettings = {
+  model: string | null;
+  effort: string | null;
+  /** The models their own picker offers, in their order. */
+  models: string[];
+  /** The effort levels the CLI accepts. */
+  efforts: string[];
+};
+
 /** The effort levels the installed claude accepts, in its own order. */
 export const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type Effort = (typeof EFFORT_LEVELS)[number];
 
-/** What this session's next claude process runs with. Both are optional: unset means the reader's
- * own claude configuration decides. */
+/**
+ * What this session's next claude process runs with.
+ *
+ * A string rather than the `Effort` union: the value can come from the reader's own settings file,
+ * which this build does not own and does not validate - the CLI is what decides whether it is a
+ * level it knows.
+ */
 export type ClaudeOptions = {
   model: string | null;
-  effort: Effort | null;
+  effort: string | null;
 };
 
 /** What a claude pane knows before it offers to send. */
@@ -1063,6 +1094,20 @@ export const native = {
       text,
       attachments: attachments ?? null,
     }),
+  /** The models opencode offers in one directory. */
+  chatModels: (directory: string | null) =>
+    invoke<OpencodeModel[]>("chat_models", { directory }),
+  /** One opencode session's model and the variants its model accepts. */
+  chatModel: (sessionId: string, directory: string | null) =>
+    invoke<OpencodeSessionModel>("chat_model", { sessionId, directory }),
+  /** Change an opencode session's model from its next call on. */
+  chatSetModel: (
+    sessionId: string,
+    provider: string,
+    model: string,
+    variant: string | null,
+  ) =>
+    invoke<void>("chat_set_model", { sessionId, provider, model, variant }),
   /** Stop the session's agent; `false` means nothing was running. */
   chatInterrupt: (sessionId: string) =>
     invoke<boolean>("chat_interrupt", { sessionId }),
@@ -1133,9 +1178,19 @@ export const native = {
   /** What this session will run with next, whether or not a process is up. */
   claudeOptions: (sessionId: string) =>
     invoke<ClaudeOptions>("claude_options", { sessionId }),
+  /** What the reader's own claude settings say, read once per pane. */
+  claudeSettings: () => invoke<ClaudeSettings>("claude_settings"),
   /** What the pane asks before offering a send button. */
   claudeState: (sessionId: string) =>
     invoke<ClaudeState>("claude_state", { sessionId }),
+  /**
+   * The data URL of one picture in a transcript, for a block the reader clicked.
+   *
+   * Read on demand: a page holds dozens of blocks and an attachment can be megabytes, so a page
+   * that carried its pictures would be the whole conversation in one response.
+   */
+  conversationImage: (tool: string, sessionId: string, blockId: string) =>
+    invoke<string | null>("conversation_image", { tool, sessionId, blockId }),
   readFile: (path: string) =>
     invoke<ReadResult>("fs_read_file", {
       path,

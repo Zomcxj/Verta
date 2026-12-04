@@ -59,6 +59,24 @@ pub(crate) enum WatchSignal<'a> {
 // ---------------------------------------------------------------------------
 
 /// Where the service is, or a sentence saying it is not running.
+/// Percent-encode a value for a query string.
+///
+/// Only what a query cannot carry literally is escaped; this is not a general URL encoder, and it
+/// is not used on paths (`path_segment` is what those go through).
+fn urlencode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':');
+        if keep {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn endpoint() -> Result<ServiceEndpoint, String> {
     let state = dirs::home_dir()
         .map(|home| home.join(service_turns::SERVICE_FILE))
@@ -449,6 +467,222 @@ pub async fn chat_send(
     .await
 }
 
+/// One session's model and the variants the service offers for it.
+///
+/// opencode keeps the choice on the session itself (`model: {id, providerID, variant}`) and the
+/// variants come from the model catalogue for the session's own directory, so both are read from
+/// the service rather than guessed from a config file.
+pub async fn session_model(
+    service: &ServiceEndpoint,
+    session_id: &str,
+    directory: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let client = client(Some(ONESHOT_TIMEOUT))?;
+    let session = read_json(
+        client
+            .get(format!(
+                "{}/api/session/{}",
+                service.url,
+                path_segment(session_id)
+            ))
+            .basic_auth(SERVICE_USER, Some(&service.password))
+            .send()
+            .await
+            .map_err(|error| format!("cannot reach the opencode service: {error}"))?,
+    )
+    .await?;
+    let model = session
+        .get("data")
+        .and_then(|data| data.get("model"))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+
+    // The variants are per model, and the catalogue is per directory: a model offered in one
+    // project need not exist in another.
+    // Built by hand rather than through `query`: this build of reqwest has that feature off, and
+    // one parameter is not worth turning it on for.
+    let url = match directory {
+        Some(directory) => format!(
+            "{}/api/model?directory={}",
+            service.url,
+            urlencode(directory)
+        ),
+        None => format!("{}/api/model", service.url),
+    };
+    let catalogue = read_json(
+        client
+            .get(url)
+            .basic_auth(SERVICE_USER, Some(&service.password))
+            .send()
+            .await
+            .map_err(|error| format!("cannot reach the opencode service: {error}"))?,
+    )
+    .await?;
+
+    let wanted = (
+        model.get("id").and_then(|id| id.as_str()),
+        model.get("providerID").and_then(|id| id.as_str()),
+    );
+    let mut variants: Vec<String> = Vec::new();
+    if let (Some(id), Some(provider)) = wanted {
+        let items = catalogue
+            .get("data")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for item in items {
+            let same = item.get("id").and_then(|value| value.as_str()) == Some(id)
+                && item.get("providerID").and_then(|value| value.as_str()) == Some(provider);
+            if !same {
+                continue;
+            }
+            if let Some(list) = item.get("variants").and_then(serde_json::Value::as_array) {
+                for variant in list {
+                    if let Some(name) = variant.get("id").and_then(|value| value.as_str()) {
+                        variants.push(name.to_string());
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    Ok(serde_json::json!({
+        "model": model.get("id").and_then(|value| value.as_str()),
+        "providerID": model.get("providerID").and_then(|value| value.as_str()),
+        "variant": model.get("variant").and_then(|value| value.as_str()),
+        "variants": variants,
+    }))
+}
+
+/// Every model the service offers for one directory, with the variants each one accepts.
+///
+/// The catalogue is per directory: a model configured in one project need not exist in another, so
+/// the pane asks about the session's own.
+pub async fn models_for(
+    service: &ServiceEndpoint,
+    directory: Option<&str>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let client = client(Some(ONESHOT_TIMEOUT))?;
+    let url = match directory {
+        Some(directory) => format!(
+            "{}/api/model?directory={}",
+            service.url,
+            urlencode(directory)
+        ),
+        None => format!("{}/api/model", service.url),
+    };
+    let catalogue = read_json(
+        client
+            .get(url)
+            .basic_auth(SERVICE_USER, Some(&service.password))
+            .send()
+            .await
+            .map_err(|error| format!("cannot reach the opencode service: {error}"))?,
+    )
+    .await?;
+    let items = catalogue
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(serde_json::Value::as_str)?;
+            let provider = item
+                .get("providerID")
+                .and_then(serde_json::Value::as_str)?;
+            let variants: Vec<String> = item
+                .get("variants")
+                .and_then(serde_json::Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|variant| {
+                            variant
+                                .get("id")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(serde_json::json!({
+                "id": id,
+                "providerID": provider,
+                "name": item
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(id),
+                "variants": variants,
+            }))
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn chat_models(directory: Option<String>) -> Result<Vec<serde_json::Value>, String> {
+    let service = endpoint()?;
+    models_for(&service, directory.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn chat_model(
+    session_id: String,
+    directory: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let service = endpoint()?;
+    session_model(&service, &session_id, directory.as_deref()).await
+}
+
+/// Change the session's model from its next call on.
+pub async fn set_session_model(
+    service: &ServiceEndpoint,
+    session_id: &str,
+    provider: &str,
+    model: &str,
+    variant: Option<&str>,
+) -> Result<(), String> {
+    let client = client(Some(ONESHOT_TIMEOUT))?;
+    let mut body = serde_json::json!({
+        "model": { "id": model, "providerID": provider },
+    });
+    if let Some(variant) = variant {
+        body["model"]["variant"] = serde_json::Value::String(variant.to_string());
+    }
+    let response = client
+        .post(format!(
+            "{}/api/session/{}/model",
+            service.url,
+            path_segment(session_id)
+        ))
+        .basic_auth(SERVICE_USER, Some(&service.password))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach the opencode service: {error}"))?;
+    expect_success(response).await.map(|_| ())
+}
+
+#[tauri::command]
+pub async fn chat_set_model(
+    session_id: String,
+    provider: String,
+    model: String,
+    variant: Option<String>,
+) -> Result<(), String> {
+    let service = endpoint()?;
+    set_session_model(
+        &service,
+        &session_id,
+        &provider,
+        &model,
+        variant.as_deref(),
+    )
+    .await
+}
+
 #[tauri::command]
 pub async fn chat_interrupt(session_id: String) -> Result<bool, String> {
     let service = endpoint()?;
@@ -670,6 +904,57 @@ mod tests {
             .await
             .expect_err("refused");
         assert!(error.contains("session not found"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_sessions_model_is_read_from_the_session_and_its_variants_from_the_catalogue() {
+        let fixture = fixture_service(vec![
+            (
+                200,
+                r#"{"data":{"id":"ses_1","model":{"id":"glm-5.3-flash","providerID":"workbuddy","variant":"max"}}}"#,
+            ),
+            (
+                200,
+                r#"{"data":[{"id":"glm-5.3-flash","providerID":"workbuddy","variants":[{"id":"high"},{"id":"max"}]}]}"#,
+            ),
+        ]);
+        let seen = session_model(&fixture.endpoint(), "ses_1", Some(r"D:\VsPro\Verta"))
+            .await
+            .expect("model");
+        assert_eq!(seen["model"], "glm-5.3-flash");
+        assert_eq!(seen["providerID"], "workbuddy");
+        assert_eq!(seen["variant"], "max");
+        assert_eq!(seen["variants"], serde_json::json!(["high", "max"]));
+        // The catalogue is asked about this session's directory: a model need not exist in another.
+        assert!(fixture.requests()[1].path.contains("directory="), "{:?}", fixture.requests()[1].path);
+    }
+
+    #[tokio::test]
+    async fn a_model_change_names_the_provider_the_model_and_the_variant() {
+        let fixture = fixture_service(vec![(204, "")]);
+        set_session_model(
+            &fixture.endpoint(),
+            "ses_1",
+            "workbuddy",
+            "gpt-6.2-sol",
+            Some("xhigh"),
+        )
+        .await
+        .expect("set");
+        let seen = fixture.requests();
+        assert_eq!(seen[0].path, "/api/session/ses_1/model");
+        let body: serde_json::Value = serde_json::from_str(&seen[0].body).expect("json");
+        assert_eq!(body["model"]["id"], "gpt-6.2-sol");
+        assert_eq!(body["model"]["providerID"], "workbuddy");
+        assert_eq!(body["model"]["variant"], "xhigh");
+    }
+
+    #[test]
+    fn a_directory_becomes_a_query_value_a_url_can_carry() {
+        // A backslash is not legal in a query string, so it is escaped and the service decodes it
+        // back; a space is escaped the same way.
+        assert_eq!(urlencode("D:\\VsPro\\Verta"), "D:%5CVsPro%5CVerta");
+        assert_eq!(urlencode("C:/work/a b"), "C:/work/a%20b");
     }
 
     #[tokio::test]

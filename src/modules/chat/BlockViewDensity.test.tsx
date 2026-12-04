@@ -5,6 +5,8 @@ import type { ConversationBlock } from "@/lib/native";
 import { BlockView } from "./BlockView";
 import { nextDensity } from "./lib/density";
 
+const SOURCE = { tool: "opencode", sessionId: "ses_1" };
+
 function block(over: Partial<ConversationBlock>): ConversationBlock {
   return {
     id: "b1",
@@ -36,7 +38,7 @@ const call = block({
 
 function html(value: ConversationBlock, density?: "collapsed" | "hidden" | "expanded") {
   return renderToString(
-    createElement(BlockView, density === undefined ? { block: value } : { block: value, density }),
+    createElement(BlockView, density === undefined ? { source: SOURCE, block: value } : { source: SOURCE, block: value, density }),
   );
 }
 
@@ -86,7 +88,7 @@ describe("BlockView density", () => {
     const live = block({ id: "live:m1:reasoning", kind: "reasoning", text: "thinking" });
     expect(
       renderToString(
-        createElement(BlockView, { block: live, density: "collapsed", running: true }),
+        createElement(BlockView, { source: SOURCE, block: live, density: "collapsed", running: true }),
       ),
     ).toContain('data-chat-light="running"');
     expect(html(live)).toContain('data-chat-light="done"');

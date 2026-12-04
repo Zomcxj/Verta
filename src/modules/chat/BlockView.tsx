@@ -1,5 +1,5 @@
 import { cn } from "@/lib/utils";
-import type { ConversationBlock } from "@/lib/native";
+import { type ConversationBlock, native } from "@/lib/native";
 import { useT } from "@/modules/i18n";
 import { MarkdownRender } from "@/modules/markdown/MarkdownRender";
 import { useEffect, useState } from "react";
@@ -7,6 +7,8 @@ import { chatBlockSummary, clampForDisplay, prettyJson } from "./lib/blocks";
 import type { Density } from "./lib/density";
 
 type Props = {
+  /** Where the block came from, so a picture can be fetched when it is asked for. */
+  source: { tool: string; sessionId: string };
   block: ConversationBlock;
   /** How much of a call's machinery is on screen. Collapsed, one grey line per call. */
   density?: Density;
@@ -32,7 +34,12 @@ type Light = "running" | "done" | "error";
  * with eight tool calls still reads as an answer. A tool part can hold a whole file, and a pane
  * that opens with all of it in the document is unreadable and slow.
  */
-export function BlockView({ block, density = "collapsed", running = false }: Props) {
+export function BlockView({
+  source,
+  block,
+  density = "collapsed",
+  running = false,
+}: Props) {
   // A reader who hides the machinery is reading the conversation, not the work: the thoughts and
   // the calls go entirely, while files and patches stay - those are what the answer is about.
   const showMachinery = density !== "hidden";
@@ -54,7 +61,9 @@ export function BlockView({ block, density = "collapsed", running = false }: Pro
         <ToolCallBlock block={block} density={density} />
       ) : null;
     case "file":
-      return <RowBlock block={block} labelKey="chat.file" kind="file" />;
+      return (
+        <FileBlock source={source} block={block} labelKey="chat.file" kind="file" />
+      );
     case "patch":
       return <RowBlock block={block} labelKey="chat.patch" kind="patch" />;
     default:
@@ -162,10 +171,95 @@ function ToolCallBlock({
 }
 
 /**
- * A file part or the record of a file change: a label and one line naming what it is.
+ * A file part: a label and one line naming what it is, and - once clicked - the picture itself.
  *
- * An attachment carries its bytes as a data URL of unbounded size, and a patch carries only
- * file names - so neither puts a payload in the document. A screenshot is named, not inlined.
+ * The bytes are fetched when the reader asks for them, not with the page: an attachment is a data
+ * URL of unbounded size, and a transcript can hold dozens. A file that is not a picture has
+ * nothing to open and stays a line.
+ */
+function FileBlock({
+  source,
+  block,
+  labelKey,
+  kind,
+}: {
+  source: { tool: string; sessionId: string };
+  block: ConversationBlock;
+  labelKey: "chat.file";
+  kind: "file";
+}) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const [image, setImage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  // Only a picture is worth offering to open: the label says what the file is.
+  const maybeImage = /image\//i.test(block.text ?? "");
+
+  const toggle = () => {
+    if (open) {
+      setOpen(false);
+      return;
+    }
+    setOpen(true);
+    if (image !== null || busy) return;
+    setBusy(true);
+    setError(null);
+    void native
+      .conversationImage(source.tool, source.sessionId, block.id)
+      .then((url) => {
+        setImage(url);
+        if (url === null) setError(t("chat.imageMissing"));
+      })
+      .catch((failure: unknown) => setError(String(failure)))
+      .finally(() => setBusy(false));
+  };
+
+  return (
+    <div data-chat-row={kind} className="pb-1">
+      {maybeImage ? (
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={toggle}
+          className="flex min-w-0 max-w-full items-center gap-2 rounded-md px-1 py-0.5 text-[11px] text-muted-foreground hover:bg-accent/40"
+        >
+          <span className="shrink-0">{t(labelKey)}</span>
+          <span className="truncate font-mono opacity-70">{block.text}</span>
+          <span className="shrink-0 text-[10px] opacity-60">
+            {open ? t("chat.imageHide") : t("chat.imageShow")}
+          </span>
+        </button>
+      ) : (
+        <div className="flex min-w-0 items-center gap-2 px-1 text-[11px] text-muted-foreground">
+          <span className="shrink-0">{t(labelKey)}</span>
+          <span className="truncate font-mono opacity-70">{block.text}</span>
+        </div>
+      )}
+      {open ? (
+        <div className="mt-1 min-w-0">
+          {error !== null ? (
+            <p className="text-[10px] text-muted-foreground">{error}</p>
+          ) : image === null ? (
+            <p className="text-[10px] text-muted-foreground">{t("chat.imageLoading")}</p>
+          ) : (
+            <img
+              src={image}
+              alt={block.text ?? ""}
+              data-chat-image=""
+              className="max-h-96 max-w-full rounded-md border border-border/60 object-contain"
+            />
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * The record of a file change: a label and one line naming what moved.
+ *
+ * A patch carries only file names and a hash - never a diff - so there is nothing to open.
  */
 function RowBlock({
   block,
