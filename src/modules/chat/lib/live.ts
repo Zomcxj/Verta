@@ -16,6 +16,13 @@ export type LiveState = {
    * block are the same block, not two.
    */
   streamingMessage?: string;
+  /**
+   * The model the CLI says it is running, from its own `init` line.
+   *
+   * It is shown rather than the reader's choice because the two can differ: a name the CLI does
+   * not know is echoed back as itself, and a fallback model is announced here too.
+   */
+  model?: string;
 };
 
 /** A transcript that has just been read, with nothing running and nothing to approve. */
@@ -273,7 +280,10 @@ export function applyClaudeLine(state: LiveState, line: unknown): LiveState {
   switch (type) {
     case "system": {
       if (record.subtype !== "init") return state;
-      return state.running ? state : { ...state, running: true };
+      // The `init` line is also where the CLI names the model it will actually use.
+      const model = typeof record.model === "string" ? record.model : state.model;
+      if (state.running && model === state.model) return state;
+      return { ...state, running: true, model };
     }
     case "stream_event":
       return withClaudeDelta(state, record.event);

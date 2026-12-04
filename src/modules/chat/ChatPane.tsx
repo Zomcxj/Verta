@@ -14,6 +14,7 @@ import {
 import { BlockView } from "./BlockView";
 import { Composer } from "./Composer";
 import { PermissionCards } from "./PermissionCards";
+import { SessionSettings } from "./SessionSettings";
 import { applyClaudeLine, applyEvent, emptyLive, type LiveState } from "./lib/live";
 import { loadDensity, nextDensity, saveDensity, type Density } from "./lib/density";
 import { optimisticUser } from "./lib/optimistic";
@@ -426,6 +427,13 @@ export function ChatPane({ tab, visible }: Props) {
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-1.5 text-xs text-muted-foreground">
         <span className="min-w-0 flex-1 truncate">{tab.title}</span>
+        {tab.tool === "claude" ? (
+          <SessionSettings
+            sessionId={tab.sessionId}
+            reported={live.model}
+            disabled={live.running}
+          />
+        ) : null}
         <button
           type="button"
           data-chat-density={density}

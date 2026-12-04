@@ -299,6 +299,15 @@ describe("applyClaudeLine", () => {
     expect(state.running).toBe(false);
   });
 
+  it("takes the model the CLI reports rather than the one that was asked for", () => {
+    // A name the CLI does not know is echoed back as itself, so the pane shows what runs.
+    const state = applyClaudeLine(
+      emptyLive([]),
+      line({ type: "system", subtype: "init", model: "gpt-6.2-sol" }),
+    );
+    expect(state.model).toBe("gpt-6.2-sol");
+  });
+
   it("ignores a line it does not know, without copying the state", () => {
     const state = emptyLive([]);
     expect(

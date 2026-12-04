@@ -991,6 +991,17 @@ export type Attachment = {
   size: number;
 };
 
+/** The effort levels the installed claude accepts, in its own order. */
+export const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type Effort = (typeof EFFORT_LEVELS)[number];
+
+/** What this session's next claude process runs with. Both are optional: unset means the reader's
+ * own claude configuration decides. */
+export type ClaudeOptions = {
+  model: string | null;
+  effort: Effort | null;
+};
+
 /** What a claude pane knows before it offers to send. */
 export type ClaudeState = {
   /** claude is installed on this machine. */
@@ -1113,6 +1124,15 @@ export const native = {
    */
   chatAttach: (path: string) =>
     invoke<Attachment>("chat_attach", { path }),
+  /** Switch the model for this session; a running process is asked to switch in place. */
+  claudeSetModel: (sessionId: string, model: string) =>
+    invoke<void>("claude_set_model", { sessionId, model }),
+  /** Change the effort level. This one restarts the process: the CLI has no control request for it. */
+  claudeSetEffort: (sessionId: string, effort: string) =>
+    invoke<void>("claude_set_effort", { sessionId, effort }),
+  /** What this session will run with next, whether or not a process is up. */
+  claudeOptions: (sessionId: string) =>
+    invoke<ClaudeOptions>("claude_options", { sessionId }),
   /** What the pane asks before offering a send button. */
   claudeState: (sessionId: string) =>
     invoke<ClaudeState>("claude_state", { sessionId }),

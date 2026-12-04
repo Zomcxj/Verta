@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 
@@ -40,13 +40,29 @@ pub struct ClaudeState {
     pub pending: Vec<PermissionRequest>,
 }
 
+/// What the reader picked for one session's process.
+///
+/// `model` is the CLI's own alias or full name, and is also switchable mid-process (a
+/// `set_model` control request, verified). `effort` is not: the only way to change it is the
+/// `--effort` flag, so a change restarts the process - `--resume` keeps the conversation, so
+/// nothing is lost but the few seconds of startup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeOptions {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// The effort levels this CLI accepts, in the order its own help lists them.
+pub(crate) const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
 /// The flags one resumed session runs with.
 ///
 /// `--session-id` is not among them: naming an existing session again exits 1, and every session
 /// this pane opens already exists. `--permission-mode` is not among them either - the user's own
 /// setting decides when a tool has to ask.
-pub(crate) fn claude_args(session_id: &str) -> Vec<String> {
-    [
+pub(crate) fn claude_args(session_id: &str, options: &ClaudeOptions) -> Vec<String> {
+    let mut args: Vec<String> = [
         "--print",
         "--input-format",
         "stream-json",
@@ -56,12 +72,39 @@ pub(crate) fn claude_args(session_id: &str) -> Vec<String> {
         "--include-partial-messages",
         "--permission-prompts",
         "host",
-        "--resume",
-        session_id,
     ]
     .iter()
     .map(|arg| (*arg).to_string())
-    .collect()
+    .collect();
+    if let Some(effort) = options.effort.as_deref() {
+        if EFFORT_LEVELS.contains(&effort) {
+            args.push("--effort".to_string());
+            args.push(effort.to_string());
+        }
+    }
+    if let Some(model) = options.model.as_deref() {
+        if !model.trim().is_empty() {
+            args.push("--model".to_string());
+            args.push(model.to_string());
+        }
+    }
+    args.push("--resume".to_string());
+    args.push(session_id.to_string());
+    args
+}
+
+/// The one stdin line that asks the CLI to switch model.
+///
+/// This is a control request, not a restart: the process, the conversation and the transcript all
+/// stay where they are (verified against the installed CLI - the next turn's `init` line names the
+/// new model).
+pub(crate) fn set_model_request(request_id: &str, model: &str) -> String {
+    serde_json::json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "set_model", "model": model },
+    })
+    .to_string()
 }
 
 /// The one stdin line that is a user message. Exactly one line: the stream is line-delimited.
@@ -246,6 +289,8 @@ pub(crate) fn kill_tree(pid: u32) {
 struct Session {
     child: Child,
     stdin: ChildStdin,
+    /// What this process was started with, so a restart can reuse everything but the change.
+    options: ClaudeOptions,
     /// `can_use_tool` requests the CLI is blocked on, kept here so a pane that was closed and
     /// reopened can still be told what is pending.
     pending: Vec<PermissionRequest>,
@@ -256,8 +301,45 @@ fn sessions() -> &'static Mutex<HashMap<String, Session>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// What the reader chose per session, kept even before a process exists for it: the choice is
+/// made in the pane, and the process that has to honour it is started later.
+fn choices() -> &'static Mutex<HashMap<String, ClaudeOptions>> {
+    static CHOICES: OnceLock<Mutex<HashMap<String, ClaudeOptions>>> = OnceLock::new();
+    CHOICES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// What this session's next process should run with.
+fn options_of(session_id: &str) -> ClaudeOptions {
+    choices()
+        .lock()
+        .expect("claude choices")
+        .get(session_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Record a choice, and say whether the running process still matches it.
+fn remember_options(session_id: &str, options: ClaudeOptions) -> bool {
+    let running = sessions()
+        .lock()
+        .expect("claude sessions")
+        .get(session_id)
+        .map(|session| session.options.clone());
+    choices()
+        .lock()
+        .expect("claude choices")
+        .insert(session_id.to_string(), options.clone());
+    // A process that is not running matches by definition: the next spawn reads the choice.
+    running.is_some_and(|current| current != options)
+}
+
 /// Start a process for a session and follow its output.
-fn spawn(app: &AppHandle, session_id: &str, cwd: &str) -> Result<(Child, ChildStdin), String> {
+fn spawn(
+    app: &AppHandle,
+    session_id: &str,
+    cwd: &str,
+    options: &ClaudeOptions,
+) -> Result<(Child, ChildStdin), String> {
     let program = claude_program().ok_or_else(|| {
         "claude is not installed on this machine (no `claude` on PATH)".to_string()
     })?;
@@ -275,7 +357,7 @@ fn spawn(app: &AppHandle, session_id: &str, cwd: &str) -> Result<(Child, ChildSt
         }
     };
     command
-        .args(claude_args(session_id))
+        .args(claude_args(session_id, options))
         .current_dir(Path::new(cwd))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -378,7 +460,8 @@ pub async fn claude_send(
     let line = user_line_with(&text, &attachments.unwrap_or_default())?;
     let started = sessions().lock().expect("claude sessions").contains_key(&session_id);
     if !started {
-        let (child, stdin) = spawn(&app, &session_id, &cwd)?;
+        let options = options_of(&session_id);
+        let (child, stdin) = spawn(&app, &session_id, &cwd, &options)?;
         sessions()
             .lock()
             .expect("claude sessions")
@@ -387,6 +470,7 @@ pub async fn claude_send(
                 Session {
                     child,
                     stdin,
+                    options,
                     pending: Vec::new(),
                 },
             );
@@ -440,6 +524,84 @@ pub async fn claude_close(session_id: String) -> Result<(), String> {
     claude_stop(session_id).await
 }
 
+/// Switch the model for this session.
+///
+/// A running process is asked to switch in place, which keeps the conversation and the transcript
+/// where they are; with no process running the choice is remembered for the next one. A model the
+/// CLI refuses comes back as an error, and the reader's choice is not recorded.
+#[tauri::command]
+pub async fn claude_set_model(session_id: String, model: String) -> Result<(), String> {
+    if model.trim().is_empty() {
+        return Err("a model name is required".to_string());
+    }
+    let running = sessions()
+        .lock()
+        .expect("claude sessions")
+        .contains_key(&session_id);
+    if running {
+        // In place: the process, the conversation and the transcript all stay where they are. The
+        // CLI answers in the same stream, so the pane sees whether it took.
+        let request_id = format!("set_model_{}", next_request_id());
+        write_line(&session_id, &set_model_request(&request_id, &model))?;
+    }
+    // Nothing running means nothing to ask: the choice is remembered and the next send starts with
+    // `--model`. The pane shows the model the CLI actually reports, so a name it does not know
+    // shows up as itself rather than as a lie.
+    let mut options = options_of(&session_id);
+    options.model = Some(model);
+    remember_options(&session_id, options);
+    Ok(())
+}
+
+/// Change how hard the model thinks for this session.
+///
+/// There is no control request for this in the CLI (only the `--effort` flag), so a running
+/// process is restarted with the new level: `--resume` keeps the conversation, and the pane marks
+/// the turn as stopped because the process it was following is gone.
+#[tauri::command]
+pub async fn claude_set_effort(session_id: String, effort: String) -> Result<(), String> {
+    // An empty level means "whatever your own claude configuration says", which is the absence of
+    // the flag rather than a level of its own.
+    let chosen = if effort.trim().is_empty() {
+        None
+    } else {
+        if !EFFORT_LEVELS.contains(&effort.as_str()) {
+            return Err(format!(
+                "unknown effort level `{effort}`; this CLI takes {}",
+                EFFORT_LEVELS.join(", ")
+            ));
+        }
+        Some(effort)
+    };
+    let mut options = options_of(&session_id);
+    options.effort = chosen;
+    let restart = remember_options(&session_id, options);
+    if restart {
+        let session = sessions()
+            .lock()
+            .expect("claude sessions")
+            .remove(&session_id);
+        if let Some(session) = session {
+            kill_tree(session.child.id());
+        }
+    }
+    Ok(())
+}
+
+/// The choices this session will run with next, whether or not a process is up.
+#[tauri::command]
+pub async fn claude_options(session_id: String) -> Result<ClaudeOptions, String> {
+    Ok(options_of(&session_id))
+}
+
+/// A counter for control request ids: unique per process is enough, and the CLI only matches them
+/// within the stream it is answering.
+fn next_request_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 #[tauri::command]
 pub async fn claude_state(session_id: String) -> Result<ClaudeState, String> {
     let registry = sessions().lock().expect("claude sessions");
@@ -466,7 +628,10 @@ mod tests {
 
     #[test]
     fn the_flags_resume_an_existing_session_and_ask_the_host() {
-        let args = claude_args("2f1c0b1e-0000-4000-8000-000000000000");
+        let args = claude_args(
+            "2f1c0b1e-0000-4000-8000-000000000000",
+            &ClaudeOptions::default(),
+        );
         assert!(args.contains(&"--resume".to_string()));
         assert!(args.contains(&"--permission-prompts".to_string()));
         assert!(args.contains(&"host".to_string()));
@@ -479,6 +644,46 @@ mod tests {
             !args.contains(&"--session-id".to_string()),
             "naming an existing session again exits 1"
         );
+    }
+
+    #[test]
+    fn a_chosen_model_and_effort_are_flags_in_front_of_the_resume() {
+        let args = claude_args(
+            "2f1c0b1e-0000-4000-8000-000000000000",
+            &ClaudeOptions {
+                model: Some("opus".to_string()),
+                effort: Some("high".to_string()),
+            },
+        );
+        let effort = args.iter().position(|arg| arg == "--effort").expect("effort");
+        assert_eq!(args[effort + 1], "high");
+        let model = args.iter().position(|arg| arg == "--model").expect("model");
+        assert_eq!(args[model + 1], "opus");
+        // `--resume` stays last: it is the argument the whole list exists to reach.
+        assert_eq!(args.last().map(String::as_str), Some("2f1c0b1e-0000-4000-8000-000000000000"));
+        assert_eq!(args[args.len() - 2], "--resume");
+    }
+
+    #[test]
+    fn an_effort_level_this_cli_does_not_know_is_not_passed_on() {
+        let args = claude_args(
+            "2f1c0b1e-0000-4000-8000-000000000000",
+            &ClaudeOptions {
+                model: None,
+                effort: Some("turbo".to_string()),
+            },
+        );
+        assert!(!args.contains(&"--effort".to_string()));
+    }
+
+    #[test]
+    fn a_set_model_request_is_a_control_request_the_cli_answers() {
+        let value: Value =
+            serde_json::from_str(&set_model_request("req_1", "opus")).expect("json");
+        assert_eq!(value["type"], "control_request");
+        assert_eq!(value["request_id"], "req_1");
+        assert_eq!(value["request"]["subtype"], "set_model");
+        assert_eq!(value["request"]["model"], "opus");
     }
 
     #[test]
@@ -540,6 +745,49 @@ mod tests {
         assert_eq!(shown.action, "WebFetch");
         assert!(shown.resources.is_empty());
         assert!(shown.message.is_none());
+    }
+
+    #[test]
+    fn an_effort_level_that_was_cleared_stops_being_passed_on() {
+        // Choosing "your own setting" must remove the flag, not pin whatever was chosen before.
+        let id = "test-effort-cleared";
+        choices()
+            .lock()
+            .expect("choices")
+            .insert(
+                id.to_string(),
+                ClaudeOptions {
+                    model: None,
+                    effort: Some("max".to_string()),
+                },
+            );
+        assert!(claude_args(id, &options_of(id)).contains(&"--effort".to_string()));
+        let cleared = ClaudeOptions {
+            model: None,
+            effort: None,
+        };
+        assert!(!claude_args(id, &cleared).contains(&"--effort".to_string()));
+        choices().lock().expect("choices").remove(id);
+    }
+
+    #[test]
+    fn a_choice_is_remembered_before_a_process_exists_for_it() {
+        // The pane can set a model on a session that has not been sent to yet; the choice has to
+        // survive until the process that will honour it is started.
+        let id = "test-choices-before-process";
+        assert_eq!(options_of(id), ClaudeOptions::default());
+        assert!(
+            !remember_options(
+                id,
+                ClaudeOptions {
+                    model: Some("opus".to_string()),
+                    effort: None,
+                }
+            ),
+            "nothing is running, so nothing has to restart"
+        );
+        assert_eq!(options_of(id).model.as_deref(), Some("opus"));
+        choices().lock().expect("choices").remove(id);
     }
 
     #[test]
