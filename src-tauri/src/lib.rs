@@ -653,6 +653,8 @@ pub fn run() {
             agent_sessions::chat_service::chat_interrupt,
             agent_sessions::chat_service::chat_model,
             agent_sessions::chat_service::chat_models,
+            agent_sessions::chat_service::chat_directory,
+            agent_sessions::chat_service::chat_context,
             agent_sessions::chat_service::chat_set_model,
             agent_sessions::chat_service::chat_permissions,
             agent_sessions::chat_service::chat_permission_reply,

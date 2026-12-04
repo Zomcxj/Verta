@@ -844,27 +844,66 @@ pub async fn conversation_image(
 fn opencode_image(store: &Path, session_id: &str, block_id: &str) -> Result<Option<String>, String> {
     let conn = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| format!("cannot open the opencode store: {error}"))?;
+    // A block id is either `<part id>:file:<index>` (a message's `files` array) or the part id
+    // itself. The id is enough to find the row: no session scan, no guessing.
     let part_id = block_id.split(":file:").next().unwrap_or(block_id);
-    let mut stmt = conn
-        .prepare("SELECT data FROM part WHERE id = ?1 AND session_id = ?2")
-        .map_err(|error| format!("cannot read the opencode store: {error}"))?;
-    let body: Option<String> = stmt
-        .query_row([part_id, session_id], |row| row.get(0))
-        .ok();
+    let index: usize = block_id
+        .rsplit(":file:")
+        .next()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+
+    // Both stores are searched: a picture the reader attached is a v1 `part` (a `file` part with
+    // its data URL), while a picture a tool returned lives in a v2 `session_part` as the content of
+    // its result. One attachment's picture can only be in one of them.
+    let body = if table_exists(&conn, "part") {
+        conn.prepare("SELECT data FROM part WHERE id = ?1 AND session_id = ?2")
+            .ok()
+            .and_then(|mut stmt| stmt.query_row([part_id, session_id], |row| row.get::<_, String>(0)).ok())
+    } else {
+        None
+    };
+    let body = match body {
+        Some(body) => Some(body),
+        None if table_exists(&conn, "session_part") => conn
+            .prepare("SELECT data FROM session_part WHERE data LIKE ?1 AND session_id = ?2")
+            .ok()
+            .and_then(|mut stmt| {
+                let needle = format!("%\"id\":\"{part_id}\"%");
+                stmt.query_row([&needle, session_id], |row| row.get::<_, String>(0))
+                    .ok()
+            }),
+        None => None,
+    };
     let Some(body) = body else {
         return Ok(None);
     };
     let Ok(part) = serde_json::from_str::<Value>(&body) else {
         return Ok(None);
     };
+
+    // A message's own attachments: `files: [{ url }]`.
     if let Some(files) = part.get("files").and_then(Value::as_array) {
-        let index: usize = block_id
-            .rsplit(":file:")
-            .next()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0);
         return Ok(files.get(index).and_then(image_url_of));
     }
+    // A tool result's content: a list that may hold `{type:"file", uri:"data:..."}`.
+    if let Some(items) = part
+        .get("state")
+        .and_then(|state| state.get("content"))
+        .and_then(Value::as_array)
+    {
+        for item in items {
+            if item.get("type").and_then(Value::as_str) != Some("file") {
+                continue;
+            }
+            if let Some(url) = item.get("uri").and_then(Value::as_str) {
+                if url.starts_with("data:image/") {
+                    return Ok(Some(url.to_string()));
+                }
+            }
+        }
+    }
+    // The part itself is the file.
     Ok(image_url_of(&part))
 }
 

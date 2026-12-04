@@ -127,7 +127,7 @@ function ClaudeSettingsControls({
         >
           <SelectValue placeholder={model || t("chat.model")} />
         </SelectTrigger>
-        <SelectContent>
+        <SelectContent side="top" align="start">
           {(models.includes(model) || model === "" ? models : [model, ...models]).map(
             (name) => (
               <SelectItem key={name} value={name} className="font-mono text-xs">
@@ -155,7 +155,7 @@ function ClaudeSettingsControls({
         >
           <SelectValue />
         </SelectTrigger>
-        <SelectContent>
+        <SelectContent side="top" align="start">
           {efforts.map((level) => (
             <SelectItem key={level} value={level} className="text-xs capitalize">
               {level}
@@ -188,18 +188,21 @@ function OpencodeSettingsControls({
 
   useEffect(() => {
     let cancelled = false;
-    void Promise.all([
-      native.chatModel(sessionId, cwd ?? null),
-      native.chatModels(cwd ?? null),
-    ])
-      .then(([session, catalogue]) => {
-        if (cancelled) return;
-        setCurrent(session);
-        setModels(catalogue);
-      })
-      .catch(() => {
-        // No service is a state the composer already explains; the controls stay empty.
-      });
+    void (async () => {
+      // The directory decides which models exist, and a chat tab does not always carry one: the
+      // session itself knows it, so ask the service rather than guessing.
+      const directory = cwd ?? (await native.chatDirectory(sessionId));
+      if (cancelled) return;
+      const [session, catalogue] = await Promise.all([
+        native.chatModel(sessionId, directory),
+        native.chatModels(directory),
+      ]);
+      if (cancelled) return;
+      setCurrent(session);
+      setModels(catalogue);
+    })().catch(() => {
+      // No service is a state the composer already explains; the controls stay empty.
+    });
     return () => {
       cancelled = true;
     };
@@ -271,7 +274,7 @@ function OpencodeSettingsControls({
         >
           <SelectValue placeholder={t("chat.model")} />
         </SelectTrigger>
-        <SelectContent>
+        <SelectContent side="top" align="start">
           {models.map((item) => (
             <SelectItem
               key={`${item.providerID}/${item.id}`}
@@ -294,7 +297,7 @@ function OpencodeSettingsControls({
         >
           <SelectValue placeholder={t("chat.effort")} />
         </SelectTrigger>
-        <SelectContent>
+        <SelectContent side="top" align="start">
           {variants.map((level) => (
             <SelectItem key={level} value={level} className="text-xs capitalize">
               {level}

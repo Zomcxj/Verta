@@ -496,6 +496,20 @@ pub async fn session_model(
         .and_then(|data| data.get("model"))
         .cloned()
         .unwrap_or(serde_json::Value::Null);
+    // The session knows which project it belongs to, and the model catalogue is per directory.
+    // Taken from the session rather than from the caller: a chat tab opened for an opencode
+    // session does not always carry a directory, and an empty catalogue would offer no models.
+    let directory = directory
+        .map(str::to_string)
+        .or_else(|| {
+            session
+                .get("data")
+                .and_then(|data| data.get("location"))
+                .and_then(|location| location.get("directory"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        });
+    let directory = directory.as_deref();
 
     // The variants are per model, and the catalogue is per directory: a model offered in one
     // project need not exist in another.
@@ -633,6 +647,171 @@ pub async fn chat_model(
 ) -> Result<serde_json::Value, String> {
     let service = endpoint()?;
     session_model(&service, &session_id, directory.as_deref()).await
+}
+
+/// How much of the model's context this session is using, and how much there is.
+///
+/// The session's own `tokens` are cumulative over its whole life (hundreds of millions on a long
+/// one), so the current figure is the newest assistant message's `input` plus its cached read -
+/// that is what the next call has to carry. The window comes from the model catalogue, which is
+/// where this build's opencode keeps `limit.context`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUsage {
+    pub used: u64,
+    pub window: Option<u64>,
+    /// The model the figure belongs to, so a pane can say which window it is against.
+    pub model: Option<String>,
+}
+
+pub async fn context_usage(
+    service: &ServiceEndpoint,
+    session_id: &str,
+) -> Result<ContextUsage, String> {
+    let client = client(Some(ONESHOT_TIMEOUT))?;
+    let messages = read_json(
+        client
+            .get(format!(
+                "{}/api/session/{}/message?limit=5",
+                service.url,
+                path_segment(session_id)
+            ))
+            .basic_auth(SERVICE_USER, Some(&service.password))
+            .send()
+            .await
+            .map_err(|error| format!("cannot reach the opencode service: {error}"))?,
+    )
+    .await?;
+
+    let items = messages
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    // The newest assistant message that carries a figure: the last one may still be streaming.
+    let latest = items.iter().rev().find_map(|message| {
+        let tokens = message.get("tokens")?;
+        if tokens.is_null() {
+            return None;
+        }
+        let input = tokens.get("input").and_then(serde_json::Value::as_u64)?;
+        let cached = tokens
+            .get("cache")
+            .and_then(|cache| cache.get("read"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let model = message
+            .get("model")
+            .and_then(|model| model.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let provider = message
+            .get("model")
+            .and_then(|model| model.get("providerID"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        Some((input + cached, model, provider))
+    });
+    let Some((used, model, provider)) = latest else {
+        return Ok(ContextUsage {
+            used: 0,
+            window: None,
+            model: None,
+        });
+    };
+
+    // The window is per model, and the catalogue is per directory; the session's own is used.
+    let session = read_json(
+        client
+            .get(format!(
+                "{}/api/session/{}",
+                service.url,
+                path_segment(session_id)
+            ))
+            .basic_auth(SERVICE_USER, Some(&service.password))
+            .send()
+            .await
+            .map_err(|error| format!("cannot reach the opencode service: {error}"))?,
+    )
+    .await?;
+    let directory = session
+        .get("data")
+        .and_then(|data| data.get("location"))
+        .and_then(|location| location.get("directory"))
+        .and_then(serde_json::Value::as_str);
+    let mut window = None;
+    if let (Some(directory), Some(model), Some(provider)) =
+        (directory, model.as_deref(), provider.as_deref())
+    {
+        let url = format!("{}/api/model?directory={}", service.url, urlencode(directory));
+        if let Ok(catalogue) = read_json(
+            client
+                .get(url)
+                .basic_auth(SERVICE_USER, Some(&service.password))
+                .send()
+                .await
+                .map_err(|error| format!("cannot reach the opencode service: {error}"))?,
+        )
+        .await
+        {
+            window = catalogue
+                .get("data")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|items| {
+                    items.iter().find_map(|item| {
+                        let same = item.get("id").and_then(serde_json::Value::as_str) == Some(model)
+                            && item.get("providerID").and_then(serde_json::Value::as_str)
+                                == Some(provider);
+                        if !same {
+                            return None;
+                        }
+                        item.get("limit")
+                            .and_then(|limit| limit.get("context"))
+                            .and_then(serde_json::Value::as_u64)
+                    })
+                });
+        }
+    }
+
+    Ok(ContextUsage {
+        used,
+        window,
+        model,
+    })
+}
+
+#[tauri::command]
+pub async fn chat_context(session_id: String) -> Result<ContextUsage, String> {
+    let service = endpoint()?;
+    context_usage(&service, &session_id).await
+}
+
+/// The directory an opencode session lives in, from the service.
+///
+/// The pane needs it for the model catalogue, and a chat tab does not always carry one.
+#[tauri::command]
+pub async fn chat_directory(session_id: String) -> Result<Option<String>, String> {
+    let service = endpoint()?;
+    let client = client(Some(ONESHOT_TIMEOUT))?;
+    let session = read_json(
+        client
+            .get(format!(
+                "{}/api/session/{}",
+                service.url,
+                path_segment(&session_id)
+            ))
+            .basic_auth(SERVICE_USER, Some(&service.password))
+            .send()
+            .await
+            .map_err(|error| format!("cannot reach the opencode service: {error}"))?,
+    )
+    .await?;
+    Ok(session
+        .get("data")
+        .and_then(|data| data.get("location"))
+        .and_then(|location| location.get("directory"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string))
 }
 
 /// Change the session's model from its next call on.

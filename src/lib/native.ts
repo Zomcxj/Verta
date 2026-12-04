@@ -991,6 +991,15 @@ export type Attachment = {
   size: number;
 };
 
+/** How much of the model's context a session is using. */
+export type ContextUsage = {
+  /** Tokens the next call has to carry. */
+  used: number;
+  /** The model's window, when the catalogue says; absent means unknown, not zero. */
+  window: number | null;
+  model: string | null;
+};
+
 /** One model opencode offers in a directory, with the variants it accepts. */
 export type OpencodeModel = {
   id: string;
@@ -1094,6 +1103,12 @@ export const native = {
       text,
       attachments: attachments ?? null,
     }),
+  /** How much of the model's context this session is using, and how much there is. */
+  chatContext: (sessionId: string) =>
+    invoke<ContextUsage>("chat_context", { sessionId }),
+  /** The directory an opencode session lives in, from the service. */
+  chatDirectory: (sessionId: string) =>
+    invoke<string | null>("chat_directory", { sessionId }),
   /** The models opencode offers in one directory. */
   chatModels: (directory: string | null) =>
     invoke<OpencodeModel[]>("chat_models", { directory }),
