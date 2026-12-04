@@ -61,7 +61,8 @@ export function SessionSettings({ sessionId, reported, disabled }: Props) {
   const shownModel = reported ?? options.model ?? "";
 
   return (
-    <div className="flex shrink-0 items-center gap-1.5 text-[10px]">
+    <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[10px]">
+      <span className="shrink-0 text-muted-foreground">{t("chat.model")}</span>
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -90,6 +91,7 @@ export function SessionSettings({ sessionId, reported, disabled }: Props) {
           className="h-5 w-36 rounded border border-border/60 bg-card px-1.5 font-mono outline-none focus:border-ring disabled:opacity-50"
         />
       </form>
+      <span className="shrink-0 text-muted-foreground">{t("chat.effort")}</span>
       <Select
         value={options.effort ?? UNSET}
         disabled={disabled}

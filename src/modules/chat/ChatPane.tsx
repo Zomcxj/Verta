@@ -427,13 +427,6 @@ export function ChatPane({ tab, visible }: Props) {
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-1.5 text-xs text-muted-foreground">
         <span className="min-w-0 flex-1 truncate">{tab.title}</span>
-        {tab.tool === "claude" ? (
-          <SessionSettings
-            sessionId={tab.sessionId}
-            reported={live.model}
-            disabled={live.running}
-          />
-        ) : null}
         <button
           type="button"
           data-chat-density={density}
@@ -508,6 +501,17 @@ export function ChatPane({ tab, visible }: Props) {
         onStop={live.running ? stop : undefined}
         unavailable={claudeUnavailable}
       />
+      {/* Under the box rather than in the header: what the next turn runs with belongs with the
+          message about to be sent, and the header already carries the session's own name. */}
+      {tab.tool === "claude" ? (
+        <div className="flex shrink-0 items-center gap-2 border-t border-border/60 px-3 py-1">
+          <SessionSettings
+            sessionId={tab.sessionId}
+            reported={live.model}
+            disabled={live.running}
+          />
+        </div>
+      ) : null}
     </div>
   );
 }
