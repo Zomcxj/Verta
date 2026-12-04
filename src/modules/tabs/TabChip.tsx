@@ -49,6 +49,7 @@ import {
 } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { leafIds, useAgentActivityStore } from "@/modules/terminal";
+import { useChatActivityStore } from "@/modules/chat/lib/activity";
 import { AgentStateDot } from "@/modules/terminal/AgentStateDot";
 import { labelFor } from "./lib/tabLabel";
 import { tabAgentIcon } from "./lib/tabAgentIcon";
@@ -149,6 +150,12 @@ export const TabChip = memo(function TabChip({
   const agentStatus = useAgentActivityStore(
     useShallow((state) => selectTabAgentStatusFromLeaves(state, leaves)),
   );
+  // A chat tab has no pty for the activity store to read, so its state comes from its own pane.
+  const chatRunning = useChatActivityStore((state) =>
+    tab.kind === "chat" ? state.running[tab.sessionId] : undefined,
+  );
+  const chatState: AgentStateDot | null =
+    chatRunning === undefined ? null : chatRunning ? "working" : "finished";
   // The latch, not the state: a session waiting since the user was last on this tab.
   const unseenAttention = useAgentActivityStore(
     useShallow((state) => selectTabAgentUnseen(state, leaves)),
@@ -346,7 +353,9 @@ export const TabChip = memo(function TabChip({
         </span>
         {/* The state marker rides the icon's kind, not the store: only a tab whose icon is an
             agent's says "an agent is on this session", and only that tab is marked. */}
-        {agentStatus.state !== null && tabAgentIcon(tab) !== null ? (
+        {tab.kind === "chat" && chatState !== null ? (
+          <AgentStateDot state={chatState} />
+        ) : agentStatus.state !== null && tabAgentIcon(tab) !== null ? (
           <AgentStateDot state={agentStatus.state} />
         ) : null}
         {tab.kind === "editor" && tab.dirty ? (

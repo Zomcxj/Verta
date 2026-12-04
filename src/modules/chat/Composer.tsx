@@ -1,9 +1,15 @@
-import { copyToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
-import type { Attachment } from "@/lib/native";
-import { native } from "@/lib/native";
+import { copyToClipboard } from "@/lib/clipboard";
+import { type Attachment, native } from "@/lib/native";
 import { useT } from "@/modules/i18n";
 import type { ChatTool } from "@/modules/chat/lib/tools";
+import {
+  ArrowUp01Icon,
+  Copy01Icon,
+  PlusSignIcon,
+  StopIcon,
+} from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { droppedFiles, pastedFiles, pickFiles, type PickedFile } from "./lib/attachments";
 import { draftKey, isDraftSaveShortcut, loadDraft, saveDraft } from "./lib/drafts";
@@ -17,6 +23,8 @@ type Props = {
   onStop?: () => Promise<void>;
   /** Why sending is unavailable, shown as the disabled button's own explanation. */
   unavailable?: string | null;
+  /** Drawn along the box's bottom row, beside the attach button: a session's model and effort. */
+  settings?: React.ReactNode;
 };
 
 /** How long "saved" or "copied" stays up. */
@@ -25,11 +33,23 @@ const HINT_MS = 2000;
 /**
  * The box under the transcript.
  *
- * A message typed here goes through the service that owns the session, so the pane never writes
- * the store. The draft is kept per session and saved on `Ctrl+S`: a half-written thought outlives
- * the tab, the window and a send that failed.
+ * One rounded surface holding everything a message needs: the words, what is attached, what the
+ * turn will run with, and one round button that sends or stops. The shape is the point - a message
+ * is composed in one place, so the controls that decide what it means sit inside the box rather
+ * than in a toolbar above it and a footer below it.
+ *
+ * A message typed here goes through the service or the process that owns the session, so the pane
+ * never writes a store. The draft is kept per session and saved on `Ctrl+S`: a half-written thought
+ * outlives the tab, the window and a send that failed.
  */
-export function Composer({ tool, sessionId, onSend, onStop, unavailable }: Props) {
+export function Composer({
+  tool,
+  sessionId,
+  onSend,
+  onStop,
+  unavailable,
+  settings,
+}: Props) {
   const t = useT();
   const key = draftKey(tool, sessionId);
   const [text, setText] = useState(() => loadDraft(key));
@@ -41,29 +61,6 @@ export function Composer({ tool, sessionId, onSend, onStop, unavailable }: Props
   /** Whether a file is being dragged over the box right now. */
   const [dragging, setDragging] = useState(false);
   const timer = useRef<number | null>(null);
-
-  /**
-   * Ask Rust about each picked file, one at a time so the first refusal is the one reported.
-   *
-   * A file already attached is not attached twice: the same path twice is the same content, and
-   * the far side would bill for it twice.
-   */
-  const attach = useCallback(async (picked: PickedFile[]) => {
-    if (picked.length === 0) return;
-    setError(null);
-    for (const file of picked) {
-      try {
-        const described = await native.chatAttach(file.path);
-        setAttached((current) =>
-          current.some((item) => item.path === described.path)
-            ? current
-            : [...current, described],
-        );
-      } catch (failure) {
-        setError(String(failure));
-      }
-    }
-  }, []);
 
   const showHint = useCallback((next: "saved" | "copied") => {
     setHint(next);
@@ -93,6 +90,29 @@ export function Composer({ tool, sessionId, onSend, onStop, unavailable }: Props
       () => undefined,
     );
   }, [text, showHint]);
+
+  /**
+   * Ask Rust about each picked file, one at a time so the first refusal is the one reported.
+   *
+   * A file already attached is not attached twice: the same path twice is the same content, and
+   * the far side would bill for it twice.
+   */
+  const attach = useCallback(async (picked: PickedFile[]) => {
+    if (picked.length === 0) return;
+    setError(null);
+    for (const file of picked) {
+      try {
+        const described = await native.chatAttach(file.path);
+        setAttached((current) =>
+          current.some((item) => item.path === described.path)
+            ? current
+            : [...current, described],
+        );
+      } catch (failure) {
+        setError(String(failure));
+      }
+    }
+  }, []);
 
   const send = useCallback(() => {
     const outgoing = text.trim();
@@ -131,16 +151,12 @@ export function Composer({ tool, sessionId, onSend, onStop, unavailable }: Props
 
   const canSend =
     onSend !== undefined && (text.trim() !== "" || attached.length > 0) && !busy;
-  const primary = onStop === undefined ? "send" : "stop";
+  const running = onStop !== undefined;
 
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: a drop target is not a control; the box is already a text field, and the attach button beside it is the keyboard's way to the same thing
+    // biome-ignore lint/a11y/noStaticElementInteractions: a drop target is not a control; the box is already a text field, and the attach button inside it is the keyboard's way to the same thing
     <div
-      data-chat-dragging={dragging ? "" : undefined}
-      className={cn(
-        "shrink-0 border-t px-3 py-2",
-        dragging ? "border-ring bg-accent/20" : "border-border/60",
-      )}
+      className="shrink-0 px-3 pb-2"
       onDragOver={(event) => {
         // A drop is a file being handed over, not a text drag from inside the app.
         if (!event.dataTransfer.types.includes("Files")) return;
@@ -159,111 +175,132 @@ export function Composer({ tool, sessionId, onSend, onStop, unavailable }: Props
         void attach(droppedFiles(paths));
       }}
     >
-      {attached.length === 0 ? null : (
-        <div className="mb-1 flex flex-wrap gap-1">
-          {attached.map((item) => (
-            <span
-              key={item.path}
-              data-chat-attachment={item.kind}
-              className="flex max-w-full items-center gap-1 rounded border border-border/60 bg-card px-1.5 py-0.5 text-[10px]"
-            >
-              <span className="text-muted-foreground">{t(`chat.kind.${item.kind}`)}</span>
-              <span className="max-w-48 truncate">{item.name}</span>
-              <button
-                type="button"
-                title={t("chat.detach")}
-                onClick={() =>
-                  setAttached((current) =>
-                    current.filter((other) => other.path !== item.path),
-                  )
-                }
-                className="shrink-0 rounded px-0.5 text-muted-foreground hover:bg-accent/60"
-              >
-                ×
-              </button>
-            </span>
-          ))}
-        </div>
-      )}
-      <textarea
-        value={text}
-        rows={2}
-        placeholder={t("chat.draftPlaceholder")}
-        onChange={(event) => setText(event.target.value)}
-        onPaste={(event) => {
-          // Only a paste carrying files is intercepted: pasting text must stay a paste.
-          const files = event.clipboardData?.files;
-          if (files === undefined || files.length === 0) return;
-          event.preventDefault();
-          void pastedFiles(event.clipboardData).then(attach);
-        }}
-        onKeyDown={(event) => {
-          if (isDraftSaveShortcut(event)) {
-            event.preventDefault();
-            keep();
-            return;
-          }
-          if (event.key !== "Enter" || event.shiftKey) return;
-          if (onSend === undefined) return;
-          event.preventDefault();
-          send();
-        }}
-        className="w-full resize-none rounded-md border border-border/60 bg-card px-2 py-1.5 text-xs outline-none focus:border-ring"
-      />
-      {error === null ? null : (
-        <p className="mt-1 text-[10px] text-destructive">
-          {t("chat.sendFailed", { error })}
-        </p>
-      )}
-      <div className="mt-1 flex items-center gap-2 text-[10px]">
-        <span className="text-muted-foreground">
-          {hint === "saved"
-            ? t("chat.draftSaved")
-            : hint === "copied"
-              ? t("chat.draftCopied")
-              : t("chat.draftHint")}
-        </span>
-        <span className="flex-1" />
-        <button
-          type="button"
-          disabled={onSend === undefined}
-          title={t("chat.attach")}
-          onClick={() => {
-            void pickFiles(t("chat.attach")).then(attach);
-          }}
-          className="rounded border border-border/60 px-2 py-0.5 text-[10px] hover:bg-accent/40 disabled:opacity-50"
-        >
-          {t("chat.attach")}
-        </button>
-        <button
-          type="button"
-          disabled={text === ""}
-          onClick={copy}
-          className="rounded border border-border/60 px-2 py-0.5 text-[10px] hover:bg-accent/40 disabled:opacity-50"
-        >
-          {t("chat.copyDraft")}
-        </button>
-        {primary === "stop" ? (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={stop}
-            className="rounded border border-destructive/50 px-2 py-0.5 text-[10px] text-destructive hover:bg-destructive/10 disabled:opacity-50"
-          >
-            {t("chat.stop")}
-          </button>
-        ) : (
-          <button
-            type="button"
-            disabled={!canSend}
-            title={onSend === undefined ? (unavailable ?? undefined) : undefined}
-            onClick={send}
-            className="rounded bg-primary/20 px-2 py-0.5 text-[10px] disabled:opacity-50"
-          >
-            {t("chat.send")}
-          </button>
+      <div
+        data-chat-composer=""
+        data-chat-dragging={dragging ? "" : undefined}
+        className={cn(
+          "rounded-xl border bg-card/60 px-2.5 pt-2 pb-1.5 transition-colors",
+          dragging ? "border-ring bg-accent/30" : "border-border/70",
         )}
+      >
+        {attached.length === 0 ? null : (
+          <div className="mb-1.5 flex flex-wrap gap-1">
+            {attached.map((item) => (
+              <span
+                key={item.path}
+                data-chat-attachment={item.kind}
+                className="flex max-w-full items-center gap-1 rounded-md bg-accent/50 px-1.5 py-0.5 text-[10px]"
+              >
+                <span className="text-muted-foreground">
+                  {t(`chat.kind.${item.kind}`)}
+                </span>
+                <span className="max-w-48 truncate">{item.name}</span>
+                <button
+                  type="button"
+                  title={t("chat.detach")}
+                  onClick={() =>
+                    setAttached((current) =>
+                      current.filter((other) => other.path !== item.path),
+                    )
+                  }
+                  className="shrink-0 rounded px-0.5 text-muted-foreground hover:bg-accent"
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+        <textarea
+          value={text}
+          rows={2}
+          placeholder={t("chat.draftPlaceholder")}
+          onChange={(event) => setText(event.target.value)}
+          onPaste={(event) => {
+            // Only a paste carrying files is intercepted: pasting text must stay a paste.
+            const files = event.clipboardData?.files;
+            if (files === undefined || files.length === 0) return;
+            event.preventDefault();
+            void pastedFiles(event.clipboardData).then(attach);
+          }}
+          onKeyDown={(event) => {
+            if (isDraftSaveShortcut(event)) {
+              event.preventDefault();
+              keep();
+              return;
+            }
+            if (event.key !== "Enter" || event.shiftKey) return;
+            if (onSend === undefined) return;
+            event.preventDefault();
+            send();
+          }}
+          className="w-full resize-none bg-transparent px-0.5 text-[13px] leading-relaxed outline-none placeholder:text-muted-foreground/70"
+        />
+        {error === null ? null : (
+          <p className="mt-1 text-[10px] text-destructive">
+            {t("chat.sendFailed", { error })}
+          </p>
+        )}
+        <div className="mt-1 flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={onSend === undefined}
+            title={t("chat.attach")}
+            aria-label={t("chat.attach")}
+            onClick={() => {
+              void pickFiles(t("chat.attach")).then(attach);
+            }}
+            className="grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent/60 hover:text-foreground disabled:opacity-50"
+          >
+            <HugeiconsIcon icon={PlusSignIcon} size={14} strokeWidth={2} />
+          </button>
+          {settings}
+          <span className="flex-1" />
+          <span className="shrink-0 text-[10px] text-muted-foreground">
+            {hint === "saved"
+              ? t("chat.draftSaved")
+              : hint === "copied"
+                ? t("chat.draftCopied")
+                : null}
+          </span>
+          <button
+            type="button"
+            disabled={text === ""}
+            title={t("chat.copyDraft")}
+            aria-label={t("chat.copyDraft")}
+            onClick={copy}
+            className="grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent/60 hover:text-foreground disabled:opacity-40"
+          >
+            <HugeiconsIcon icon={Copy01Icon} size={13} strokeWidth={2} />
+          </button>
+          {running ? (
+            <button
+              type="button"
+              disabled={busy}
+              title={t("chat.stop")}
+              aria-label={t("chat.stop")}
+              onClick={stop}
+              className="grid size-7 shrink-0 place-items-center rounded-full bg-foreground text-background hover:opacity-90 disabled:opacity-50"
+            >
+              <HugeiconsIcon icon={StopIcon} size={12} strokeWidth={2} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!canSend}
+              title={onSend === undefined ? (unavailable ?? undefined) : t("chat.send")}
+              aria-label={t("chat.send")}
+              onClick={send}
+              className="grid size-7 shrink-0 place-items-center rounded-full bg-foreground text-background hover:opacity-90 disabled:opacity-30"
+            >
+              <HugeiconsIcon icon={ArrowUp01Icon} size={14} strokeWidth={2} />
+            </button>
+          )}
+        </div>
       </div>
+      {unavailable === null || unavailable === undefined ? null : (
+        <p className="mt-1 px-1 text-[10px] text-muted-foreground">{unavailable}</p>
+      )}
     </div>
   );
 }

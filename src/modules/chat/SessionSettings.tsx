@@ -61,8 +61,7 @@ export function SessionSettings({ sessionId, reported, disabled }: Props) {
   const shownModel = reported ?? options.model ?? "";
 
   return (
-    <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[10px]">
-      <span className="shrink-0 text-muted-foreground">{t("chat.model")}</span>
+    <div className="flex min-w-0 items-center gap-1 text-[10px]">
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -88,10 +87,9 @@ export function SessionSettings({ sessionId, reported, disabled }: Props) {
               setError(String(failure));
             });
           }}
-          className="h-5 w-36 rounded border border-border/60 bg-card px-1.5 font-mono outline-none focus:border-ring disabled:opacity-50"
+          className="h-6 w-40 rounded-md bg-transparent px-1 font-mono text-[11px] text-muted-foreground outline-none hover:bg-accent/60 focus:bg-accent/60 disabled:opacity-50"
         />
       </form>
-      <span className="shrink-0 text-muted-foreground">{t("chat.effort")}</span>
       <Select
         value={options.effort ?? UNSET}
         disabled={disabled}
@@ -105,7 +103,7 @@ export function SessionSettings({ sessionId, reported, disabled }: Props) {
         }}
       >
         <SelectTrigger
-          className="h-5 w-24 text-[10px]"
+          className="h-6 w-24 gap-1 rounded-md border-0 bg-transparent px-1 text-[11px] text-muted-foreground hover:bg-accent/60"
           aria-label={t("chat.effort")}
           title={t("chat.effortHint")}
         >

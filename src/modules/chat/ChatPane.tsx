@@ -16,6 +16,7 @@ import { Composer } from "./Composer";
 import { PermissionCards } from "./PermissionCards";
 import { SessionSettings } from "./SessionSettings";
 import { applyClaudeLine, applyEvent, emptyLive, type LiveState } from "./lib/live";
+import { useChatActivityStore } from "./lib/activity";
 import { loadDensity, nextDensity, saveDensity, type Density } from "./lib/density";
 import { optimisticUser } from "./lib/optimistic";
 import { mergeOlder, shouldStickToBottom } from "./lib/paging";
@@ -66,6 +67,22 @@ export function ChatPane({ tab, visible }: Props) {
   const [stopped, setStopped] = useState(false);
   /** Whether thoughts and tool calls are one grey line, gone, or opened. */
   const [density, setDensity] = useState<Density>(loadDensity);
+  /**
+   * Tell the tab strip whether this session is working.
+   *
+   * A chat tab has no pty, so the activity store the strip reads for terminals has nothing to say
+   * about it; without this a chat tab never shows the marker that a terminal tab for the same agent
+   * does.
+   */
+  const setRunning = useChatActivityStore((state) => state.setRunning);
+  const forgetRunning = useChatActivityStore((state) => state.forget);
+  useEffect(() => {
+    setRunning(tab.sessionId, live.running);
+  }, [live.running, setRunning, tab.sessionId]);
+  // A closed pane has no state to report: leaving its entry behind would keep a marker on a tab
+  // that no longer exists, and the map would grow with every session ever opened.
+  useEffect(() => () => forgetRunning(tab.sessionId), [forgetRunning, tab.sessionId]);
+
   /** One read at a time: a scroll gesture is one request, not one per frame. */
   const inFlight = useRef(false);
   /** Whether the reader was at the bottom before the last update. */
@@ -476,7 +493,11 @@ export function ChatPane({ tab, visible }: Props) {
                   className="absolute inset-x-0 top-0"
                   style={{ transform: `translateY(${item.start}px)` }}
                 >
-                  <BlockView block={block} density={density} />
+                  <BlockView
+                    block={block}
+                    density={density}
+                    running={live.running}
+                  />
                 </div>
               );
             })}
@@ -500,18 +521,18 @@ export function ChatPane({ tab, visible }: Props) {
         onSend={claudeUnavailable === null ? send : undefined}
         onStop={live.running ? stop : undefined}
         unavailable={claudeUnavailable}
+        // Inside the box, on its own row: what the next turn runs with belongs with the message
+        // about to be sent, not in the header above the transcript.
+        settings={
+          tab.tool === "claude" ? (
+            <SessionSettings
+              sessionId={tab.sessionId}
+              reported={live.model}
+              disabled={live.running}
+            />
+          ) : undefined
+        }
       />
-      {/* Under the box rather than in the header: what the next turn runs with belongs with the
-          message about to be sent, and the header already carries the session's own name. */}
-      {tab.tool === "claude" ? (
-        <div className="flex shrink-0 items-center gap-2 border-t border-border/60 px-3 py-1">
-          <SessionSettings
-            sessionId={tab.sessionId}
-            reported={live.model}
-            disabled={live.running}
-          />
-        </div>
-      ) : null}
     </div>
   );
 }

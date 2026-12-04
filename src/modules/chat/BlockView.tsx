@@ -10,7 +10,18 @@ type Props = {
   block: ConversationBlock;
   /** How much of a call's machinery is on screen. Collapsed, one grey line per call. */
   density?: Density;
+  /** Whether the turn this block belongs to is still in flight. */
+  running?: boolean;
 };
+
+/**
+ * How a piece of machinery is doing, as the light beside it says.
+ *
+ * `running` is a tool or a thought that is happening now, `done` one that finished, `error` one
+ * that failed. The light is the only thing that differs: the line itself stays one line of grey
+ * monospace either way, because a turn can hold a dozen of these.
+ */
+type Light = "running" | "done" | "error";
 
 /**
  * One piece of a transcript, drawn by what it is rather than by which store it came from.
@@ -21,7 +32,7 @@ type Props = {
  * with eight tool calls still reads as an answer. A tool part can hold a whole file, and a pane
  * that opens with all of it in the document is unreadable and slow.
  */
-export function BlockView({ block, density = "collapsed" }: Props) {
+export function BlockView({ block, density = "collapsed", running = false }: Props) {
   // A reader who hides the machinery is reading the conversation, not the work: the thoughts and
   // the calls go entirely, while files and patches stay - those are what the answer is about.
   const showMachinery = density !== "hidden";
@@ -30,7 +41,13 @@ export function BlockView({ block, density = "collapsed" }: Props) {
       return <TextBlock block={block} />;
     case "reasoning":
       return showMachinery ? (
-        <ReasoningBlock block={block} density={density} />
+        <ReasoningBlock
+          block={block}
+          density={density}
+          // A thought is settled once the turn that wrote it has ended. Only the blocks this turn
+          // streamed (`live:` ids) can still be arriving; the rest are history.
+          light={running && block.id.startsWith("live:") ? "running" : "done"}
+        />
       ) : null;
     case "tool":
       return showMachinery ? (
@@ -74,9 +91,11 @@ function TextBlock({ block }: { block: ConversationBlock }) {
 function ReasoningBlock({
   block,
   density,
+  light,
 }: {
   block: ConversationBlock;
   density: Density;
+  light: Light;
 }) {
   const t = useT();
   const text = block.text ?? "";
@@ -87,6 +106,7 @@ function ReasoningBlock({
     <Disclosure
       label={t("chat.reasoning")}
       summary={chatBlockSummary(block)}
+      light={light}
       defaultOpen={density === "expanded"}
     >
       <pre className="whitespace-pre-wrap break-words text-[11px] text-muted-foreground">
@@ -116,7 +136,13 @@ function ToolCallBlock({
     <Disclosure
       label={t("chat.tool")}
       summary={chatBlockSummary(block)}
-      tone={tool.status === "error" ? "error" : "plain"}
+      light={
+        tool.status === "error"
+          ? "error"
+          : tool.status === "running"
+            ? "running"
+            : "done"
+      }
       defaultOpen={density === "expanded"}
     >
       <div className="flex flex-col gap-2">
@@ -169,7 +195,11 @@ function RowBlock({
 function UnknownBlock({ block }: { block: ConversationBlock }) {
   const t = useT();
   return (
-    <Disclosure label={t("chat.unknownPart")} summary={chatBlockSummary(block)}>
+    <Disclosure
+      label={t("chat.unknownPart")}
+      summary={chatBlockSummary(block)}
+      light="done"
+    >
       <pre className="whitespace-pre-wrap break-words text-[11px] text-muted-foreground">
         {block.raw}
       </pre>
@@ -186,13 +216,13 @@ function UnknownBlock({ block }: { block: ConversationBlock }) {
 function Disclosure({
   label,
   summary,
-  tone = "plain",
+  light,
   defaultOpen = false,
   children,
 }: {
   label: string;
   summary: string;
-  tone?: "plain" | "error";
+  light: Light;
   defaultOpen?: boolean;
   children: React.ReactNode;
 }) {
@@ -207,7 +237,7 @@ function Disclosure({
       className={cn(
         "min-w-0 pb-0.5",
         open && "mb-1 rounded-md border bg-card/40",
-        open && (tone === "error" ? "border-destructive/50" : "border-border/50"),
+        open && (light === "error" ? "border-destructive/50" : "border-border/50"),
       )}
     >
       <button
@@ -216,12 +246,7 @@ function Disclosure({
         onClick={() => setOpen((was) => !was)}
         className="flex w-full min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-[11px] text-muted-foreground hover:bg-accent/40"
       >
-        <span
-          className={cn(
-            "size-1.5 shrink-0 rounded-full",
-            tone === "error" ? "bg-destructive" : "bg-muted-foreground/40",
-          )}
-        />
+        <StatusLight light={light} />
         <span className="shrink-0">{label}</span>
         <span className="min-w-0 flex-1 truncate font-mono opacity-60">
           {summary}
@@ -233,6 +258,30 @@ function Disclosure({
         </div>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * The light beside a tool or a thought.
+ *
+ * It breathes while the work is happening and holds steady once it is over: green for a call that
+ * finished, red for one that failed. The animation is the tab strip's own (`verta-state-breathe`),
+ * so a window nobody is looking at stops it with everything else.
+ */
+function StatusLight({ light }: { light: Light }) {
+  const t = useT();
+  return (
+    // biome-ignore lint/a11y/useAriaPropsSupportedByRole: the light repeats what the line's own summary says; an image role would announce it twice
+    <span
+      aria-label={t(`chat.light.${light}`)}
+      data-chat-light={light}
+      className={cn(
+        "size-1.5 shrink-0 rounded-full",
+        light === "running" && "bg-orange-500 verta-state-breathe verta-state-indicator",
+        light === "done" && "bg-emerald-500",
+        light === "error" && "bg-destructive",
+      )}
+    />
   );
 }
 

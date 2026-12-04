@@ -65,6 +65,33 @@ describe("BlockView density", () => {
     expect(html(block({ kind: "file", text: "shot.png" }), "hidden")).toContain("shot.png");
   });
 
+  it("lights a tool by whether it is still running", () => {
+    const running = block({
+      kind: "tool",
+      role: "tool",
+      tool: { name: "edit", status: "running", input: "{}", output: null },
+    });
+    expect(html(running)).toContain('data-chat-light="running"');
+    expect(html(call)).toContain('data-chat-light="done"');
+    const failed = block({
+      kind: "tool",
+      role: "tool",
+      tool: { name: "edit", status: "error", input: "{}", output: "boom" },
+    });
+    expect(html(failed)).toContain('data-chat-light="error"');
+  });
+
+  it("breathes only while the turn is still in flight", () => {
+    // A thought that has settled is a finished light; one still arriving breathes.
+    const live = block({ id: "live:m1:reasoning", kind: "reasoning", text: "thinking" });
+    expect(
+      renderToString(
+        createElement(BlockView, { block: live, density: "collapsed", running: true }),
+      ),
+    ).toContain('data-chat-light="running"');
+    expect(html(live)).toContain('data-chat-light="done"');
+  });
+
   it("cycles folded, hidden, open and back", () => {
     expect(nextDensity("collapsed")).toBe("hidden");
     expect(nextDensity("hidden")).toBe("expanded");
