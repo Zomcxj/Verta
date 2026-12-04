@@ -13,6 +13,16 @@ fine as plain text. **The newest day is `open` by default**; when a new day star
 swap in the new date, and drop the `open` from the day before.
 
 <details open>
+<summary><strong>2026-12-04</strong></summary>
+
+**The pane reads like a conversation, and a message can carry a file**
+
+- `src/modules/chat/BlockView.tsx`, `src/modules/chat/lib/density.ts` (new), `src/modules/chat/ChatPane.tsx`: a transcript is drawn as a conversation rather than as a log - what the reader said is a bubble on the right, what came back is prose in one 760-pixel column at the editor's own 13px, and the "you" / "assistant" heading over every paragraph is gone, because the shape already says who is speaking. A turn's machinery sits one shade quieter: a thought or a tool call closed is a dot and a line of grey monospace with no box at all, so eight calls in a turn no longer shout over the answer they produced. A button in the header cycles three readings of that - folded, hidden, open - and the choice is kept on this machine.
+- `src-tauri/src/modules/agent_sessions/attachment.rs` (new), `src-tauri/src/modules/agent_sessions/claude_chat.rs`, `src-tauri/src/modules/agent_sessions/chat_service.rs`, `src/modules/chat/lib/attachments.ts` (new), `src/modules/chat/Composer.tsx`, `src/lib/native.ts`, `src/modules/i18n/messages.ts`: a message can carry pictures, PDFs and text files, picked with the system dialog, pasted from the clipboard or dropped on the box. Rust classifies and measures each one once (images 3.5 MB, PDFs 10 MB, text 256 KB, and a file past its limit is refused before it is read), and the same description drives both transports: claude takes a picture or a PDF as a base64 content block and a text file inlined with its name, while opencode is handed a `file:` URL and reads the bytes itself, so a large PDF costs nothing to send. Measured against the installed claude: an image block is seen by the model, a PDF document block is read, and a `text/plain` document block is silently dropped - which is why text goes inlined rather than as a document.
+- `src-tauri/src/modules/agent_sessions/claude_chat.rs`, `src/modules/chat/SessionSettings.tsx` (new), `src/modules/chat/lib/live.ts`: a claude session's model and effort are chosen in the pane's header. A model switch is a `set_model` control request the running process answers in place, verified on this machine (the next turn's `init` line named the new model); the field is free text because this machine's claude is pointed at a proxy whose names are not the CLI's own aliases. Effort has no control request in this CLI - `set_effort` and four other spellings are refused, and `apply_flag_settings` answers success to anything, so it cannot be trusted - so changing it restarts the process with `--effort`, and `--resume` keeps the conversation. The model shown is the one the CLI reports in its `init` line rather than the one that was asked for, because a name it does not know is echoed back as itself.
+</details>
+
+<details>
 <summary><strong>2026-12-03</strong></summary>
 
 **The chat pane reads what opencode writes today, and can send**
