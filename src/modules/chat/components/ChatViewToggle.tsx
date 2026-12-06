@@ -21,7 +21,7 @@ export function ChatViewToggle({
       data-chat-view-toggle={view}
       title={view === "chat" ? t("chat.terminalView") : t("chat.chatView")}
       onClick={onToggle}
-      className="shrink-0 rounded border border-border/60 px-1.5 py-0.5 text-[10px] hover:bg-accent/40"
+      className="inline-flex h-[18px] shrink-0 items-center justify-center rounded border border-border/60 px-1.5 py-0 font-mono text-[10px] leading-none text-muted-foreground hover:bg-accent/40"
     >
       {view === "chat" ? t("chat.terminalView") : t("chat.chatView")}
     </button>

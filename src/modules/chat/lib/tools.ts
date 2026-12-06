@@ -3,13 +3,12 @@ import type { AgentTool } from "@/modules/launcher/lib/types";
 /**
  * The tools whose stored transcript this app can read.
  *
- * Both keep one outside their own screen: opencode in the `message` and `part` tables of its
- * SQLite store, claude as JSONL lines under `~/.claude`. pi keeps nothing this app can parse,
- * so its sessions stay in the terminal and are not offered a chat pane.
+ * OpenCode keeps a structured SQLite transcript; Claude Code and Pi store JSONL histories.
  */
 export const CHAT_TOOLS = [
   "opencode",
   "claude",
+  "pi",
 ] as const satisfies readonly AgentTool[];
 
 export type ChatTool = (typeof CHAT_TOOLS)[number];

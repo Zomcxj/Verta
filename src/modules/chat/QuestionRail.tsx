@@ -89,11 +89,29 @@ export function QuestionRail({
           ? `linear-gradient(to bottom, black 0, black calc(100% - ${RAIL_FADE_PX}px), transparent 100%)`
           : undefined;
 
-  const collapse = (suppress: boolean) => {
+  const collapse = useCallback((suppress: boolean) => {
     if (suppress) suppressReopen.current = true;
     setExpanded(false);
     setHoveredLine(null);
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!expanded) return;
+    const outside = (event: PointerEvent) => {
+      const el = document.elementFromPoint(event.clientX, event.clientY);
+      if (el !== null && containerRef.current?.contains(el)) return;
+      collapse(false);
+    };
+    const hide = () => collapse(false);
+    document.addEventListener("pointermove", outside);
+    document.addEventListener("pointerleave", hide);
+    window.addEventListener("blur", hide);
+    return () => {
+      document.removeEventListener("pointermove", outside);
+      document.removeEventListener("pointerleave", hide);
+      window.removeEventListener("blur", hide);
+    };
+  }, [expanded, collapse]);
 
   const selectQuestion = (
     question: TranscriptQuestion,

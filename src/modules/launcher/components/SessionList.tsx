@@ -104,6 +104,7 @@ export const SessionList = memo(function SessionList({
    * the row without any pointer event: the anchor is recomputed from the element, not remembered as
    * a number.
    */
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const [hovered, setHovered] = useState<{
     key: SessionKey;
     anchor: CardAnchor;
@@ -117,6 +118,23 @@ export const SessionList = memo(function SessionList({
     hoveredRowRef.current = null;
     setHovered(null);
   }, []);
+  useEffect(() => {
+    if (hovered === null) return;
+    const outside = (event: PointerEvent) => {
+      const el = document.elementFromPoint(event.clientX, event.clientY);
+      if (el !== null && containerRef.current?.contains(el)) return;
+      clearRow();
+    };
+    const hide = () => clearRow();
+    document.addEventListener("pointermove", outside);
+    window.addEventListener("blur", hide);
+    document.addEventListener("pointerleave", hide);
+    return () => {
+      document.removeEventListener("pointermove", outside);
+      window.removeEventListener("blur", hide);
+      document.removeEventListener("pointerleave", hide);
+    };
+  }, [hovered, clearRow]);
   // A scroll under a stationary pointer moves the row the card is anchored to: the card follows it,
   // in the capture phase so any scrolling ancestor counts.
   useEffect(() => {
@@ -164,6 +182,7 @@ export const SessionList = memo(function SessionList({
     // Which density was drawn, the way a row carries `data-session-id`: a probe measuring the two
     // modes has to know which one it is looking at, and counting lines is a guess.
     <div
+      ref={containerRef}
       data-session-density={density}
       className="flex flex-col gap-0.5 px-1.5 pb-2"
       // The pointer leaving the list is what closes the card: clearing it row by row would blink it

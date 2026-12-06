@@ -73,7 +73,7 @@ describe("the agent the layer names", () => {
     // one knows its agent: the session's own tool, the tab's, or the tool the caller asked for.
     expect(app).toMatch(/showSessionOpening\(leafId, session\.tool\)/);
     expect(app).toMatch(/showSessionOpening\(tab\.activeLeafId, tabAgentIcon\(tab\)\)/);
-    expect(app.match(/showSessionOpening\(leafId, tool\)/g)?.length).toBe(2);
+    expect(app.match(/showSessionOpening\(leafId, tool\)/g)?.length).toBe(3);
     // Two arguments everywhere: a start added later that forgets the agent would draw the logo.
     for (const call of app.match(/showSessionOpening\([^)]*\)/g) ?? []) {
       if (call.includes("showSessionOpening = useCallback")) continue;

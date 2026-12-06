@@ -35,9 +35,8 @@ describe("canOpenInChat", () => {
     ).toBe(false);
   });
 
-  it("refuses a tool that keeps no transcript this app can read", () => {
-    expect(canOpenInChat({ tool: "pi", distro: null, parentId: null })).toBe(
-      false,
-    );
+  it("offers a local Pi session and refuses Pi sessions in a distro", () => {
+    expect(canOpenInChat({ tool: "pi", distro: null, parentId: null })).toBe(true);
+    expect(canOpenInChat({ tool: "pi", distro: "Ubuntu-22.04", parentId: null })).toBe(false);
   });
 });

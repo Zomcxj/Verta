@@ -70,6 +70,11 @@ history for five question markers. Earlier pages load on demand or when needed t
 History images are read on click. Pending OpenCode forms and Claude Code questions appear above the
 composer and are answered through the local agent that issued them. Confirmed answers appear in the
 open pane's transcript and survive a history refresh.
+OpenCode, Claude Code, and Pi share the composer controls for model, effort, and context usage;
+each agent supplies its own values and handles its own settings changes.
+Pi shows the saved model and thinking level from the active transcript branch while RPC starts; those controls and the last context reading stay usable until the agent's own state arrives.
+Pi selection, confirmation, input, and editor prompts use the shared question card; a custom `Other` answer stays in that one card and is sent as the select reply through Pi RPC. Submitted answers show one question/answer line and streamed replies stay below them.
+Claude, OpenCode, and Pi can all switch their transcript tab to a terminal; the in-app process is released first and the resume command waits for the shell prompt. The launcher's session hover card and the transcript's question directory also close from a global pointer hit-test. Opening a transcript pre-attaches its terminal pane, and terminal-first session tabs expose the view toggle; every chat tab keeps the way back from its terminal. The chat pane follows the configured terminal font, and its folded machinery line, shell/subagent chips and composer model row use the larger sizes.
 The composer lists stashed drafts beside background tasks. Sending a stashed draft leaves the
 current composer text and attachments in place.
 

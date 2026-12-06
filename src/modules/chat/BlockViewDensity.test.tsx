@@ -105,6 +105,10 @@ describe("BlockView density", () => {
         ),
       );
     expect(summary(false)).toContain("edits");
+    expect(summary(false)).toContain(">+ ");
+    expect(summary(true)).toContain(">- ");
+    expect(summary(false)).toContain("text-[12px]");
+    expect(summary(false)).toContain("font-semibold");
     // A tool whose name takes `es` takes it: the line is English, not `Bashs`.
     const bashes = renderToString(
       createElement(MachinerySummary, {
@@ -119,6 +123,19 @@ describe("BlockView density", () => {
     // Opened, the run's own calls come back as one grey line each - still folded, so a reader who
     // wanted the lines is not handed every argument as well.
     expect(summary(true)).toContain("data-chat-disclosure");
+  });
+
+  it("lets the reader take one of their own messages back", () => {
+    const user = block({ role: "user", text: "ship it" });
+    const out = renderToString(
+      createElement(BlockView, { source: SOURCE, block: user, onRecall: () => {} }),
+    );
+    expect(out).toContain('data-chat-recall=""');
+    // The icon is centred inside the bubble, not hung off one side.
+    expect(out.indexOf("bg-accent/50")).toBeLessThan(out.indexOf("data-chat-recall"));
+    expect(out).toContain("justify-center");
+    // The agent's own words are never the reader's to take back.
+    expect(html(block({ text: "done" }))).not.toContain("data-chat-recall");
   });
 
   it("cycles folded, hidden, open and back", () => {

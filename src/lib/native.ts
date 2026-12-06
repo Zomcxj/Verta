@@ -958,11 +958,15 @@ export type ConversationBlock = {
 /** One page of a transcript, oldest first. */
 export type ConversationPage = {
   blocks: ConversationBlock[];
+  piSettings?: { provider: string | null; model: string | null; thinkingLevel: string | null };
   /** Whether there is an older page behind this one. */
   hasMore: boolean;
   /** Where the next older page starts, in a form only the reader that produced it understands. */
   nextCursor: string | null;
 };
+
+/** What a recall removed from the agent's own store. */
+export type RecallOutcome = { removed: number };
 
 /** A tool call waiting for a decision. */
 export type PermissionRequest = {
@@ -974,6 +978,9 @@ export type PermissionRequest = {
   message: string | null;
   /** The arguments the tool would run with; claude's allow hands them back unchanged. */
   input: unknown;
+  /** When Pi auto-answers a timed dialog, the pane must stop offering it. */
+  timeoutMs?: number;
+  receivedAt?: number;
 };
 
 export type QuestionOption = { value: string; label: string; description?: string };
@@ -988,7 +995,7 @@ export type QuestionField = {
   hidden?: boolean;
   when?: { key: string; op: "eq" | "neq"; value: string | number | boolean }[];
 } & (
-  | { type: "string"; options?: QuestionOption[]; custom?: boolean; default?: string; placeholder?: string }
+  | { type: "string"; options?: QuestionOption[]; custom?: boolean; default?: string; placeholder?: string; multiline?: boolean; allowBlank?: boolean }
   | { type: "multiselect"; options: QuestionOption[]; custom?: boolean; default?: string[]; minItems?: number; maxItems?: number }
   | { type: "boolean"; default?: boolean }
   | { type: "number" | "integer"; default?: number; minimum?: number; maximum?: number }
@@ -1019,6 +1026,26 @@ export type ContextUsage = {
   /** The model's window, when the catalogue says; absent means unknown, not zero. */
   window: number | null;
   model: string | null;
+};
+
+export type PiState = {
+  running: boolean;
+  model: { id: string; name?: string; provider: string; reasoning?: boolean } | null;
+  thinkingLevel: string;
+  isStreaming: boolean;
+  models: { id: string; name: string; provider: string; reasoning?: boolean }[];
+  contextUsage: { tokens: number | null; contextWindow: number | null; percent: number | null } | null;
+};
+
+export type PiExtensionRequest = {
+  id: string;
+  method: "select" | "confirm" | "input" | "editor";
+  title?: string;
+  message?: string;
+  options?: string[];
+  placeholder?: string;
+  prefill?: string;
+  timeout?: number;
 };
 
 /** One unit of work a session started and has not finished. */
@@ -1139,6 +1166,12 @@ export const native = {
       cursor: cursor ?? null,
       limit: limit ?? null,
     }),
+  /**
+   * Take a sent message and the agent's reply to it out of the session store. The pane keeps its
+   * own tombstone too, so an optimistic message that has no store row yet stays recalled.
+   */
+  chatRecall: (tool: ChatTool, sessionId: string, blockIds: string[]) =>
+    invoke<RecallOutcome>("chat_recall", { tool, sessionId, blockIds }),
   /**
    * Send one message into an opencode session, through the service that owns it.
    *
@@ -1459,7 +1492,22 @@ export const native = {
     invoke<{ path: string; committedAtMs: number | null }[]>(
       "git_contained_repos",
       { folder, workspace: envForPath(folder) },
-    ),
+  ),
+  piState: (sessionId: string, cwd: string) =>
+    invoke<PiState>("pi_state", { sessionId, cwd }),
+  piSend: (sessionId: string, cwd: string, text: string, attachments?: Attachment[]) =>
+    invoke<void>("pi_send", { sessionId, cwd, text, attachments: attachments ?? null }),
+  piAbort: (sessionId: string) => invoke<void>("pi_abort", { sessionId }),
+  piSetModel: (sessionId: string, provider: string, modelId: string) =>
+    invoke<void>("pi_set_model", { sessionId, provider, modelId }),
+  piSetThinking: (sessionId: string, level: string) =>
+    invoke<void>("pi_set_thinking", { sessionId, level }),
+  piExtensionReply: (
+    sessionId: string,
+    requestId: string,
+    response: { value?: string; confirmed?: boolean; cancelled?: boolean },
+  ) => invoke<void>("pi_extension_reply", { sessionId, requestId, cancelled: false, ...response }),
+  piClose: (sessionId: string) => invoke<void>("pi_close", { sessionId }),
   /** Find git repos up to `depth` levels below root (default 2). */
   projectsScan: (root: string, depth?: number) =>
     invoke<string[]>("projects_scan", {

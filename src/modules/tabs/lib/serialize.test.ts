@@ -193,11 +193,11 @@ describe("hydrateTabs", () => {
     expect(restored.cwd).toBeUndefined();
   });
 
-  it("drops a chat tab naming a tool the pane cannot read", () => {
+  it("restores a local Pi chat tab", () => {
     const saved = [
       { kind: "chat", tool: "pi", sessionId: "ses_1", title: "pi" },
     ] as unknown as SerializedTab[];
-    expect(hydrateTabs(saved, allocId, "Preview")).toHaveLength(0);
+    expect(hydrateTabs(saved, allocId, "Preview")).toHaveLength(1);
   });
 
   it("skips a corrupted entry instead of failing the whole restore", () => {

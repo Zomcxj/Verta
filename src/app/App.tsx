@@ -34,7 +34,7 @@ import {
   type SearchInlineHandle,
   type SearchTarget,
 } from "@/modules/header";
-import { isChatTool } from "@/modules/chat";
+import { isChatTool, type ChatTool } from "@/modules/chat";
 import { blockedReason, nextView } from "@/modules/chat/lib/viewMode";
 import {
   type AgentSession,
@@ -276,6 +276,19 @@ async function paintsWithoutLaunchLine(
   return !launchLineDisplayed(after, command, leafUsesAlternateScreen(leafId));
 }
 
+/**
+ * A newly attached shell can swallow the first byte written to it: the pty is live before the
+ * shell has taken the terminal over. Wait for its first output (the prompt) instead of guessing a
+ * delay, so the resume command arrives whole. A prompt already printed satisfies this at once.
+ */
+async function waitForLeafOutput(leafId: number, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (leafOutputBytes(leafId) > 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 async function waitForAgentUi(
   leafId: number,
   base: number,
@@ -398,6 +411,7 @@ export default function App() {
     renameProjectsTab,
     openNotesTab,
     openChatTab,
+    showTerminalTabAsChat,
     attachChatPaneToTab,
     openCommitFileDiffTab,
     closeTab,
@@ -1139,6 +1153,32 @@ export default function App() {
     [newAgentTab, showSessionOpening, hideSessionOpening, setActiveId],
   );
 
+  const chatTerminalStarted = useRef(new Set<number>());
+  const startChatTerminal = useCallback(
+    (tabId: number, tool: ChatTool, sessionId: string, cwd: string, leafId: number, withOverlay: boolean) => {
+      if (chatTerminalStarted.current.has(tabId)) return;
+      const plan = planSessionResume(tool, sessionId, cwd, { kind: "local" });
+      if (!plan) return;
+      chatTerminalStarted.current.add(tabId);
+      const opening = withOverlay ? showSessionOpening(leafId, tool) : null;
+      void (async () => {
+        await whenSessionReady(leafId);
+        await waitForLeafOutput(leafId);
+        const baseBytes = leafOutputBytes(leafId);
+        const baseFrame = leafFrameCount(leafId);
+        if (!writeToSession(leafId, `${plan.command}\r`)) {
+          if (opening !== null) hideSessionOpening(opening, "write-failed");
+          return;
+        }
+        if (opening !== null) {
+          const wait = await waitForAgentUi(leafId, baseBytes, plan.command, baseFrame);
+          hideSessionOpening(opening, "ui-painted", wait);
+        }
+      })();
+    },
+    [hideSessionOpening, showSessionOpening],
+  );
+
   /**
    * Open a session's transcript in a pane of this app's own, rather than resuming it in a
    * terminal. Only the tools whose store holds a readable transcript are offered.
@@ -1146,14 +1186,19 @@ export default function App() {
   const handleOpenChat = useCallback(
     (session: AgentSession) => {
       if (!isChatTool(session.tool)) return;
-      openChatTab(
+      const tabId = openChatTab(
         session.tool,
         session.id,
         session.title || session.id,
         session.cwd,
       );
+      // The pane is attached now, not on the first switch: the terminal is ready behind the
+      // transcript, so switching never has to allocate one or play the session-start cover.
+      if (session.cwd && session.tool !== "claude") {
+        attachChatPaneToTab(tabId, session.cwd);
+      }
     },
-    [openChatTab],
+    [attachChatPaneToTab, openChatTab],
   );
 
   /**
@@ -1171,7 +1216,7 @@ export default function App() {
   const toggleChatView = useCallback(
     (tabId: number) => {
       const tab = tabsRef.current.find((item) => item.id === tabId);
-      if (!tab || tab.kind !== "chat") return;
+      if (tab?.kind !== "chat") return;
       const target = nextView(tab.view);
       const reason = blockedReason({ streaming: tab.streaming === true }, target);
       if (reason === "streaming") {
@@ -1182,22 +1227,22 @@ export default function App() {
         updateTab(tabId, { view: "chat" });
         return;
       }
-      if (isPaneBearingTab(tab)) {
-        updateTab(tabId, { view: "terminal" });
-        return;
-      }
       const cwd = tab.cwd;
       if (!cwd) {
         toast.error(t("chat.noCwd"));
         return;
       }
-      // Only opencode resumes from a chat tab: claude's transcript pane already holds the process
-      // that owns the turn, and a second one on the same transcript would overwrite its lines.
-      if (tab.tool !== "opencode") {
-        toast.error(t("chat.terminalUnsupported"));
+      const closeOwnProcess = () => {
+        if (tab.tool === "claude") void native.claudeClose(tab.sessionId).catch(() => undefined);
+        if (tab.tool === "pi") void native.piClose(tab.sessionId).catch(() => undefined);
+      };
+      if (isPaneBearingTab(tab)) {
+        closeOwnProcess();
+        startChatTerminal(tab.id, tab.tool, tab.sessionId, cwd, tab.activeLeafId, false);
+        updateTab(tabId, { view: "terminal" });
         return;
       }
-      const plan = planSessionResume("opencode", tab.sessionId, cwd, {
+      const plan = planSessionResume(tab.tool, tab.sessionId, cwd, {
         kind: "local",
       });
       if (!plan) {
@@ -1209,26 +1254,27 @@ export default function App() {
         toast.error(t("chat.resumeFailed"));
         return;
       }
-      const opening = showSessionOpening(leafId, "opencode");
-      void (async () => {
-        await whenSessionReady(leafId);
-        const baseBytes = leafOutputBytes(leafId);
-        const baseFrame = leafFrameCount(leafId);
-        if (!writeToSession(leafId, `${plan.command}\r`)) {
-          hideSessionOpening(opening, "write-failed");
-          return;
-        }
-        const wait = await waitForAgentUi(leafId, baseBytes, plan.command, baseFrame);
-        hideSessionOpening(opening, "ui-painted", wait);
-      })();
+      closeOwnProcess();
+      startChatTerminal(tabId, tab.tool, tab.sessionId, cwd, leafId, tab.tool !== "pi");
+      updateTab(tabId, { view: "terminal" });
     },
     [
       attachChatPaneToTab,
-      hideSessionOpening,
-      showSessionOpening,
+      startChatTerminal,
       t,
       updateTab,
     ],
+  );
+
+  /** Show a terminal-first session's transcript in the same tab. */
+  const openTerminalTabAsChat = useCallback(
+    (tabId: number) => {
+      const tab = tabsRef.current.find((item) => item.id === tabId);
+      if (tab?.kind !== "terminal" || !tab.sessionId || !tab.agent || !isChatTool(tab.agent)) return;
+      chatTerminalStarted.current.add(tabId);
+      showTerminalTabAsChat(tabId);
+    },
+    [showTerminalTabAsChat],
   );
 
   /** The chat pane reports its streaming turn, so the switch can refuse while one is in flight. */
@@ -2468,6 +2514,7 @@ export default function App() {
                         onProjectsSubChange={renameProjectsPanel}
                         onNotesUpdate={updateTab}
                         onToggleChatView={toggleChatView}
+                        onOpenTerminalAsChat={openTerminalTabAsChat}
                         onChatStreaming={setChatStreaming}
                         sessionOpening={sessionOpeningOnScreenNow !== null}
                         sessionOpeningTool={

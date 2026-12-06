@@ -15,6 +15,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -434,6 +435,24 @@ fn sessions() -> &'static Mutex<HashMap<String, Session>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn recently_closed() -> &'static Mutex<HashMap<String, Instant>> {
+    static CLOSED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    CLOSED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Claude's registry can keep a killed process's `busy` file for a moment. A pane reopened in that
+/// gap must not say another window owns the session.
+fn just_closed(session_id: &str) -> bool {
+    let mut closed = recently_closed().lock().expect("claude close times");
+    let alive = closed
+        .get(session_id)
+        .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+    if !alive {
+        closed.remove(session_id);
+    }
+    alive
+}
+
 /// What the reader chose per session, kept even before a process exists for it: the choice is
 /// made in the pane, and the process that has to honour it is started later.
 fn choices() -> &'static Mutex<HashMap<String, ClaudeOptions>> {
@@ -629,6 +648,10 @@ pub async fn claude_stop(session_id: String) -> Result<(), String> {
         .remove(&session_id);
     match session {
         Some(session) => {
+            recently_closed()
+                .lock()
+                .expect("claude close times")
+                .insert(session_id.clone(), Instant::now());
             kill_tree(session.child.id());
             Ok(())
         }
@@ -762,10 +785,11 @@ fn next_request_id() -> u64 {
 pub async fn claude_state(session_id: String) -> Result<ClaudeState, String> {
     let registry = sessions().lock().expect("claude sessions");
     let session = registry.get(&session_id);
+    let busy = session.is_none() && !just_closed(&session_id) && is_busy(busy_now().as_deref(), &session_id);
     Ok(ClaudeState {
         installed: claude_program().is_some(),
         running: session.is_some(),
-        busy: is_busy(busy_now().as_deref(), &session_id),
+        busy,
         pending: session.map(|session| session.pending.clone()).unwrap_or_default(),
     })
 }

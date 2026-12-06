@@ -2,12 +2,14 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { listen } from "@tauri-apps/api/event";
-import { type Attachment, type ConversationBlock, native, type QuestionAnswer, type SessionForm, type SessionPanel } from "@/lib/native";
+import { type Attachment, type ConversationBlock, type ConversationPage, native, type QuestionAnswer, type SessionForm, type SessionPanel } from "@/lib/native";
 import { cn } from "@/lib/utils";
 import { useT } from "@/modules/i18n";
 import { runningSessionIds } from "@/modules/launcher/lib/sessions";
+import { useTerminalFont } from "@/modules/terminal/lib/useTerminalFont";
 import type { ChatTab } from "@/modules/tabs";
 import {
+  type CSSProperties,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -22,13 +24,14 @@ import { QuestionCard } from "./QuestionCard";
 import { QuestionRail } from "./QuestionRail";
 import { PermissionCards } from "./PermissionCards";
 import { SessionSettings } from "./SessionSettings";
-import { applyClaudeLine, applyEvent, emptyLive, type LiveState, readChatEvent } from "./lib/live";
+import { applyClaudeLine, applyEvent, applyPiRecord, emptyLive, type LiveState, readChatEvent } from "./lib/live";
 import { useChatActivityStore } from "./lib/activity";
 import { loadDensity, nextDensity, saveDensity, transcriptItems, userQuestions, type Density } from "./lib/density";
 import { optimisticUser } from "./lib/optimistic";
 import { mergeOlder, readRecentHistory, shouldStickToBottom } from "./lib/paging";
 import { resolveActiveQuestionLine } from "./lib/questionRail";
-import { CLAUDE_QUESTION_TOOL, claudeFields, questionReceipt } from "./lib/questions";
+import { isRecalled, loadRecalled, rememberRecalled, type Recall, turnOf } from "./lib/recall";
+import { CLAUDE_QUESTION_TOOL, claudeFields, piQuestionForm, questionReceipt } from "./lib/questions";
 
 /** No run is open, which is the state of every transcript at first. */
 const NO_RUNS: ReadonlySet<string> = new Set();
@@ -80,10 +83,13 @@ export function ChatPane({
   onStreamingChange,
 }: Props) {
   const t = useT();
+  const terminalFont = useTerminalFont();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [live, setLive] = useState<LiveState>(() => emptyLive([]));
   const [forms, setForms] = useState<SessionForm[]>([]);
+  const [piSettings, setPiSettings] = useState<ConversationPage["piSettings"]>();
   const [receipts, setReceipts] = useState<ConversationBlock[]>([]);
+  const [recalled, setRecalled] = useState<Recall[]>(() => loadRecalled(tab.tool, tab.sessionId));
   const formRead = useRef(0);
   const formRetry = useRef<number | undefined>(undefined);
   const permissionsRef = useRef(live.permissions);
@@ -138,6 +144,9 @@ export function ChatPane({
   const setRunning = useChatActivityStore((state) => state.setRunning);
   const forgetRunning = useChatActivityStore((state) => state.forget);
   useEffect(() => {
+    setRecalled(loadRecalled(tab.tool, tab.sessionId));
+  }, [tab.tool, tab.sessionId]);
+  useEffect(() => {
     setRunning(tab.sessionId, live.running);
   }, [live.running, setRunning, tab.sessionId]);
   // A closed pane has no state to report: leaving its entry behind would keep a marker on a tab
@@ -156,15 +165,17 @@ export function ChatPane({
   const wasRunning = useRef(false);
   // Keep receipts through history resyncs without changing the order of the agent's transcript.
   const blocks = useMemo(() => {
-    if (receipts.length === 0) return live.blocks;
-    const merged = [...live.blocks];
+    const visible = live.blocks.filter((block) => !isRecalled(recalled, block));
+    if (receipts.length === 0) return visible;
+    const merged = [...visible];
     for (const receipt of receipts) {
+      if (isRecalled(recalled, receipt)) continue;
       let index = merged.length;
       while (index > 0 && merged[index - 1].atMs > receipt.atMs) index -= 1;
       merged.splice(index, 0, receipt);
     }
     return merged;
-  }, [live.blocks, receipts]);
+  }, [live.blocks, receipts, recalled]);
   /**
    * What the transcript draws, which is not one item per block in `hidden` mode: a run of
    * thoughts and calls is folded into one line, so the reader still sees that work happened.
@@ -253,7 +264,11 @@ export function ChatPane({
   }, []);
 
   const readPage = useCallback(
-    (cursor: string | null) => native.agentConversation(tab.tool, tab.sessionId, cursor, PAGE),
+    async (cursor: string | null) => {
+      const page = await native.agentConversation(tab.tool, tab.sessionId, cursor, PAGE);
+      if (cursor === null && tab.tool === "pi") setPiSettings(page.piSettings);
+      return page;
+    },
     [tab.tool, tab.sessionId],
   );
 
@@ -290,6 +305,20 @@ export function ChatPane({
         // A failed re-read leaves what is on screen alone; the next turn or a scroll retries.
       });
   }, [readPage]);
+
+  const recall = useCallback((block: ConversationBlock) => {
+    // One message is one turn: its own words, and everything the agent wrote before the next
+    // message from the reader. Taking the answer with the question is what "recall" means here.
+    const turn = turnOf(blocks, block);
+    setRecalled(rememberRecalled(tab.tool, tab.sessionId, turn));
+    if (tab.tool === "pi" || tab.tool === "claude") {
+      setLive((current) => ({ ...current, running: false }));
+    }
+    void native
+      .chatRecall(tab.tool, tab.sessionId, turn.map((item) => item.id))
+      .then(resync)
+      .catch((failure: unknown) => setError(String(failure)));
+  }, [blocks, resync, tab.sessionId, tab.tool]);
 
   // The first page. Deferred until the pane is shown: a chat tab restored at launch is not
   // worth a query on a store nobody has asked to see yet.
@@ -409,6 +438,23 @@ export function ChatPane({
         void native.claudeClose(tab.sessionId).catch(() => undefined);
       };
     }
+    if (tab.tool === "pi") {
+      if (!visible) return;
+      keep(listen<{ sessionId: string; record: unknown }>("pi://event", (event) => {
+        if (disposed || event.payload?.sessionId !== tab.sessionId) return;
+        setLive((current) => applyPiRecord(current, event.payload.record));
+      }));
+      keep(listen<{ sessionId: string }>("pi://exit", (event) => {
+        if (disposed || event.payload?.sessionId !== tab.sessionId) return;
+        setLive((current) => ({ ...current, running: false, permissions: [] }));
+        resync();
+      }));
+      return () => {
+        disposed = true;
+        for (const off of unlisten) off();
+        void native.piClose(tab.sessionId).catch(() => undefined);
+      };
+    }
     const events = listen<string>("chat://event", (event) => {
       if (disposed) return;
       const payload = readChatEvent(event.payload, tab.sessionId);
@@ -435,7 +481,7 @@ export function ChatPane({
       for (const off of unlisten) off();
       void native.chatUnwatch(tab.sessionId).catch(() => undefined);
     };
-  }, [tab.tool, tab.sessionId, resync, refreshForms]);
+  }, [tab.tool, tab.sessionId, visible, resync, refreshForms]);
 
   // A turn that has just ended: whatever it wrote is in the store now.
   useEffect(() => {
@@ -518,7 +564,19 @@ export function ChatPane({
         }));
         return;
       }
-      await native.chatSend(tab.sessionId, text, attachments);
+      if (tab.tool === "pi") {
+        if (tab.cwd === undefined) throw new Error(t("chat.cwdUnknown"));
+        await native.piSend(tab.sessionId, tab.cwd, text, attachments);
+        // Pi records a queued message only when the current turn ends, so show it now; the
+        // later `message_end` settles this bubble rather than adding a second one.
+        setLive((current) => ({
+          ...current,
+          blocks: [...current.blocks, optimisticUser(text, Date.now())],
+        }));
+        return;
+      } else {
+        await native.chatSend(tab.sessionId, text, attachments);
+      }
       setLive((current) => ({
         ...current,
         blocks: [...current.blocks, optimisticUser(text, Date.now())],
@@ -561,14 +619,56 @@ export function ChatPane({
     [replyClaude, tab.sessionId, tab.tool],
   );
 
-  const prompts = useMemo(() => tab.tool !== "claude" ? forms : live.permissions
+  const replyPiDialog = useCallback(async (requestId: string, response: { value?: string; confirmed?: boolean; cancelled?: boolean }) => {
+    const remove = () => setLive((current) => ({
+      ...current,
+      permissions: current.permissions.filter((item) => item.id !== requestId),
+    }));
+    try {
+      await native.piExtensionReply(tab.sessionId, requestId, response);
+    } catch (failure) {
+      if (String(failure).includes("no longer pending")) remove();
+      throw failure;
+    }
+    remove();
+  }, [tab.sessionId]);
+
+  useEffect(() => {
+    const timers = live.permissions.flatMap((request) =>
+      request.timeoutMs === undefined || request.receivedAt === undefined ? [] : [
+        window.setTimeout(() => setLive((current) => ({
+          ...current,
+          permissions: current.permissions.filter((item) => item.id !== request.id),
+        })), Math.max(0, request.receivedAt + request.timeoutMs - Date.now())),
+      ],
+    );
+    return () => {
+      for (const timer of timers) window.clearTimeout(timer);
+    };
+  }, [live.permissions]);
+
+  const prompts = useMemo(() => tab.tool === "pi" ? live.permissions.flatMap((request) => {
+    const form = piQuestionForm(request);
+    return form ? [form] : [];
+  }) : tab.tool !== "claude" ? forms : live.permissions
     .filter((request) => request.action === CLAUDE_QUESTION_TOOL)
     .map((request) => ({ id: request.id, title: "", fields: claudeFields(request.input) })),
-  [forms, live.permissions, tab.tool]);
+    [forms, live.permissions, tab.tool]);
 
   const replyQuestion = async (form: SessionForm, answer: QuestionAnswer | null) => {
     const submittedAt = Date.now();
-    if (tab.tool === "claude") {
+    if (tab.tool === "pi") {
+      let response: { value?: string; confirmed?: boolean; cancelled?: boolean };
+      if (answer === null) {
+        response = { cancelled: true };
+      } else {
+        const value = answer["0"];
+        if (typeof value === "boolean") response = { confirmed: value };
+        else if (typeof value === "string") response = { value };
+        else throw new Error(t("chat.questionUnsupported"));
+      }
+      await replyPiDialog(form.id, response);
+    } else if (tab.tool === "claude") {
       const answers = answer === null ? undefined : form.fields.map(({ key }) => {
         const value = answer[key];
         return Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
@@ -689,9 +789,10 @@ export function ChatPane({
         }
         return;
       }
+      if (tab.tool === "pi") return;
     }
     if (stick.current) virtualizer.scrollToIndex(last, { align: "end" });
-  }, [items, virtualizer]);
+  }, [items, virtualizer, tab.tool]);
 
   /**
    * Why a claude send is not offered, if it is not.
@@ -711,12 +812,15 @@ export function ChatPane({
           : claude?.busy === true && !live.running
             ? t("chat.claudeBusy")
             : null;
+  const unavailable = tab.tool === "pi" && tab.cwd === undefined ? t("chat.cwdUnknown") : claudeUnavailable;
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div
+      className="flex h-full min-h-0 flex-col"
+      style={{ fontFamily: terminalFont.fontFamily, "--font-mono": terminalFont.fontFamily } as CSSProperties}
+    >
       <div className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-1.5 text-xs text-muted-foreground">
         <span className="min-w-0 flex-1 truncate">{tab.title}</span>
-        <ChatViewToggle view={tab.view ?? "chat"} onToggle={onToggleView} />
         <button
           type="button"
           data-chat-density={density}
@@ -730,6 +834,9 @@ export function ChatPane({
         >
           {t(`chat.density.${density}`)}
         </button>
+        <div className="-mr-1">
+          <ChatViewToggle view={tab.view ?? "chat"} onToggle={onToggleView} />
+        </div>
       </div>
       <div className="relative min-h-0 flex-1">
         <div
@@ -785,6 +892,7 @@ export function ChatPane({
                           block={block}
                           density="collapsed"
                           running={live.running}
+                          onRecall={recall}
                         />
                       ))}
                     </MachinerySummary>
@@ -794,6 +902,7 @@ export function ChatPane({
                       block={item.block}
                       density={density}
                       running={live.running}
+                      onRecall={recall}
                     />
                   )}
                 </div>
@@ -807,7 +916,7 @@ export function ChatPane({
           </p>
         ) : null}
         <PermissionCards
-          requests={live.permissions.filter((request) => tab.tool !== "claude" || request.action !== CLAUDE_QUESTION_TOOL)}
+          requests={live.permissions.filter((request) => tab.tool !== "pi" && (tab.tool !== "claude" || request.action !== CLAUDE_QUESTION_TOOL))}
           answers={tab.tool === "claude" ? "two" : "three"}
           onReply={replyPermission}
         />
@@ -845,7 +954,11 @@ export function ChatPane({
       {prompts.length > 0 ? (
         <div className="verta-doc-scroll mx-auto grid max-h-[45%] w-full max-w-3xl shrink-0 gap-2 overflow-y-auto px-4 pt-2">
           {prompts.map((form) => (
-            <QuestionCard key={form.id} form={form} onReply={(answer) => replyQuestion(form, answer)} />
+            <QuestionCard
+              key={form.id}
+              form={form}
+              onReply={(answer) => replyQuestion(form, answer)}
+            />
           ))}
         </div>
       ) : null}
@@ -853,18 +966,20 @@ export function ChatPane({
         tool={tab.tool}
         sessionId={tab.sessionId}
         panel={panel}
-        onSend={claudeUnavailable === null ? send : undefined}
+        onSend={unavailable === null ? send : undefined}
         onStop={live.running ? stop : undefined}
-        unavailable={claudeUnavailable}
+        unavailable={unavailable}
         // Inside the box, on its own row: what the next turn runs with belongs with the message
         // about to be sent, not in the header above the transcript.
         settings={
-          tab.tool === "claude" || tab.tool === "opencode" ? (
+          tab.tool === "claude" || tab.tool === "opencode" || tab.tool === "pi" ? (
             <SessionSettings
               tool={tab.tool}
               sessionId={tab.sessionId}
               cwd={tab.cwd}
               reported={live.model}
+              piSettings={piSettings}
+              visible={visible}
               running={live.running}
             />
           ) : undefined

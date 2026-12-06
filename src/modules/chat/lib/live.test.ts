@@ -1,6 +1,6 @@
 import type { ConversationBlock } from "@/lib/native";
 import { describe, expect, it } from "vitest";
-import { applyClaudeLine, applyEvent, emptyLive, readChatEvent } from "./live";
+import { applyClaudeLine, applyEvent, applyPiRecord, emptyLive, readChatEvent } from "./live";
 
 function event(type: string, data: Record<string, unknown>, created = 1000) {
   return { id: "evt_1", created, type, data };
@@ -17,6 +17,57 @@ function textEvent(kind: "text" | "reasoning", name: string, delta: string) {
 function blocksOf(state: { blocks: ConversationBlock[] }): ConversationBlock[] {
   return state.blocks;
 }
+
+describe("applyPiRecord", () => {
+  it("keeps the sent prompt and shows one tool block when Pi starts executing it", () => {
+    let state = applyPiRecord(emptyLive([]), {
+      type: "message_end", message: { role: "user", timestamp: 1, content: "Ask a question" },
+    });
+    state = applyPiRecord(state, {
+      type: "message_end", message: { role: "assistant", content: [{ type: "toolCall", id: "ask-1", name: "ask_user" }] },
+    });
+    state = applyPiRecord(state, { type: "tool_execution_start", toolCallId: "ask-1", toolName: "ask_user" });
+    expect(state.blocks.map((block) => [block.kind, block.text ?? block.tool?.name])).toEqual([
+      ["text", "Ask a question"], ["tool", "ask_user"],
+    ]);
+  });
+
+  it("gives a streamed Claude reply a real timestamp so it stays below a just-submitted answer", () => {
+    const state = applyClaudeLine(emptyLive([]), {
+      type: "stream_event",
+      event: { type: "content_block_delta", delta: { type: "text_delta", text: "reply" } },
+    });
+    expect(state.blocks).toHaveLength(1);
+    expect(state.blocks[0].atMs).toBeGreaterThan(0);
+  });
+
+  it("replaces a just-sent optimistic Pi message with the RPC copy, not two bubbles", () => {
+    const optimistic = {
+      id: "live:user:1:1", role: "user" as const, kind: "text" as const,
+      atMs: 1, text: "follow up", tool: null, raw: null,
+    };
+    const state = applyPiRecord(emptyLive([optimistic]), {
+      type: "message_end",
+      message: { role: "user", content: "follow up", timestamp: 2 },
+    });
+    expect(state.blocks.filter((block) => block.text === "follow up")).toHaveLength(1);
+  });
+
+  it("settles the Pi turn only on agent_settled", () => {
+    const started = applyPiRecord(emptyLive([]), { type: "agent_start" });
+    expect(started.running).toBe(true);
+    expect(applyPiRecord(started, { type: "agent_end" }).running).toBe(true);
+    expect(applyPiRecord(started, { type: "agent_settled" }).running).toBe(false);
+  });
+
+  it("keeps a later input dialog separate instead of folding it into a select card", () => {
+    const title = "Pick one";
+    let state = applyPiRecord(emptyLive([]), { type: "extension_ui_request", id: "a", method: "select", title, options: ["One", "Two"] });
+    state = applyPiRecord(state, { type: "extension_ui_request", id: "b", method: "input", title, message: title, options: undefined });
+    expect(state.permissions.map((item) => item.id)).toEqual(["a", "b"]);
+    expect(state.permissions.every((item) => !item.id.includes(":"))).toBe(true);
+  });
+});
 
 describe("applyEvent", () => {
   it("accumulates a streamed text delta into one block", () => {

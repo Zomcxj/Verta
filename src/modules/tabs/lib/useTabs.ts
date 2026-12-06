@@ -1,7 +1,7 @@
 import { isMarkdownPath } from "@/lib/utils";
 import { type PaneCount, createPanePlan } from "./panePlan";
 import { useT } from "@/modules/i18n";
-import type { ChatTool } from "@/modules/chat/lib/tools";
+import { isChatTool, type ChatTool } from "@/modules/chat/lib/tools";
 import type { AgentTool } from "@/modules/launcher/lib/types";
 import type { WorkspaceEnv } from "@/modules/workspace";
 import {
@@ -798,10 +798,10 @@ export function planChatTabOpen(
 /**
  * Attach a lazy PTY pane to a chat tab.
  *
- * A chat tab has no pane until its terminal view is asked for, so this is what the first switch
- * to the terminal allocates: one leaf in the session's own directory, standing where the resume
- * command will be typed. The second open reuses it, which is why the tab's own `paneTree` is
- * returned rather than a fresh leaf each time.
+ * A chat tab can own a pane without showing it: opening a transcript may preload the shell so a
+ * later switch is immediate. Allocating the pane must therefore leave `view` alone; only the
+ * caller that switches to the terminal view chooses `view: "terminal"`. The second attach reuses
+ * the tab's own `paneTree` rather than allocating a fresh leaf.
  */
 export function attachChatPane(
   tabs: Tab[],
@@ -823,7 +823,6 @@ export function attachChatPane(
             cwd,
             paneTree: { kind: "leaf", id: leafId, cwd },
             activeLeafId: leafId,
-            view: "terminal",
           }
         : t,
     ),
@@ -1264,11 +1263,33 @@ export function useTabs(initial?: Partial<TerminalTab>) {
     [],
   );
 
+  /** Turn a terminal session tab into the same tab's transcript, keeping its pane. */
+  const showTerminalTabAsChat = useCallback((tabId: number) => {
+    const curr = tabsRef.current;
+    const tab = curr.find((item) => item.id === tabId);
+    if (tab?.kind !== "terminal" || !tab.sessionId || !tab.agent || !isChatTool(tab.agent)) return;
+    const next = curr.map((item) => {
+      if (item.id !== tabId) return item;
+      const terminal = item as typeof tab;
+      const { agent, blocks, private: privateTab, pendingResume, ...rest } = terminal;
+      return {
+        ...rest,
+        kind: "chat" as const,
+        tool: agent as ChatTool,
+        sessionId: tab.sessionId as string,
+        view: "chat" as const,
+      };
+    });
+    tabsRef.current = next;
+    setTabs(next);
+    setActiveId(tabId);
+  }, []);
+
   /**
    * Attach the lazy PTY pane to an existing chat tab, or hand back the one it already owns.
    *
-   * Called on the first switch to the terminal view. The pane is allocated here rather than when
-   * the tab opens, so a transcript the reader only reads costs no PTY.
+   * Opening a transcript preloads this pane; switching to the terminal view is a separate act
+   * performed by the caller, so the transcript stays on screen after the pane is attached.
    */
   const attachChatPaneToTab = useCallback(
     (tabId: number, cwd: string) => {
@@ -1666,6 +1687,7 @@ export function useTabs(initial?: Partial<TerminalTab>) {
     renameProjectsTab,
     openNotesTab,
     openChatTab,
+    showTerminalTabAsChat,
     attachChatPaneToTab,
     openCommitFileDiffTab,
     closeTab,

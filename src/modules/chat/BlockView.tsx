@@ -1,3 +1,5 @@
+import { ArrowTurnBackwardIcon } from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
 import { cn } from "@/lib/utils";
 import { type ConversationBlock, native } from "@/lib/native";
 import { useT } from "@/modules/i18n";
@@ -14,6 +16,8 @@ type Props = {
   density?: Density;
   /** Whether the turn this block belongs to is still in flight. */
   running?: boolean;
+  /** Take one of the reader's own messages back from this pane. */
+  onRecall?: (block: ConversationBlock) => void;
 };
 
 /**
@@ -39,13 +43,14 @@ export function BlockView({
   block,
   density = "collapsed",
   running = false,
+  onRecall,
 }: Props) {
   // A reader who hides the machinery is reading the conversation, not the work: the thoughts and
   // the calls go entirely, while files and patches stay - those are what the answer is about.
   const showMachinery = density !== "hidden";
   switch (block.kind) {
     case "text":
-      return <TextBlock block={block} />;
+      return <TextBlock block={block} onRecall={block.role === "user" ? onRecall : undefined} />;
     case "question-answer":
       return <QuestionAnswerBlock text={block.text} />;
     case "reasoning":
@@ -141,9 +146,9 @@ export function MachinerySummary({
         aria-expanded={open}
         title={t(open ? "chat.machineryCollapse" : "chat.machineryExpand")}
         onClick={onToggle}
-        className="my-0.5 block w-full truncate px-1 text-left font-mono text-[11px] text-muted-foreground hover:text-foreground"
+        className="my-0.5 block w-full truncate px-1 text-left font-mono font-semibold text-[12px] text-muted-foreground hover:text-foreground"
       >
-        {`+ ${parts.join(", ")}`}
+        {`${open ? "-" : "+"} ${parts.join(", ")}`}
       </button>
       {open ? <div className="pt-0.5">{children}</div> : null}
     </div>
@@ -170,13 +175,28 @@ function pluralName(name: string): string {
  * nothing to resolve against. Neither side is labelled - a bubble on the right and prose on the
  * left say who is speaking without a heading over every paragraph.
  */
-function TextBlock({ block }: { block: ConversationBlock }) {
+function TextBlock({ block, onRecall }: { block: ConversationBlock; onRecall?: (block: ConversationBlock) => void }) {
+  const t = useT();
   const text = block.text ?? "";
   if (block.role === "user") {
     return (
-      <div data-chat-role="user" className="flex justify-end pb-3">
+      <div data-chat-role="user" className="group flex justify-end pb-3">
         <div className="max-w-[85%] rounded-2xl bg-accent/50 px-3 py-2">
           <MarkdownRender content={text} path="" />
+          {onRecall === undefined ? null : (
+            <div className="mt-1 flex justify-center">
+              <button
+                type="button"
+                data-chat-recall=""
+                title={t("chat.recall")}
+                aria-label={t("chat.recall")}
+                onClick={() => onRecall(block)}
+                className="rounded p-0.5 text-muted-foreground opacity-60 transition-opacity hover:bg-accent hover:text-foreground hover:opacity-100 focus-visible:opacity-100"
+              >
+                <HugeiconsIcon icon={ArrowTurnBackwardIcon} size={12} strokeWidth={1.75} />
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );

@@ -1,6 +1,7 @@
 import { cn } from "@/lib/utils";
 import { ChatStack } from "@/modules/chat";
 import { ChatViewToggle } from "@/modules/chat/components/ChatViewToggle";
+import { isChatTool } from "@/modules/chat";
 import { EditorStack, GitDiffStack } from "@/modules/editor";
 import { GitHistoryStack } from "@/modules/git-history";
 import { ProjectsView } from "@/modules/projects";
@@ -61,6 +62,8 @@ type Props = {
   onNotesUpdate: (id: number, patch: TabPatch) => void;
   /** Switch a chat tab between its transcript and its own terminal. */
   onToggleChatView: (tabId: number) => void;
+  /** Show a terminal-first session's transcript in the same tab. */
+  onOpenTerminalAsChat: (tabId: number) => void;
   /** A chat pane reports whether a reply is streaming, so the switch can refuse while it is. */
   onChatStreaming: (tabId: number, streaming: boolean) => void;
   /** The session-start transition, drawn over the terminal layer only (see
@@ -132,6 +135,7 @@ export function WorkspaceSurface({
   onProjectsSubChange,
   onNotesUpdate,
   onToggleChatView,
+  onOpenTerminalAsChat,
   onChatStreaming,
   sessionOpening,
   sessionOpeningTool,
@@ -253,11 +257,16 @@ export function WorkspaceSurface({
         {/* The way back. The chat pane's own toggle is inside the surface this one replaced,
             so without this the terminal view would be a one-way door. */}
         {activeTab?.kind === "chat" && activeTab.view === "terminal" ? (
-          <div className="absolute right-2 top-2 z-10">
+          <div className="absolute right-2 top-1.5 z-10 flex">
             <ChatViewToggle
               view="terminal"
               onToggle={() => onToggleChatView(activeTab.id)}
             />
+          </div>
+        ) : null}
+        {activeTab?.kind === "terminal" && activeTab.sessionId && activeTab.agent && isChatTool(activeTab.agent) ? (
+          <div className="absolute right-2 top-1.5 z-10 flex">
+            <ChatViewToggle view="terminal" onToggle={() => onOpenTerminalAsChat(activeTab.id)} />
           </div>
         ) : null}
       </div>

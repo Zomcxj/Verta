@@ -15,6 +15,15 @@ const stack = readFileSync(
   new URL("../../modules/chat/ChatStack.tsx", import.meta.url),
   "utf8",
 );
+const surface = readFileSync(new URL("./WorkspaceSurface.tsx", import.meta.url), "utf8");
+const chatPane = readFileSync(
+  new URL("../../modules/chat/ChatPane.tsx", import.meta.url),
+  "utf8",
+);
+const toggleButton = readFileSync(
+  new URL("../../modules/chat/components/ChatViewToggle.tsx", import.meta.url),
+  "utf8",
+);
 
 describe("the chat tab's view switch", () => {
   it("asks the rule module rather than testing the tab itself", () => {
@@ -34,5 +43,28 @@ describe("the chat tab's view switch", () => {
 
   it("draws one surface at a time, and hides the pane behind the transcript", () => {
     expect(stack).toContain('tab.id === activeId && tab.view !== "terminal"');
+  });
+
+  it("keeps the way back on every chat tab, including Pi's terminal view", () => {
+    // Reported as "pi 从终端切到面板再切到终端，切换按钮就消失了": the button was deliberately
+    // hidden for Pi, so the second terminal switch had no way back.
+    expect(surface).toContain('activeTab?.kind === "chat" && activeTab.view === "terminal"');
+    expect(surface).not.toContain('activeTab.tool !== "pi"');
+  });
+
+  it("puts the tool-hide control before the view switch, matching the terminal overlay", () => {
+    const headerStart = chatPane.indexOf('<div className="flex shrink-0 items-center gap-2');
+    const header = chatPane.slice(headerStart, headerStart + 1200);
+    expect(header.indexOf("data-chat-density")).toBeLessThan(
+      header.indexOf("<ChatViewToggle"),
+    );
+    expect(header).toContain("-mr-1");
+  });
+
+  it("draws the terminal overlay switch at the same height and colour as the header one", () => {
+    expect(surface).toContain("absolute right-2 top-1.5 z-10 flex");
+    expect(toggleButton).toContain("text-muted-foreground");
+    expect(toggleButton).toContain("h-[18px]");
+    expect(toggleButton).toContain("font-mono");
   });
 });

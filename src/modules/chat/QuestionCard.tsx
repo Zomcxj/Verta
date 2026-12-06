@@ -1,16 +1,22 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { QuestionAnswer, QuestionField, QuestionValue, SessionForm } from "@/lib/native";
 import { useT } from "@/modules/i18n";
 import { activeFields, formAnswer, type QuestionDraft } from "./lib/questions";
 
-export function QuestionCard({ form, onReply }: {
+export function QuestionCard({ form, onReply, continueValue, focusText }: {
   form: SessionForm;
   onReply: (answer: QuestionAnswer | null) => Promise<void>;
+  continueValue?: string;
+  focusText?: boolean;
 }) {
   const t = useT();
   const heading = useId();
+  const formRef = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    if (focusText) formRef.current?.querySelector<HTMLElement>('input[type="text"], textarea')?.focus();
+  }, [focusText]);
   const [values, setValues] = useState<QuestionDraft>(() => new Map(
     form.fields.map((field) => [field.key, "default" in field ? field.default : undefined]),
   ));
@@ -35,6 +41,7 @@ export function QuestionCard({ form, onReply }: {
 
   return (
     <form
+      ref={formRef}
       data-chat-question=""
       aria-labelledby={heading}
       aria-busy={busy !== null}
@@ -53,6 +60,7 @@ export function QuestionCard({ form, onReply }: {
         <QuestionInput
           key={field.key}
           field={field}
+          hideLegend={Boolean(form.title && field.title?.trim() === form.title.trim())}
           value={values.get(field.key)}
           onChange={(value) => setValues((current) => new Map(current).set(field.key, value))}
           disabled={busy !== null}
@@ -66,7 +74,7 @@ export function QuestionCard({ form, onReply }: {
           {busy === "skip" ? t("chat.questionSubmitting") : t("chat.questionSkip")}
         </Button>
         <Button type="submit" size="xs" disabled={answer === null || busy !== null}>
-          {busy === "submit" ? t("chat.questionSubmitting") : t("chat.questionSubmit")}
+          {busy === "submit" ? t("chat.questionSubmitting") : continueValue !== undefined && answer?.answer === continueValue ? t("chat.questionContinue") : t("chat.questionSubmit")}
         </Button>
       </div>
     </form>
@@ -79,7 +87,7 @@ type FieldProps = {
   onChange: (value: QuestionValue | undefined) => void;
 };
 
-function QuestionInput({ field, value, onChange, disabled }: FieldProps & { disabled: boolean }) {
+function QuestionInput({ field, value, onChange, disabled, hideLegend }: FieldProps & { disabled: boolean; hideLegend: boolean }) {
   const t = useT();
   const id = useId();
   const title = field.title || field.key;
@@ -89,7 +97,7 @@ function QuestionInput({ field, value, onChange, disabled }: FieldProps & { disa
 
   return (
     <fieldset disabled={disabled} aria-describedby={detail} className="grid min-w-0 gap-1">
-      <legend className="break-words text-xs font-medium">{title}</legend>
+      <legend className={hideLegend ? "sr-only" : "break-words text-xs font-medium"}>{title}</legend>
       {detail ? <p id={detail} className="break-words text-muted-foreground">{field.description}</p> : null}
       {field.type === "multiselect" || (field.type === "string" && field.options?.length) ? (
         <ChoiceInput field={field} value={value} onChange={onChange} />
@@ -107,6 +115,14 @@ function QuestionInput({ field, value, onChange, disabled }: FieldProps & { disa
           <option value="true">{t("chat.questionYes")}</option>
           <option value="false">{t("chat.questionNo")}</option>
         </select>
+      ) : field.type === "string" && field.multiline ? (
+        <textarea
+          aria-label={title}
+          className="min-h-20 w-full resize-y rounded-md border border-input bg-background px-2 py-1 text-xs"
+          value={typeof value === "string" ? value : ""}
+          placeholder={field.placeholder}
+          onChange={(event) => onChange(event.currentTarget.value)}
+        />
       ) : (
         <Input
           aria-label={title}

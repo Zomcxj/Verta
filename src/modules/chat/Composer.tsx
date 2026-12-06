@@ -12,7 +12,7 @@ import {
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { droppedFiles, pastedFiles, pickFiles, type PickedFile } from "./lib/attachments";
-import { composerChipClass, composerListClass, JobsChips } from "./SessionStatus";
+import { composerChipClass, composerChipClassLg, composerListClass, JobsChips } from "./SessionStatus";
 import {
   draftKey,
   isDraftSaveShortcut,
@@ -272,7 +272,7 @@ export function Composer({
               title={t("chat.stashHint")}
               aria-expanded={stashOpen}
               onClick={() => setStashOpen((current) => !current)}
-              className={composerChipClass}
+              className={composerChipClassLg}
             >
               {t("chat.stashCount", { count: stash.length })}
             </button>

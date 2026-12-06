@@ -622,6 +622,19 @@ pub(crate) fn exists_at(root: &Path, id: &str) -> Result<bool, String> {
     Ok(locate(root, id).is_ok())
 }
 
+pub(crate) fn session_path(root: &Path, id: &str) -> Result<PathBuf, String> {
+    locate(root, id).map(|located| located.file)
+}
+
+pub(crate) fn session_cwd(root: &Path, id: &str) -> Result<String, String> {
+    let path = session_path(root, id)?;
+    let header = read_prefix_with(&path, MAX_HEADER_BYTES, 1)?;
+    let value = header.lines().next().and_then(parse_line)
+        .ok_or_else(|| format!("pi session {id} has an invalid header"))?;
+    value.get("cwd").and_then(Value::as_str).map(str::to_string)
+        .ok_or_else(|| format!("pi session {id} has no working directory"))
+}
+
 /// The id a session file declares in its first line, without resolving anything
 /// else, so a session whose header cannot become a full record is still
 /// locatable.

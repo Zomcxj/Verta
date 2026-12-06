@@ -11,6 +11,7 @@ function html(reported?: string): string {
       sessionId: "ses-1",
       reported,
       running: false,
+      visible: true,
     }),
   );
 }

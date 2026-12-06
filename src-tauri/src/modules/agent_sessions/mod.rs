@@ -12,6 +12,7 @@ mod dsh;
 mod opencode;
 pub mod panel;
 mod pi;
+pub mod pi_chat;
 mod workbuddy;
 mod zcode;
 mod service_turns;

@@ -206,6 +206,85 @@ export function applyEvent(state: LiveState, payload: unknown): LiveState {
   }
 }
 
+export function applyPiRecord(state: LiveState, record: unknown): LiveState {
+  if (typeof record !== "object" || record === null) return state;
+  const event = record as Record<string, unknown>;
+  const type = typeof event.type === "string" ? event.type : "";
+  if (type === "agent_start") return { ...state, running: true };
+  if (type === "agent_settled") return { ...state, running: false };
+  if (type === "extension_ui_response") {
+    return state;
+  }
+  if (type === "message_update" && isRecord(event.assistantMessageEvent)) {
+    const update = event.assistantMessageEvent;
+    const index = typeof update.contentIndex === "number" ? update.contentIndex : 0;
+    const kind = update.type === "thinking_delta" ? "reasoning" : update.type === "text_delta" ? "text" : null;
+    if (kind === null || typeof update.delta !== "string") return state;
+    const id = `live:pi:${index}:${kind}`;
+    const existing = state.blocks.find((block) => block.id === id);
+    const block: ConversationBlock = { id, role: "assistant", kind, atMs: Date.now(), text: `${existing?.text ?? ""}${update.delta}`, tool: null, raw: null };
+    return { ...state, blocks: existing ? state.blocks.map((item) => item.id === id ? block : item) : [...state.blocks, block] };
+  }
+  if (type === "message_end" && isRecord(event.message)) {
+    const message = event.message;
+    if (message.role === "assistant" && Array.isArray(message.content)) {
+      const atMs = typeof message.timestamp === "number" ? message.timestamp : Date.now();
+      const id = typeof message.id === "string" ? message.id : `pi-assistant:${state.blocks.length}`;
+      const settled = message.content.flatMap((item, index): ConversationBlock[] => {
+        if (!isRecord(item)) return [];
+        if (item.type === "text" && typeof item.text === "string") return [{ id: `${id}:${index}`, role: "assistant", kind: "text", atMs, text: item.text, tool: null, raw: null }];
+        if (item.type === "thinking" && typeof item.thinking === "string") return [{ id: `${id}:${index}`, role: "assistant", kind: "reasoning", atMs, text: item.thinking, tool: null, raw: null }];
+        return [];
+      });
+      return { ...state, blocks: [...state.blocks.filter((block) => !/^live:pi:\d+:/.test(block.id)), ...settled] };
+    }
+    if (message.role === "user") {
+      const atMs = typeof message.timestamp === "number" ? message.timestamp : Date.now();
+      const text = userMessageText(message.content);
+      // A queued follow-up is shown as soon as it is accepted; the RPC copy settles that same
+      // bubble rather than adding a second one when the agent finally records the message.
+      const kept = state.blocks.filter((block) => !(
+        block.id.startsWith("live:user:") && block.role === "user" && block.text === text
+      ));
+      return { ...state, blocks: [...kept, { id: `live:pi:user:${atMs}:${kept.length}`, role: "user", kind: "text", atMs, text, tool: null, raw: null }] };
+    }
+  }
+  if (type === "tool_execution_start") {
+    const id = String(event.toolCallId ?? "");
+    if (!id) return state;
+    return {
+      ...state,
+      blocks: [...state.blocks, { id: `live:pi:tool:${id}`, role: "tool", kind: "tool", atMs: Date.now(), text: null, tool: { name: String(event.toolName ?? "tool"), status: "running", input: JSON.stringify(event.args ?? {}), output: null }, raw: null }],
+    };
+  }
+  if (type === "tool_execution_end") {
+    const id = String(event.toolCallId ?? "");
+    return {
+      ...state,
+      blocks: state.blocks.map((block) => block.id === `live:pi:tool:${id}` && block.tool ? { ...block, tool: { ...block.tool, status: event.isError === true ? "error" : "completed", output: contentText((event.result as Record<string, unknown> | undefined)?.content) } } : block),
+      permissions: state.permissions,
+    };
+  }
+  if (type === "extension_ui_request" && ["select", "confirm", "input", "editor"].includes(String(event.method))) {
+    const request: PermissionRequest = { id: String(event.id ?? ""), action: String(event.method), resources: Array.isArray(event.options) ? event.options.filter((item): item is string => typeof item === "string") : [], message: typeof event.message === "string" ? event.message : null, input: event, receivedAt: Date.now(), timeoutMs: typeof event.timeout === "number" ? event.timeout : undefined };
+    if (request.id && !state.permissions.some((item) => item.id === request.id)) {
+      return { ...state, permissions: [...state.permissions, request] };
+    }
+    return state;
+  }
+  return state;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function userMessageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter(isRecord).filter((part) => part.type === "text").map((part) => String(part.text ?? "")).join("\n");
+}
+
 /**
  * One block per message and kind: the deltas of a reply all land in the same block.
  *
@@ -461,7 +540,7 @@ function withClaudeText(
           id,
           role: "assistant",
           kind,
-          atMs: 0,
+          atMs: Date.now(),
           text,
           tool: null,
           raw: null,
@@ -496,7 +575,7 @@ function withClaudeTool(
           id: callId,
           role: "tool",
           kind: "tool",
-          atMs: 0,
+          atMs: Date.now(),
           text: null,
           tool: update,
           raw: null,

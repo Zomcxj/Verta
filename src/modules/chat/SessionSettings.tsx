@@ -2,9 +2,11 @@ import {
   type ClaudeOptions,
   type ClaudeSettings,
   type ContextUsage,
+  type ConversationPage,
   EFFORT_LEVELS,
   type OpencodeModel,
   type OpencodeSessionModel,
+  type PiState,
   native,
 } from "@/lib/native";
 import { useT } from "@/modules/i18n";
@@ -19,15 +21,21 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { contextLabel } from "./lib/context";
+import { readContextUsage, writeContextUsage } from "./lib/settingsCache";
+
+const PI_EFFORT_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 type Props = {
-  /** Which protocol the two controls speak: the two agents spell both differently. */
-  tool: "claude" | "opencode";
+  /** Which backend supplies and updates the session settings. */
+  tool: "claude" | "opencode" | "pi";
   sessionId: string;
   /** The directory an opencode session lives in; its model catalogue is per directory. */
   cwd?: string;
   /** The model the CLI says it is running, which wins over anything saved. */
   reported: string | undefined;
+  piSettings?: ConversationPage["piSettings"];
+  /** Reconnect Pi RPC when a hidden terminal view returns to the transcript. */
+  visible: boolean;
   /**
    * Whether a turn is in flight.
    *
@@ -38,24 +46,93 @@ type Props = {
   running: boolean;
 };
 
-/** How a model is named in the opencode list: the provider, then the model. */
 function modelLabel(provider: string, model: string): string {
   return `${provider} / ${model}`;
 }
 
-/**
- * Which model and how much thinking, for one session.
- *
- * Two agents, two protocols, one pair of controls. opencode answers both from its service and
- * takes the change in place (`/api/session/{id}/model`); claude switches model through a
- * `set_model` control request but has no such channel for effort, so that one restarts its process
- * (`--resume` keeps the conversation).
- *
- * Both start on the reader's own configuration rather than on an empty "follow the settings"
- * option: claude's is read from its settings file, opencode's is what the session already says it
- * is using. A value that is on screen is a value that is true.
- */
-export function SessionSettings({ tool, sessionId, cwd, reported, running }: Props) {
+function ModelPicker({ model, provider, models, disabled, onPick, label }: {
+  model: string;
+  provider: string;
+  models: { providerID: string; id: string }[];
+  disabled?: boolean;
+  onPick: (provider: string, model: string) => void;
+  label: string;
+}) {
+  const groups = new Map<string, string[]>();
+  for (const item of models) {
+    const list = groups.get(item.providerID);
+    if (list === undefined) groups.set(item.providerID, [item.id]);
+    else list.push(item.id);
+  }
+  const selected = model ? modelLabel(provider, model) : "";
+  return (
+    <Select
+      value={selected}
+      disabled={disabled || models.length === 0}
+      onValueChange={(next) => {
+        const picked = models.find((item) => modelLabel(item.providerID, item.id) === next);
+        if (picked) onPick(picked.providerID, picked.id);
+      }}
+    >
+      <SelectTrigger
+        className="h-6 max-w-56 gap-1 rounded-md border-0 bg-transparent px-1 font-mono text-[12px] text-muted-foreground hover:bg-accent/60"
+        aria-label={label}
+        title={selected || undefined}
+      >
+        <SelectValue placeholder={label}>{model || undefined}</SelectValue>
+      </SelectTrigger>
+      <SelectContent
+        position="popper"
+        side="top"
+        align="start"
+        className="[&>[data-radix-select-viewport]]:h-auto"
+        style={{ maxHeight: "min(22.5rem, var(--radix-select-content-available-height))" }}
+      >
+        {[...groups].map(([name, list]) => (
+          <SelectGroup key={name}>
+            <SelectLabel className="px-2 pt-1 pb-0.5 text-[10px] font-normal text-muted-foreground">
+              {name}
+            </SelectLabel>
+            {list.map((id) => (
+              <SelectItem key={id} value={modelLabel(name, id)} className="font-mono text-xs">
+                {id}
+              </SelectItem>
+            ))}
+          </SelectGroup>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
+const effortTriggerClass = "h-6 w-20 gap-1 rounded-md border-0 bg-transparent px-1 font-mono text-[12px] text-muted-foreground hover:bg-accent/60";
+
+function EffortPicker({ value, levels, disabled, hint, onPick }: {
+  value: string;
+  levels: readonly string[];
+  disabled?: boolean;
+  hint?: string;
+  onPick: (level: string) => void;
+}) {
+  const t = useT();
+  return (
+    <Select value={value} disabled={disabled || levels.length === 0} onValueChange={onPick}>
+      <SelectTrigger className={effortTriggerClass} aria-label={t("chat.effort")} title={hint}>
+        <SelectValue placeholder={t("chat.effort")}>{value ? value.toLowerCase() : undefined}</SelectValue>
+      </SelectTrigger>
+      <SelectContent side="top" align="start">
+        {levels.map((level) => (
+          <SelectItem key={level} value={level} className="text-xs">
+            {level.toLowerCase()}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
+/** Shared controls fed by each agent's own protocol. */
+export function SessionSettings({ tool, sessionId, cwd, reported, running, piSettings, visible }: Props) {
   const t = useT();
   return tool === "claude" ? (
     <ClaudeSettingsControls
@@ -64,6 +141,8 @@ export function SessionSettings({ tool, sessionId, cwd, reported, running }: Pro
       running={running}
       t={t}
     />
+  ) : tool === "pi" ? (
+    <PiSettings sessionId={sessionId} cwd={cwd} saved={piSettings} visible={visible} t={t} />
   ) : (
     <OpencodeSettingsControls
       sessionId={sessionId}
@@ -71,6 +150,85 @@ export function SessionSettings({ tool, sessionId, cwd, reported, running }: Pro
       running={running}
       t={t}
     />
+  );
+}
+
+function piUsage(state: PiState | null): ContextUsage | null {
+  const tokens = state?.contextUsage?.tokens;
+  if (tokens == null) return null;
+  return { used: tokens, window: state?.contextUsage?.contextWindow ?? null, model: state?.model?.id ?? null };
+}
+
+function PiSettings({ sessionId, cwd, saved, visible, t }: { sessionId: string; cwd?: string; saved?: ConversationPage["piSettings"]; visible: boolean; t: Labels }) {
+  const [state, setState] = useState<PiState | null>(null);
+  const [usage, setUsage] = useState<ContextUsage | null>(() => readContextUsage("pi", sessionId));
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    if (!cwd || !visible) return;
+    let cancelled = false;
+    const accept = (next: PiState) => {
+      if (cancelled) return;
+      setState(next);
+      const fresh = piUsage(next);
+      if (fresh !== null) {
+        writeContextUsage("pi", sessionId, fresh);
+        setUsage(fresh);
+      }
+    };
+    void native.piState(sessionId, cwd).then(accept).catch((failure: unknown) => {
+      if (!cancelled) setError(String(failure));
+    });
+    return () => { cancelled = true; };
+  }, [cwd, sessionId, visible]);
+  const modelId = state?.model?.id ?? saved?.model ?? "";
+  const provider = state?.model?.provider ?? saved?.provider ?? "";
+  // The saved choice is enough to make the picker usable while RPC is still starting.
+  const models = state?.models.map(({ provider, id }) => ({ providerID: provider, id })) ??
+    (modelId ? [{ providerID: provider || "pi", id: modelId }] : []);
+  const hasSaved = Boolean(saved?.model || saved?.thinkingLevel);
+  const loading = Boolean(cwd) && !hasSaved && state === null && error === null;
+  const update = async (change: () => Promise<void>) => {
+    if (!cwd || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await change();
+      acceptState(await native.piState(sessionId, cwd));
+    } catch (failure) {
+      setError(String(failure));
+    } finally {
+      setSaving(false);
+    }
+  };
+  function acceptState(next: PiState) {
+    setState(next);
+    const fresh = piUsage(next);
+    if (fresh !== null) {
+      writeContextUsage("pi", sessionId, fresh);
+      setUsage(fresh);
+    }
+  }
+  return (
+    <>
+      <ModelPicker
+        model={modelId}
+        provider={provider}
+        models={models}
+        disabled={saving}
+        label={t("chat.model")}
+        onPick={(provider, id) => void update(() => native.piSetModel(sessionId, provider, id))}
+      />
+      <EffortPicker
+        value={state?.thinkingLevel ?? saved?.thinkingLevel ?? ""}
+        levels={PI_EFFORT_LEVELS}
+        disabled={saving}
+        onPick={(level) => void update(() => native.piSetThinking(sessionId, level))}
+      />
+      {usage !== null ? <ContextUsageLabel usage={usage} /> : null}
+      {loading ? <span role="status" className="text-muted-foreground">{t("chat.piLoading")}</span> : null}
+      {error === null ? null : <span role="alert" className="max-w-full break-words text-destructive">{error}</span>}
+    </>
   );
 }
 
@@ -121,63 +279,36 @@ function ClaudeSettingsControls({
   const model = reported ?? chosen.model ?? settings?.model ?? "";
   const effort = chosen.effort ?? settings?.effort ?? "";
   const models = settings?.models ?? [];
+  const modelIds = models.includes(model) || model === "" ? models : [model, ...models];
   const efforts = settings?.efforts ?? [...EFFORT_LEVELS];
 
   return (
     <>
-      <Select
-        value={model}
-        disabled={models.length === 0}
-        onValueChange={(next) => {
+      <ModelPicker
+        model={model}
+        provider="Claude Code"
+        models={modelIds.map((id) => ({ providerID: "Claude Code", id }))}
+        label={t("chat.model")}
+        onPick={(_provider, next) => {
           setError(null);
           setChosen((current) => ({ ...current, model: next }));
           void native
             .claudeSetModel(sessionId, next)
             .catch((failure: unknown) => setError(String(failure)));
         }}
-      >
-        <SelectTrigger
-          className="h-6 max-w-44 gap-1 rounded-md border-0 bg-transparent px-1 font-mono text-xs text-muted-foreground hover:bg-accent/60"
-          aria-label={t("chat.model")}
-        >
-          <SelectValue placeholder={model || t("chat.model")} />
-        </SelectTrigger>
-        <SelectContent side="top" align="start">
-          {(models.includes(model) || model === "" ? models : [model, ...models]).map(
-            (name) => (
-              <SelectItem key={name} value={name} className="font-mono text-xs">
-                {name}
-              </SelectItem>
-            ),
-          )}
-        </SelectContent>
-      </Select>
-      <Select
+      />
+      <EffortPicker
         value={effort}
-        disabled={efforts.length === 0}
-        onValueChange={(next) => {
+        levels={efforts}
+        hint={running ? t("chat.effortRestarts") : t("chat.effortHint")}
+        onPick={(next) => {
           setError(null);
           setChosen((current) => ({ ...current, effort: next }));
           void native
             .claudeSetEffort(sessionId, next)
             .catch((failure: unknown) => setError(String(failure)));
         }}
-      >
-        <SelectTrigger
-          className="h-6 w-20 gap-1 rounded-md border-0 bg-transparent px-1 text-xs text-muted-foreground hover:bg-accent/60"
-          aria-label={t("chat.effort")}
-          title={running ? t("chat.effortRestarts") : t("chat.effortHint")}
-        >
-          <SelectValue placeholder={t("chat.effortDefault")} />
-        </SelectTrigger>
-        <SelectContent side="top" align="start">
-          {efforts.map((level) => (
-            <SelectItem key={level} value={level} className="text-xs">
-              {level.toLowerCase()}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+      />
       <ContextUsageChip sessionId={sessionId} tool="claude" running={running} />
       {error === null ? null : (
         <span className="max-w-40 truncate text-destructive" title={error}>
@@ -243,14 +374,6 @@ function OpencodeSettingsControls({
     models.find((item) => item.id === model && item.providerID === provider)?.variants ??
     current?.variants ??
     [];
-  // The catalogue is one long list; grouping it by provider is what makes it pickable.
-  const groups = new Map<string, OpencodeModel[]>();
-  for (const item of models) {
-    const list = groups.get(item.providerID);
-    if (list === undefined) groups.set(item.providerID, [item]);
-    else list.push(item);
-  }
-
   const apply = (next: {
     provider?: string;
     model?: string;
@@ -286,12 +409,14 @@ function OpencodeSettingsControls({
 
   return (
     <>
-      <Select
-        value={model === "" ? "" : modelLabel(provider, model)}
-        disabled={models.length === 0}
-        onValueChange={(next) => {
+      <ModelPicker
+        model={model}
+        provider={provider}
+        models={models}
+        label={t("chat.model")}
+        onPick={(providerID, id) => {
           const picked = models.find(
-            (item) => modelLabel(item.providerID, item.id) === next,
+            (item) => item.providerID === providerID && item.id === id,
           );
           if (picked === undefined) return;
           // A model with variants starts on its first one; the old variant may not exist on it.
@@ -301,57 +426,12 @@ function OpencodeSettingsControls({
             variant: picked.variants[0] ?? "",
           });
         }}
-      >
-        <SelectTrigger
-          className="h-6 max-w-56 gap-1 rounded-md border-0 bg-transparent px-1 font-mono text-xs text-muted-foreground hover:bg-accent/60"
-          aria-label={t("chat.model")}
-        >
-          <SelectValue placeholder={t("chat.model")} />
-        </SelectTrigger>
-        <SelectContent
-          position="popper"
-          side="top"
-          align="start"
-          className="[&>[data-radix-select-viewport]]:h-auto"
-          style={{ maxHeight: "min(22.5rem, var(--radix-select-content-available-height))" }}
-        >
-          {[...groups].map(([name, list]) => (
-            <SelectGroup key={name}>
-              <SelectLabel className="px-2 pt-1 pb-0.5 text-[10px] font-normal text-muted-foreground">
-                {name}
-              </SelectLabel>
-              {list.map((item) => (
-                <SelectItem
-                  key={`${item.providerID}/${item.id}`}
-                  value={modelLabel(item.providerID, item.id)}
-                  className="font-mono text-xs"
-                >
-                  {item.id}
-                </SelectItem>
-              ))}
-            </SelectGroup>
-          ))}
-        </SelectContent>
-      </Select>
-      <Select
+      />
+      <EffortPicker
         value={variant}
-        disabled={variants.length === 0}
-        onValueChange={(next) => apply({ variant: next })}
-      >
-        <SelectTrigger
-          className="h-6 w-20 gap-1 rounded-md border-0 bg-transparent px-1 text-xs text-muted-foreground hover:bg-accent/60"
-          aria-label={t("chat.effort")}
-        >
-          <SelectValue placeholder={t("chat.effort")} />
-        </SelectTrigger>
-        <SelectContent side="top" align="start">
-          {variants.map((level) => (
-            <SelectItem key={level} value={level} className="text-xs">
-              {level.toLowerCase()}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+        levels={variants}
+        onPick={(next) => apply({ variant: next })}
+      />
       <ContextUsageChip sessionId={sessionId} tool="opencode" running={running} />
       {error === null ? null : (
         <span className="max-w-40 truncate text-destructive" title={error}>
@@ -379,8 +459,7 @@ function ContextUsageChip({
   tool: "opencode" | "claude";
   running: boolean;
 }) {
-  const t = useT();
-  const [usage, setUsage] = useState<ContextUsage | null>(null);
+  const [usage, setUsage] = useState<ContextUsage | null>(() => readContextUsage(tool, sessionId));
 
   useEffect(() => {
     let cancelled = false;
@@ -388,7 +467,9 @@ function ContextUsageChip({
       void native
         .chatContext(sessionId, tool)
         .then((value) => {
-          if (!cancelled) setUsage(value);
+          if (cancelled || value === null) return;
+          writeContextUsage(tool, sessionId, value);
+          setUsage(value);
         })
         .catch(() => {
           // No service, no reading: the chip simply is not there.
@@ -403,13 +484,17 @@ function ContextUsageChip({
     };
   }, [sessionId, tool, running]);
 
-  if (usage === null) return null;
+  return usage === null ? null : <ContextUsageLabel usage={usage} />;
+}
+
+function ContextUsageLabel({ usage }: { usage: ContextUsage }) {
+  const t = useT();
   const label = contextLabel(usage);
   return (
     <span
       data-chat-context={label}
       title={t("chat.contextHint")}
-      className="shrink-0 font-mono text-[11px] text-muted-foreground"
+      className="shrink-0 font-mono text-[12px] text-muted-foreground"
     >
       {label}
     </span>

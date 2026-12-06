@@ -648,7 +648,15 @@ pub fn run() {
             agent_sessions::agent_sessions_running,
             agent_sessions::agent_sessions_list,
             agent_sessions::conversation::agent_conversation,
+            agent_sessions::conversation::chat_recall,
             agent_sessions::conversation::conversation_image,
+            agent_sessions::pi_chat::pi_state,
+            agent_sessions::pi_chat::pi_send,
+            agent_sessions::pi_chat::pi_abort,
+            agent_sessions::pi_chat::pi_set_model,
+            agent_sessions::pi_chat::pi_set_thinking,
+            agent_sessions::pi_chat::pi_extension_reply,
+            agent_sessions::pi_chat::pi_close,
             agent_sessions::panel::agent_panel,
             agent_sessions::chat_service::chat_send,
             agent_sessions::chat_service::chat_interrupt,
@@ -733,6 +741,7 @@ pub fn run() {
                     }
                     // A claude process left behind would keep spending the reader's quota.
                     agent_sessions::claude_chat::kill_all();
+                    agent_sessions::pi_chat::kill_all();
                 }
                 // macOS delivers "Open With" files here, not as argv (cold and
                 // warm start, several at once). Seed the drain-once state and

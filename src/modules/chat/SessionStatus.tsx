@@ -2,7 +2,8 @@ import type { PanelJob, SessionPanel } from "@/lib/native";
 import { useT } from "@/modules/i18n";
 import { useState } from "react";
 
-export const composerChipClass = "shrink-0 rounded bg-foreground/5 px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent/50 hover:text-foreground";
+export const composerChipClass = "shrink-0 rounded bg-foreground/5 px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-accent/50 hover:text-foreground";
+export const composerChipClassLg = "shrink-0 rounded bg-foreground/5 px-1.5 py-0.5 text-[12px] text-muted-foreground hover:bg-accent/50 hover:text-foreground";
 export const composerListClass = "mt-0.5 max-h-24 overflow-y-auto rounded border border-border/60";
 
 /** What a job is, in the reader's language. */
@@ -17,9 +18,9 @@ function JobRow({ job }: { job: PanelJob }) {
   return (
     <li
       data-chat-job={job.kind}
-      className="flex min-w-0 items-center gap-2 px-1 py-0.5 text-[10px] text-muted-foreground"
+      className="flex min-w-0 items-center gap-2 px-1 py-0.5 text-[11px] text-muted-foreground"
     >
-      <span className="shrink-0 rounded bg-foreground/5 px-1 py-0.5 text-[9px] uppercase tracking-wide">
+      <span className="shrink-0 rounded bg-foreground/5 px-1 py-0.5 text-[10px] uppercase tracking-wide">
         {jobKindLabel(job.kind, t)}
       </span>
       <span className="min-w-0 flex-1 truncate font-mono" title={job.title}>

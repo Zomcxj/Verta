@@ -14,7 +14,7 @@
 //! `session_message.data.content` (35,035 of 39,757 rows on this machine) or as `session_part`
 //! rows (4,669 messages). No message uses both, and both are read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::BufRead;
 use std::path::Path;
@@ -64,6 +64,16 @@ pub struct ConversationPage {
     /// Where the next older page starts, in a form only the reader that produced it understands.
     /// `None` when this page reached the beginning.
     pub next_cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pi_settings: Option<PiHistorySettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiHistorySettings {
+    provider: Option<String>,
+    model: Option<String>,
+    thinking_level: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -134,6 +144,7 @@ pub fn opencode_page(
         blocks,
         has_more,
         next_cursor,
+        pi_settings: None,
     })
 }
 
@@ -580,6 +591,183 @@ fn patch_files(part: &Value) -> String {
 // claude
 // ---------------------------------------------------------------------------
 
+/// One page of the active pi branch, oldest first.
+pub fn pi_page(
+    root: &Path,
+    session_id: &str,
+    cursor: Option<&str>,
+    limit: u32,
+) -> Result<ConversationPage, String> {
+    let path = super::pi::session_path(root, session_id)?;
+    pi_page_at(&path, cursor, limit)
+}
+
+fn pi_page_at(path: &Path, cursor: Option<&str>, limit: u32) -> Result<ConversationPage, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let entries: Vec<Value> = content
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    let by_id: HashMap<&str, &Value> = entries
+        .iter()
+        .filter_map(|entry| Some((entry.get("id")?.as_str()?, entry)))
+        .collect();
+    let (leaf, end) = match cursor.and_then(|id| by_id.get(id).copied()) {
+        Some(entry) => {
+            let mut branch = Vec::new();
+            let mut current = Some(entry);
+            while let Some(node) = current {
+                branch.push(node);
+                current = node.get("parentId").and_then(Value::as_str).and_then(|id| by_id.get(id).copied());
+            }
+            branch.reverse();
+            let end = branch.iter().filter(|node| pi_entry_is_visible(node)).count();
+            (Some(entry), Some(end))
+        }
+        None => (entries.iter().rev().find(|entry| entry["type"] != "session" && entry["id"].is_string()), None),
+    };
+    let Some(leaf) = leaf else {
+        return Ok(ConversationPage { blocks: Vec::new(), has_more: false, next_cursor: None, pi_settings: None });
+    };
+    let mut branch = Vec::new();
+    let mut branch_ids = HashMap::new();
+    let mut current = Some(leaf);
+    while let Some(entry) = current {
+        branch.push(entry);
+        branch_ids.insert(entry["id"].as_str().unwrap_or_default(), entry);
+        current = entry.get("parentId").and_then(Value::as_str).and_then(|id| by_id.get(id).copied());
+    }
+    branch.reverse();
+    let pi_settings = cursor.is_none().then(|| pi_history_settings(&branch));
+    let visible: Vec<_> = branch
+        .into_iter()
+        .filter(|entry| pi_entry_is_visible(entry))
+        .collect();
+    let take = limit.max(1) as usize;
+    let end = end.unwrap_or(visible.len()).min(visible.len());
+    let start = end.saturating_sub(take);
+    let page = &visible[start..end];
+    let next_cursor = start.checked_sub(1).and_then(|index| visible[index].get("id")?.as_str().map(str::to_string));
+    Ok(ConversationPage {
+        blocks: pi_blocks(page, &branch_ids),
+        has_more: start > 0,
+        next_cursor,
+        pi_settings,
+    })
+}
+
+fn pi_history_settings(branch: &[&Value]) -> PiHistorySettings {
+    let mut settings = PiHistorySettings { provider: None, model: None, thinking_level: None };
+    for entry in branch {
+        let (provider, model) = match entry["type"].as_str() {
+            Some("model_change") => (&entry["provider"], &entry["modelId"]),
+            Some("message") if entry["message"]["role"] == "assistant" => {
+                (&entry["message"]["provider"], &entry["message"]["model"])
+            }
+            Some("thinking_level_change") => {
+                if let Some(level) = entry["thinkingLevel"].as_str() {
+                    settings.thinking_level = Some(level.into());
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if let (Some(provider), Some(model)) = (provider.as_str(), model.as_str()) {
+            settings.provider = Some(provider.into());
+            settings.model = Some(model.into());
+        }
+    }
+    settings
+}
+
+fn pi_entry_is_visible(entry: &Value) -> bool {
+    match entry.get("type").and_then(Value::as_str) {
+        Some("message") => matches!(entry.pointer("/message/role").and_then(Value::as_str), Some("user" | "assistant" | "toolResult")),
+        Some("compaction") => true,
+        _ => false,
+    }
+}
+
+fn pi_blocks(entries: &[&Value], branch: &HashMap<&str, &Value>) -> Vec<Block> {
+    let mut results = HashMap::new();
+    for entry in branch.values() {
+        let message = &entry["message"];
+        if message["role"].as_str() == Some("toolResult") {
+            if let Some(id) = message["toolCallId"].as_str() {
+                results.insert(
+                    id.to_string(),
+                    (
+                        pi_tool_result_text(&message["content"]),
+                        if message["isError"].as_bool() == Some(true) { "error" } else { "completed" }.to_string(),
+                    ),
+                );
+            }
+        }
+    }
+    let mut blocks = Vec::new();
+    for entry in entries {
+        if entry.get("type").and_then(Value::as_str) == Some("compaction") {
+            blocks.push(Block { id: format!("{}:compaction", entry["id"].as_str().unwrap_or("")), role: "assistant".into(), kind: "text".into(), at_ms: entry.get("timestamp").and_then(Value::as_str).and_then(super::stats::iso_ms).unwrap_or(0), text: entry["summary"].as_str().map(str::to_string), tool: None, raw: None });
+            continue;
+        }
+        let message = &entry["message"];
+        let role = match message["role"].as_str().unwrap_or("") { "user" => "user", "assistant" => "assistant", "toolResult" => "tool", _ => continue };
+        let id = entry["id"].as_str().unwrap_or("");
+        let at_ms = entry.get("timestamp").and_then(Value::as_str).and_then(super::stats::iso_ms).or_else(|| message["timestamp"].as_i64()).unwrap_or(0);
+        let mut push_content = |index: usize, item: &Value| {
+            let kind = item["type"].as_str().unwrap_or("text");
+            match kind {
+                "text" => if let Some(text) = item["text"].as_str() { blocks.push(Block { id: format!("{id}:{index}"), role: role.into(), kind: "text".into(), at_ms, text: Some(text.into()), tool: None, raw: None }); },
+                "thinking" => if let Some(text) = item["thinking"].as_str() { blocks.push(Block { id: format!("{id}:{index}"), role: "assistant".into(), kind: "reasoning".into(), at_ms, text: Some(text.into()), tool: None, raw: None }); },
+                "image" => blocks.push(Block { id: format!("{id}:{index}"), role: role.into(), kind: "file".into(), at_ms, text: Some(format!("image ({})", item["mimeType"].as_str().unwrap_or("image/unknown"))), tool: None, raw: Some(item.to_string()) }),
+                "toolCall" => { let call = item["id"].as_str().unwrap_or(""); let result = results.get(call); blocks.push(Block { id: format!("{id}:{index}"), role: "tool".into(), kind: "tool".into(), at_ms, text: None, tool: Some(ToolBlock { name: item["name"].as_str().unwrap_or("tool").into(), status: result.map(|entry| entry.1.clone()).unwrap_or_else(|| "pending".into()), input: item.get("arguments").map(Value::to_string), output: result.map(|entry| entry.0.clone()) }), raw: None }); },
+                _ => {}
+            }
+        };
+        match &message["content"] {
+            Value::String(text) => blocks.push(Block { id: format!("{id}:0"), role: role.into(), kind: "text".into(), at_ms, text: Some(text.clone()), tool: None, raw: None }),
+            Value::Array(items) => for (index, item) in items.iter().enumerate() { push_content(index, item); },
+            _ if role == "tool" => blocks.push(Block { id: format!("{id}:0"), role: "tool".into(), kind: "text".into(), at_ms, text: Some(message["content"].as_str().unwrap_or("").into()), tool: None, raw: None }),
+            _ => {}
+        }
+    }
+    blocks
+}
+
+fn pi_image_at(path: &Path, block_id: &str) -> Option<String> {
+    let (entry_id, index) = block_id.rsplit_once(':')?;
+    let index = index.parse::<usize>().ok()?;
+    let content = std::fs::read_to_string(path).ok()?;
+    for line in content.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if entry["type"].as_str() != Some("message") || entry["id"].as_str() != Some(entry_id) {
+            continue;
+        }
+        let item = entry.pointer("/message/content")?.as_array()?.get(index)?;
+        if item["type"].as_str() != Some("image") {
+            return None;
+        }
+        let mime = item["mimeType"].as_str()?;
+        return image_data_url(mime, item["data"].as_str()?);
+    }
+    None
+}
+
+fn pi_tool_result_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 /// One page of a claude session, oldest first.
 ///
 /// The transcript is `projects/<flattened cwd>/<session-id>.jsonl`, and a session's file can sit
@@ -625,6 +813,7 @@ pub fn claude_page(
                 blocks,
                 has_more: has_older_blocks || start > 0,
                 next_cursor,
+                pi_settings: None,
             });
         }
         window = window.saturating_mul(4);
@@ -855,6 +1044,15 @@ pub async fn conversation_image(
 ) -> Result<Option<String>, String> {
     super::delete::validate_session_id(&session_id)?;
     match tool.as_str() {
+        "pi" => {
+            let root = super::pi::default_root()
+                .ok_or("cannot locate the home directory, so the pi store is unknown")?;
+            crate::modules::fs::blocking(move || {
+                let path = super::pi::session_path(&root, &session_id)?;
+                Ok(pi_image_at(&path, &block_id))
+            })
+            .await
+        }
         "opencode" => {
             let store = super::opencode::default_db_path().ok_or(
                 "cannot locate the home directory, so the opencode store is unknown",
@@ -957,6 +1155,295 @@ fn claude_image(root: &Path, session_id: &str, block_id: &str) -> Result<Option<
     Ok(None)
 }
 
+/// What a recall removed from the agent's own store, as opposed to this pane's hidden copy.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecallOutcome {
+    pub removed: usize,
+}
+
+/// Only persisted blocks can be taken back from an agent's store. Optimistic and question-receipt
+/// ids belong to this pane alone.
+fn persisted_block_ids(block_ids: &[String]) -> Vec<String> {
+    block_ids
+        .iter()
+        .filter(|id| !id.starts_with("live:") && !id.starts_with("question-answer:"))
+        .cloned()
+        .collect()
+}
+
+fn write_jsonl(path: &Path, entries: &[Value]) -> Result<(), String> {
+    let mut out = String::new();
+    for entry in entries {
+        out.push_str(&entry.to_string());
+        out.push('\n');
+    }
+    let mut temporary = path.to_path_buf();
+    temporary.set_extension("recall.tmp");
+    std::fs::write(&temporary, out)
+        .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
+    std::fs::rename(&temporary, path)
+        .map_err(|error| format!("cannot replace {}: {error}", path.display()))
+}
+
+fn opencode_recall(store: &Path, _session_id: &str, block_ids: &[String]) -> Result<usize, String> {
+    let mut conn = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|error| format!("cannot open the opencode store: {error}"))?;
+    conn.busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(|error| format!("cannot wait for the opencode store: {error}"))?;
+    let has_v2 = table_exists(&conn, "session_message");
+    let has_v2_parts = table_exists(&conn, "session_part");
+    let has_v1 = table_exists(&conn, "message");
+    let has_v1_parts = table_exists(&conn, "part");
+
+    let mut messages = HashSet::new();
+    for block_id in block_ids {
+        let candidate = block_id.split(':').next().unwrap_or(block_id).to_string();
+        if has_v2
+            && row_exists(
+                &conn,
+                "SELECT COUNT(*) FROM session_message WHERE id = ?1",
+                &candidate,
+            )?
+        {
+            messages.insert(candidate.clone());
+        }
+        if has_v1
+            && row_exists(
+                &conn,
+                "SELECT COUNT(*) FROM message WHERE id = ?1",
+                &candidate,
+            )?
+        {
+            messages.insert(candidate.clone());
+        }
+        if has_v1_parts {
+            let message: Option<String> = conn
+                .query_row(
+                    "SELECT message_id FROM part WHERE id = ?1",
+                    [&candidate],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| format!("cannot read the opencode store: {error}"))?;
+            if let Some(message) = message {
+                messages.insert(message);
+            }
+        }
+    }
+    if messages.is_empty() {
+        return Ok(0);
+    }
+
+    let transaction = conn
+        .transaction()
+        .map_err(|error| format!("cannot start the opencode recall: {error}"))?;
+    for message in &messages {
+        // Children first: an old store may not declare foreign keys, but none should be left
+        // pointing at a message this pane just took back.
+        if has_v2_parts {
+            transaction
+                .execute("DELETE FROM session_part WHERE message_id = ?1", [message])
+                .map_err(|error| format!("cannot remove an opencode part: {error}"))?;
+        }
+        if has_v2 {
+            transaction
+                .execute("DELETE FROM session_message WHERE id = ?1", [message])
+                .map_err(|error| format!("cannot remove an opencode message: {error}"))?;
+        }
+        if has_v1_parts {
+            transaction
+                .execute("DELETE FROM part WHERE message_id = ?1", [message])
+                .map_err(|error| format!("cannot remove an opencode part: {error}"))?;
+        }
+        if has_v1 {
+            transaction
+                .execute("DELETE FROM message WHERE id = ?1", [message])
+                .map_err(|error| format!("cannot remove an opencode message: {error}"))?;
+        }
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("cannot commit the opencode recall: {error}"))?;
+    Ok(messages.len())
+}
+
+fn row_exists(conn: &Connection, sql: &str, id: &str) -> Result<bool, String> {
+    conn.query_row(sql, [id], |row| row.get::<_, i64>(0))
+        .map(|count| count > 0)
+        .map_err(|error| format!("cannot read the opencode store: {error}"))
+}
+
+fn claude_recall(root: &Path, session_id: &str, block_ids: &[String]) -> Result<usize, String> {
+    let Some(path) = claude_transcript(root, session_id) else {
+        return Ok(0);
+    };
+    let content = std::fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let lines: Vec<&str> = content.lines().collect();
+    let mut remove = HashSet::new();
+    let mut calls = HashSet::new();
+    for (index, line) in lines.iter().enumerate() {
+        let value = serde_json::from_str::<Value>(line).unwrap_or(Value::Null);
+        let id = claude_line_id(&value, line);
+        if block_ids
+            .iter()
+            .any(|block| block == &id || block.strip_prefix(&format!("{id}-")).is_some())
+        {
+            remove.insert(index);
+            if let Some(content) = value["message"]["content"].as_array() {
+                for item in content {
+                    if item["type"].as_str() == Some("tool_use") {
+                        if let Some(call) = item["id"].as_str() {
+                            calls.insert(call.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // A tool's result is written as a later user line. It is not a message the reader typed, and
+    // leaving it behind would leave the answer's machinery half in the transcript.
+    for (index, line) in lines.iter().enumerate() {
+        if remove.contains(&index) {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
+        let answers = value["message"]["content"]
+            .as_array()
+            .map(|content| {
+                content.iter().any(|item| {
+                    item["type"].as_str() == Some("tool_result")
+                        && item["tool_use_id"]
+                            .as_str()
+                            .map(|id| calls.contains(id))
+                            .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        if answers {
+            remove.insert(index);
+        }
+    }
+    if remove.is_empty() {
+        return Ok(0);
+    }
+    let kept: Vec<Value> = lines
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !remove.contains(index))
+        .filter_map(|(_, line)| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    write_jsonl(&path, &kept)?;
+    Ok(remove.len())
+}
+
+fn pi_recall(root: &Path, session_id: &str, block_ids: &[String]) -> Result<usize, String> {
+    let path = super::pi::session_path(root, session_id)?;
+    let content = std::fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut entries: Vec<Value> = content
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    let remove: HashSet<String> = block_ids
+        .iter()
+        .map(|id| id.split(':').next().unwrap_or(id).to_string())
+        .collect();
+    let parents: HashMap<String, String> = entries
+        .iter()
+        .filter_map(|entry| {
+            let id = entry.get("id")?.as_str()?;
+            let parent = entry.get("parentId")?.as_str()?;
+            Some((id.to_string(), parent.to_string()))
+        })
+        .collect();
+    let before = entries.len();
+    entries.retain(|entry| {
+        entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(|id| !remove.contains(id))
+            .unwrap_or(true)
+    });
+    if entries.len() == before {
+        return Ok(0);
+    }
+
+    // The session is a parent-linked tree. Removing one turn must not leave the next entry
+    // pointing at a parent that is no longer in the file.
+    let surviving: HashSet<String> = entries
+        .iter()
+        .filter_map(|entry| entry.get("id")?.as_str().map(str::to_string))
+        .collect();
+    for entry in &mut entries {
+        let Some(parent) = entry.get("parentId").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        if surviving.contains(parent.as_str()) {
+            continue;
+        }
+        let mut current = parent;
+        let replacement = loop {
+            let Some(grand) = parents.get(&current) else { break None };
+            if surviving.contains(grand.as_str()) {
+                break Some(grand.clone());
+            }
+            current = grand.clone();
+        };
+        if let Some(replacement) = replacement {
+            entry["parentId"] = Value::String(replacement);
+        } else if let Some(object) = entry.as_object_mut() {
+            object.remove("parentId");
+        }
+    }
+    write_jsonl(&path, &entries)?;
+    Ok(before - entries.len())
+}
+
+/// Take a sent message and everything the agent answered with it out of the agent's own store.
+///
+/// The pane keeps its own tombstone as well, because an optimistic message has no store row yet;
+/// this call is what makes the recall survive a re-read instead of only hiding the local copy.
+#[tauri::command]
+pub async fn chat_recall(
+    tool: String,
+    session_id: String,
+    block_ids: Vec<String>,
+) -> Result<RecallOutcome, String> {
+    let block_ids = persisted_block_ids(&block_ids);
+    if block_ids.is_empty() {
+        return Ok(RecallOutcome { removed: 0 });
+    }
+    let removed = match tool.as_str() {
+        "pi" => {
+            // Pi owns its session file while the RPC child is alive. Close it before rewriting so
+            // the agent cannot append the turn we are taking back.
+            super::pi_chat::pi_close(session_id.clone()).await?;
+            let root = super::pi::default_root()
+                .ok_or("cannot locate the home directory, so the pi store is unknown")?;
+            crate::modules::fs::blocking(move || pi_recall(&root, &session_id, &block_ids)).await?
+        }
+        "claude" => {
+            super::claude_chat::claude_close(session_id.clone()).await?;
+            let root = dirs::home_dir()
+                .map(|home| home.join(".claude"))
+                .ok_or("cannot locate the home directory, so the claude store is unknown")?;
+            crate::modules::fs::blocking(move || claude_recall(&root, &session_id, &block_ids))
+                .await?
+        }
+        "opencode" => {
+            let store = super::opencode::default_db_path().ok_or(
+                "cannot locate the home directory, so the opencode store is unknown",
+            )?;
+            crate::modules::fs::blocking(move || opencode_recall(&store, &session_id, &block_ids))
+                .await?
+        }
+        other => return Err(format!("unsupported tool: {other}")),
+    };
+    Ok(RecallOutcome { removed })
+}
+
 /// One page of a session's transcript, normalized for the chat pane.
 ///
 /// Read-only: the store is opened `SQLITE_OPEN_READ_ONLY` and a transcript file is only read.
@@ -969,6 +1456,14 @@ pub async fn agent_conversation(
 ) -> Result<ConversationPage, String> {
     let limit = limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     match tool.as_str() {
+        "pi" => {
+            let root = super::pi::default_root()
+                .ok_or("cannot locate the home directory, so the pi store is unknown")?;
+            crate::modules::fs::blocking(move || {
+                pi_page(&root, &session_id, cursor.as_deref(), limit)
+            })
+            .await
+        }
         "opencode" => {
             let store = super::opencode::default_db_path().ok_or(
                 "cannot locate the home directory, so the opencode store is unknown",
@@ -995,6 +1490,64 @@ pub async fn agent_conversation(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn pi_pages_follow_only_the_selected_branch_and_use_an_older_entry_cursor() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, concat!(
+            r#"{"type":"session","id":"s1"}"#, "\n",
+            r#"{"type":"message","id":"root","parentId":null,"timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"root"}}"#, "\n",
+            r#"{"type":"message","id":"branch-a","parentId":"root","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"branch a"}}"#, "\n",
+            r#"{"type":"message","id":"branch-b","parentId":"root","timestamp":"2026-01-01T00:00:02Z","message":{"role":"user","content":"branch b"}}"#, "\n"
+        )).expect("fixture");
+
+        let latest = pi_page_at(&path, None, 1).expect("latest page");
+        assert_eq!(latest.blocks[0].text.as_deref(), Some("branch b"));
+        assert_eq!(latest.next_cursor.as_deref(), Some("root"));
+        assert!(latest.has_more);
+
+        let older = pi_page_at(&path, latest.next_cursor.as_deref(), 10).expect("older page");
+        let text: Vec<_> = older.blocks.iter().filter_map(|block| block.text.as_deref()).collect();
+        assert_eq!(text, ["root"]);
+        assert!(!text.contains(&"branch a"));
+        assert!(!older.has_more);
+    }
+
+    #[test]
+    fn pi_turns_tool_results_and_images_into_shared_blocks() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, concat!(
+            r#"{"type":"message","id":"u","parentId":null,"timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","mimeType":"image/png","data":"abc"}]}}"#, "\n",
+            r#"{"type":"message","id":"a","parentId":"u","timestamp":"2026-01-01T00:00:01Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call-1","name":"read","arguments":{"path":"a"}}]}}"#, "\n",
+            r#"{"type":"message","id":"t","parentId":"a","timestamp":"2026-01-01T00:00:02Z","message":{"role":"toolResult","toolCallId":"call-1","content":[{"type":"text","text":"found"}]}}"#
+        )).expect("fixture");
+
+        let page = pi_page_at(&path, None, 10).expect("page");
+        let image = page.blocks.iter().find(|block| block.kind == "file").expect("image");
+        assert_eq!(image.id, "u:1");
+        let raw: Value = serde_json::from_str(image.raw.as_deref().expect("image raw")).expect("image JSON");
+        assert_eq!(raw["type"].as_str(), Some("image"));
+        assert_eq!(raw["mimeType"].as_str(), Some("image/png"));
+        assert_eq!(raw["data"].as_str(), Some("abc"));
+        let tool = page.blocks.iter().find(|block| block.kind == "tool").expect("tool");
+        assert_eq!(tool.tool.as_ref().and_then(|tool| tool.output.as_deref()), Some("found"));
+    }
+
+    #[test]
+    fn pi_image_data_is_returned_only_for_its_recorded_content_block() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(
+            &path,
+            r#"{"type":"message","id":"user-1","parentId":null,"message":{"role":"user","content":[{"type":"image","mimeType":"image/jpeg","data":"YWJj"}]}}"#,
+        )
+        .expect("fixture");
+
+        assert_eq!(pi_image_at(&path, "user-1:0").as_deref(), Some("data:image/jpeg;base64,YWJj"));
+        assert_eq!(pi_image_at(&path, "user-1:1"), None);
+    }
 
     const V1_TABLES: &str = "
         CREATE TABLE message (
@@ -1565,6 +2118,69 @@ mod tests {
     fn the_transcript_is_found_under_another_project_directory() {
         let (_temp, root) = claude_fixture();
         assert!(claude_page(&root, "ses-abc", None, 50).is_ok());
+    }
+
+    #[test]
+    fn recall_removes_the_opencode_turn_from_both_message_models() {
+        let (_temp, store, conn) = empty_store();
+        conn.execute_batch(&format!("{V1_TABLES}{V2_TABLES}")).expect("tables");
+        v2_message(&conn, "u1", "ses_1", "user", 1000, r#"{"role":"user"}"#);
+        v2_message(&conn, "a1", "ses_1", "assistant", 2000, r#"{"content":[]}"#);
+        v2_part(&conn, "a1", "ses_1", 0, "text", 2000, r#"{"type":"text","text":"sure"}"#);
+        v1_message(&conn, "u1", "ses_1", "user", 1000);
+        v1_message(&conn, "a1", "ses_1", "assistant", 2000);
+        v1_part(&conn, "p1", "a1", "ses_1", 2000, r#"{"type":"text","text":"sure"}"#);
+        drop(conn);
+        let removed = opencode_recall(
+            &store,
+            "ses_1",
+            &["u1:text".to_string(), "a1:part:0".to_string()],
+        )
+        .expect("recall");
+        assert_eq!(removed, 2);
+        let check = Connection::open(&store).expect("reopen");
+        for table in ["session_message", "session_part", "message", "part"] {
+            let count: i64 = check
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                .expect("count");
+            assert_eq!(count, 0, "{table} should be empty");
+        }
+    }
+
+    #[test]
+    fn recall_removes_the_claude_lines_that_produced_the_blocks() {
+        let (_temp, root) = claude_fixture();
+        let page = claude_page(&root, "ses-abc", None, 50).expect("page");
+        let ids: Vec<String> = page.blocks.iter().map(|block| block.id.clone()).collect();
+        let removed = claude_recall(&root, "ses-abc", &ids).expect("recall");
+        assert_eq!(removed, 3);
+        assert!(claude_page(&root, "ses-abc", None, 50).expect("page").blocks.is_empty());
+    }
+
+    #[test]
+    fn recall_removes_a_pi_turn_and_repairs_the_parent_chain() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).expect("project dir");
+        let path = project.join("session.jsonl");
+        std::fs::write(&path, concat!(
+            r#"{"type":"session","id":"s1"}"#, "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"go"}}"#, "\n",
+            r#"{"type":"message","id":"a1","parentId":"u1","message":{"role":"assistant","content":"sure"}}"#, "\n",
+            r#"{"type":"message","id":"u2","parentId":"a1","message":{"role":"user","content":"next"}}"#, "\n",
+        ))
+        .expect("write session");
+        let removed = pi_recall(
+            dir.path(),
+            "s1",
+            &["u1:0".to_string(), "a1:0".to_string()],
+        )
+        .expect("recall");
+        assert_eq!(removed, 2);
+        let content = std::fs::read_to_string(&path).expect("reread");
+        assert!(!content.contains("\"id\":\"u1\""));
+        assert!(!content.contains("\"parentId\":\"a1\""));
+        assert!(content.contains("\"id\":\"u2\""));
     }
 
     #[test]
