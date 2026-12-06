@@ -555,6 +555,53 @@ fn read_tail(file: &Path) -> Result<String, String> {
     })
 }
 
+/// Tokens the next call has to carry, from the newest assistant line of one session.
+///
+/// The same figure the opencode path reads: the input plus the cached read and write, which claude
+/// counts separately. The window is not in the transcript, so it stays unknown rather than guessed.
+pub(crate) fn context_usage_at(
+    root: &Path,
+    id: &str,
+) -> Result<Option<(u64, Option<String>)>, String> {
+    let located = locate_all(root, id)?;
+    let Some(found) = located.first() else {
+        return Ok(None);
+    };
+    let tail = read_tail(&found.file)?;
+    for line in tail.lines().rev() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(serde_json::Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(message) = value.get("message") else {
+            continue;
+        };
+        let Some(usage) = message.get("usage") else {
+            continue;
+        };
+        let get = |key: &str| {
+            usage
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+        };
+        let used = get("input_tokens")
+            + get("cache_read_input_tokens")
+            + get("cache_creation_input_tokens");
+        if used == 0 {
+            continue;
+        }
+        let model = message
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        return Ok(Some((used, model)));
+    }
+    Ok(None)
+}
+
 fn modified_ms(file: &Path) -> Option<i64> {
     let modified = std::fs::metadata(file).ok()?.modified().ok()?;
     let since_epoch = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
@@ -961,6 +1008,43 @@ mod tests {
         write_session(&project, "s2", "");
         delete_at(dir.path(), "s1").expect_err("再删一次要说找不到");
         assert!(exists_at(dir.path(), "s2").expect("查询"));
+    }
+
+    #[test]
+    fn context_usage_is_the_newest_assistant_figure() {
+        // The pane shows how much the next call has to carry: the newest assistant line's input
+        // plus its cache read and write, the same sum the opencode path reports.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let project = dir.path().join("C--Users-cxj-Desktop-dsh");
+        let extra = concat!(
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",",
+            "\"model\":\"claude-sonnet-4-5\",",
+            "\"usage\":{\"input_tokens\":2000,\"cache_read_input_tokens\":3000,",
+            "\"cache_creation_input_tokens\":50}}}
+",
+        );
+        write_session(&project, "s-ctx", extra);
+        let found = context_usage_at(dir.path(), "s-ctx")
+            .expect("should read")
+            .expect("has a figure");
+        assert_eq!(found.0, 5050);
+        assert_eq!(found.1.as_deref(), Some("claude-sonnet-4-5"));
+    }
+
+    #[test]
+    fn a_session_with_no_assistant_line_has_no_context_figure() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let project = dir.path().join("C--Users-cxj-Desktop-dsh");
+        write_file(
+            &project,
+            "s-empty.jsonl",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}
+",
+        );
+        assert!(context_usage_at(dir.path(), "s-empty").expect("should read").is_none());
+        // An id that is not on disk at all is an error, the same as every other read here: the
+        // caller is told its id is wrong rather than handed a zero it could mistake for an answer.
+        assert!(context_usage_at(dir.path(), "nope").is_err());
     }
 
     #[test]

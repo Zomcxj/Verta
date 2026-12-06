@@ -1,7 +1,7 @@
 import type { Tab } from "@/modules/tabs";
 import type { TerminalSearchController } from "@/modules/terminal/search/TerminalSearchController";
 import { useEffect, useMemo, useRef } from "react";
-import { selectLiveTerminals } from "./lib/liveTerminals";
+import { selectLiveTerminals, usesTerminalLayer } from "./lib/liveTerminals";
 import { leafIds } from "./lib/panes";
 import { PaneTreeView } from "./PaneTreeView";
 import type { TerminalPaneHandle } from "./TerminalPane";
@@ -126,7 +126,12 @@ export function TerminalStack({
         className="zoom-exempt pointer-events-none absolute inset-0 overflow-hidden"
       />
       {terminals.map((t) => {
-        const tabVisible = t.id === activeId;
+        /**
+         * Whether this tab's pane is the one on screen. A chat tab in its transcript view is not:
+         * the transcript is a layer of its own, above the terminal, and drawing the pane as well
+         * would put the shell underneath the conversation.
+         */
+        const tabVisible = t.id === activeId && usesTerminalLayer(t);
         return (
           <div
             key={t.id}
@@ -144,7 +149,7 @@ export function TerminalStack({
               node={t.paneTree}
               tabVisible={tabVisible}
               activeLeafId={t.activeLeafId}
-              blocks={t.blocks ?? false}
+              blocks={t.kind === "terminal" && t.blocks ? true : false}
               coveredLeaves={coveredLeaves}
               onFocusLeaf={(leafId) => onFocusLeaf(t.id, leafId)}
               getBundle={getBundle}

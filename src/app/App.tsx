@@ -35,6 +35,7 @@ import {
   type SearchTarget,
 } from "@/modules/header";
 import { isChatTool } from "@/modules/chat";
+import { blockedReason, nextView } from "@/modules/chat/lib/viewMode";
 import {
   type AgentSession,
   LauncherPanel,
@@ -90,7 +91,9 @@ import {
 import { StatusBar } from "@/modules/statusbar";
 import {
   type CloseTabsPlan,
+  type PaneBearingTab,
   type TerminalChoice,
+  isPaneBearingTab,
   TabSwitcherHud,
   useTabPersistence,
   useTabRestore,
@@ -395,6 +398,7 @@ export default function App() {
     renameProjectsTab,
     openNotesTab,
     openChatTab,
+    attachChatPaneToTab,
     openCommitFileDiffTab,
     closeTab,
     closeTabs,
@@ -415,11 +419,19 @@ export default function App() {
   const tabsRef = useRef(tabs);
   const activeIdRef = useRef(activeId);
 
-  const activeTerminalTab = useMemo(() => {
+  /**
+   * The tab whose terminal pane is on screen right now.
+   *
+   * A chat tab is one tab with two surfaces; in its terminal view the pane is as live as any
+   * terminal's, so the shortcuts and paste paths that write to "the terminal" have to reach it.
+   */
+  const activePaneTab = useMemo<PaneBearingTab | null>(() => {
     const t = tabs.find((x) => x.id === activeId);
-    return t && t.kind === "terminal" ? t : null;
+    if (!t || !isPaneBearingTab(t)) return null;
+    if (t.kind === "chat" && t.view !== "terminal") return null;
+    return t;
   }, [tabs, activeId]);
-  const activeLeafId = activeTerminalTab?.activeLeafId ?? null;
+  const activeLeafId = activePaneTab?.activeLeafId ?? null;
 
   const searchAddons = useRef<Map<number, TerminalSearchController>>(new Map());
   const [activeSearchAddon, setActiveSearchAddon] =
@@ -581,8 +593,15 @@ export default function App() {
 
   const activeTab = tabs.find((t) => t.id === activeId);
 
-  const isTerminalTab = activeTab?.kind === "terminal";
-  const isBlockTab = activeTerminalTab?.blocks === true;
+  /**
+   * Whether the terminal is the surface on screen: a terminal tab, or a chat tab in its terminal
+   * view.
+   */
+  const isTerminalTab = activePaneTab !== null;
+  const isBlockTab =
+    activePaneTab !== null &&
+    activePaneTab.kind === "terminal" &&
+    activePaneTab.blocks === true;
   const isEditorTab = activeTab?.kind === "editor";
   const isGitHistoryTab = activeTab?.kind === "git-history";
 
@@ -735,7 +754,7 @@ export default function App() {
   useEffect(() => {
     const live = new Set<number>();
     for (const t of tabs) {
-      if (t.kind === "terminal") {
+      if (isPaneBearingTab(t)) {
         for (const id of leafIds(t.paneTree)) live.add(id);
       }
     }
@@ -763,10 +782,14 @@ export default function App() {
   const windowHidden = useWindowHidden();
   useEffect(() => {
     const tab = tabs.find((t) => t.id === activeId);
+    const surfaceVisible =
+      tab !== undefined &&
+      isPaneBearingTab(tab) &&
+      (tab.kind === "terminal" || tab.view === "terminal");
     useAgentActivityStore
       .getState()
       .setForegroundLeaves(
-        tab?.kind === "terminal" && !windowHidden ? leafIds(tab.paneTree) : [],
+        surfaceVisible && !windowHidden ? leafIds(tab.paneTree) : [],
       );
   }, [activeId, tabs, windowHidden]);
 
@@ -802,7 +825,7 @@ export default function App() {
   const captureActiveSelection = useCallback((): string | null => {
     const t = tabs.find((x) => x.id === activeId);
     if (!t) return null;
-    if (t.kind === "terminal") {
+    if (isPaneBearingTab(t) && (t.kind === "terminal" || t.view === "terminal")) {
       const lid = t.activeLeafId;
       return terminalRefs.current.get(lid)?.getSelection() ?? null;
     }
@@ -1131,6 +1154,91 @@ export default function App() {
       );
     },
     [openChatTab],
+  );
+
+  /**
+   * Switch one chat tab between its transcript and its own terminal.
+   *
+   * The first switch to the terminal attaches the pane and resumes the session in it, the same
+   * sequence `handleOpenSession` uses; later switches only change which surface is drawn, and the
+   * pane - with whatever is running in it - is left alone.
+   *
+   * The only refusal is opening the terminal over a reply that is still streaming: that reply is
+   * being written into the transcript, and the reader has to be able to watch it arrive. Coming
+   * back to the transcript is never refused, however busy the pane is, because looking away from a
+   * terminal is not closing it.
+   */
+  const toggleChatView = useCallback(
+    (tabId: number) => {
+      const tab = tabsRef.current.find((item) => item.id === tabId);
+      if (!tab || tab.kind !== "chat") return;
+      const target = nextView(tab.view);
+      const reason = blockedReason({ streaming: tab.streaming === true }, target);
+      if (reason === "streaming") {
+        toast.error(t("chat.streamingBlocked"));
+        return;
+      }
+      if (target === "chat") {
+        updateTab(tabId, { view: "chat" });
+        return;
+      }
+      if (isPaneBearingTab(tab)) {
+        updateTab(tabId, { view: "terminal" });
+        return;
+      }
+      const cwd = tab.cwd;
+      if (!cwd) {
+        toast.error(t("chat.noCwd"));
+        return;
+      }
+      // Only opencode resumes from a chat tab: claude's transcript pane already holds the process
+      // that owns the turn, and a second one on the same transcript would overwrite its lines.
+      if (tab.tool !== "opencode") {
+        toast.error(t("chat.terminalUnsupported"));
+        return;
+      }
+      const plan = planSessionResume("opencode", tab.sessionId, cwd, {
+        kind: "local",
+      });
+      if (!plan) {
+        toast.error(t("chat.resumeFailed"));
+        return;
+      }
+      const leafId = attachChatPaneToTab(tabId, cwd);
+      if (leafId === null) {
+        toast.error(t("chat.resumeFailed"));
+        return;
+      }
+      const opening = showSessionOpening(leafId, "opencode");
+      void (async () => {
+        await whenSessionReady(leafId);
+        const baseBytes = leafOutputBytes(leafId);
+        const baseFrame = leafFrameCount(leafId);
+        if (!writeToSession(leafId, `${plan.command}\r`)) {
+          hideSessionOpening(opening, "write-failed");
+          return;
+        }
+        const wait = await waitForAgentUi(leafId, baseBytes, plan.command, baseFrame);
+        hideSessionOpening(opening, "ui-painted", wait);
+      })();
+    },
+    [
+      attachChatPaneToTab,
+      hideSessionOpening,
+      showSessionOpening,
+      t,
+      updateTab,
+    ],
+  );
+
+  /** The chat pane reports its streaming turn, so the switch can refuse while one is in flight. */
+  const setChatStreaming = useCallback(
+    (tabId: number, streaming: boolean) => {
+      const tab = tabsRef.current.find((item) => item.id === tabId);
+      if (tab?.kind !== "chat" || tab.streaming === streaming) return;
+      updateTab(tabId, { streaming });
+    },
+    [updateTab],
   );
 
   /**
@@ -1523,9 +1631,9 @@ export default function App() {
   );
 
   const activeTerminalLeafCwd =
-    activeTab?.kind === "terminal"
-      ? (findLeafCwd(activeTab.paneTree, activeTab.activeLeafId) ??
-        activeTab.cwd ??
+    activePaneTab !== null
+      ? (findLeafCwd(activePaneTab.paneTree, activePaneTab.activeLeafId) ??
+        activePaneTab.cwd ??
         null)
       : null;
 
@@ -1746,6 +1854,7 @@ export default function App() {
       "view.zoomOut": zoomOut,
       "view.zoomReset": zoomReset,
       "view.zenMode": () => setZenMode((v) => !v),
+      "chat.toggleView": () => toggleChatView(activeId),
       "editor.undo": () => editorRefs.current.get(activeId)?.undo(),
       "editor.redo": () => editorRefs.current.get(activeId)?.redo(),
       "editor.save": () => {
@@ -1775,6 +1884,7 @@ export default function App() {
       zoomOut,
       zoomReset,
       startScreenshot,
+      toggleChatView,
     ],
   );
 
@@ -1782,9 +1892,7 @@ export default function App() {
   const shortcutsDisabled = useCallback(
     (id: ShortcutId, e: KeyboardEvent) => {
       const terminalPaneCount =
-        activeTab?.kind === "terminal"
-          ? leafIds(activeTab.paneTree).length
-          : null;
+        activePaneTab !== null ? leafIds(activePaneTab.paneTree).length : null;
       if (shouldDisablePaneSwapShortcut(id, terminalPaneCount)) return true;
       if (
         id === "editor.undo" ||
@@ -1794,6 +1902,9 @@ export default function App() {
       ) {
         return activeTab?.kind !== "editor";
       }
+      if (id === "chat.toggleView") {
+        return activeTab?.kind !== "chat";
+      }
       if (id === "terminal.clear") {
         // Only intercept ⌘K while a terminal is focused; elsewhere let the key
         // fall through (we never preventDefault when disabled).
@@ -1802,7 +1913,7 @@ export default function App() {
         return !isTerminalSurfaceTarget(target);
       }
       if (id === "blocks.prev" || id === "blocks.next") {
-        return !(activeTab?.kind === "terminal" && activeTab.blocks === true);
+        return !isBlockTab;
       }
       if (id === "sidebar.toggle") {
         // Ctrl+B is also Claude Code's "run in background" key. While a terminal
@@ -1942,11 +2053,16 @@ export default function App() {
     (leafId: number, _code: number) => {
       const all = tabsRef.current;
       const tab = all.find(
-        (t) => t.kind === "terminal" && hasLeaf(t.paneTree, leafId),
+        (t): t is PaneBearingTab => isPaneBearingTab(t) && hasLeaf(t.paneTree, leafId),
       );
-      if (tab?.kind !== "terminal") return;
-      // Last pane of the last tab: quit instead of respawning a shell.
-      if (leafIds(tab.paneTree).length === 1 && all.length === 1) {
+      if (tab === undefined) return;
+      // Last pane of the last tab: quit instead of respawning a shell. A chat tab keeps its
+      // transcript after its pane goes, so only a terminal tab ends the window.
+      if (
+        tab.kind === "terminal" &&
+        leafIds(tab.paneTree).length === 1 &&
+        all.length === 1
+      ) {
         void getCurrentWindow().close();
       } else {
         closePaneByLeaf(leafId);
@@ -2351,6 +2467,8 @@ export default function App() {
                         onNewProjectSession={handleNewProjectSession}
                         onProjectsSubChange={renameProjectsPanel}
                         onNotesUpdate={updateTab}
+                        onToggleChatView={toggleChatView}
+                        onChatStreaming={setChatStreaming}
                         sessionOpening={sessionOpeningOnScreenNow !== null}
                         sessionOpeningTool={
                           sessionOpeningOnScreenNow?.tool ?? null
@@ -2428,7 +2546,9 @@ export default function App() {
               home={home}
               onCd={sendCd}
               privateActive={
-                activeTab?.kind === "terminal" && activeTab.private === true
+                activePaneTab !== null &&
+                activePaneTab.kind === "terminal" &&
+                activePaneTab.private === true
               }
             />
           )}

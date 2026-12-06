@@ -36,7 +36,7 @@ type Event = {
   data: Record<string, unknown>;
 };
 
-function asEvent(payload: unknown): Event | null {
+export function readChatEvent(payload: unknown, sessionId?: string): Event | null {
   // The Rust side forwards the service's own text, so a payload arrives as JSON text.
   let value = payload;
   if (typeof value === "string") {
@@ -50,10 +50,18 @@ function asEvent(payload: unknown): Event | null {
   const record = value as { type?: unknown; created?: unknown; data?: unknown };
   if (typeof record.type !== "string") return null;
   if (typeof record.data !== "object" || record.data === null) return null;
+  const data = record.data as Record<string, unknown>;
+  if (sessionId !== undefined) {
+    const form = data.form;
+    const owner = data.sessionID ?? (record.type === "form.created" && typeof form === "object" && form !== null
+      ? (form as { sessionID?: unknown }).sessionID
+      : undefined);
+    if (owner !== sessionId) return null;
+  }
   return {
     type: record.type,
     created: typeof record.created === "number" ? record.created : 0,
-    data: record.data as Record<string, unknown>,
+    data,
   };
 }
 
@@ -82,7 +90,7 @@ function contentText(value: unknown): string | null {
  * arrives without a rule costs at worst a moment of freshness - never a wrong transcript.
  */
 export function applyEvent(state: LiveState, payload: unknown): LiveState {
-  const event = asEvent(payload);
+  const event = readChatEvent(payload);
   if (event === null) return state;
   const { data } = event;
   const callId = text(data.id);
@@ -293,8 +301,15 @@ export function applyClaudeLine(state: LiveState, line: unknown): LiveState {
       return withClaudeToolResult(state, record.message);
     case "control_request":
       return withClaudeRequest(state, record);
+    case "control_cancel_request": {
+      const id = text(record.request_id);
+      if (!state.permissions.some((request) => request.id === id)) return state;
+      return { ...state, permissions: state.permissions.filter((request) => request.id !== id) };
+    }
     case "result":
-      return state.running ? { ...state, running: false } : state;
+      return state.running || state.permissions.length > 0
+        ? { ...state, running: false, permissions: [] }
+        : state;
     default:
       return state;
   }

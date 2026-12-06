@@ -87,6 +87,11 @@ export function activeRepositoryContextPath({
   if (activeTab?.kind === "terminal") {
     return activeTerminalLeafCwd ?? explorerRoot ?? workspaceFallbackPath;
   }
+  // A chat tab in its terminal view stands in its own pane's directory; in its transcript view it
+  // has no terminal, so the explorer root is the answer there.
+  if (activeTab?.kind === "chat" && activeTab.view === "terminal") {
+    return activeTerminalLeafCwd ?? explorerRoot ?? workspaceFallbackPath;
+  }
   if (activeTab?.kind === "editor") return dirname(activeTab.path);
   if (activeTab?.kind === "git-diff") return activeTab.repoRoot;
   if (activeTab?.kind === "git-commit-file") return activeTab.repoRoot;

@@ -1,6 +1,6 @@
 import type { ConversationBlock } from "@/lib/native";
 import { describe, expect, it } from "vitest";
-import { applyClaudeLine, applyEvent, emptyLive } from "./live";
+import { applyClaudeLine, applyEvent, emptyLive, readChatEvent } from "./live";
 
 function event(type: string, data: Record<string, unknown>, created = 1000) {
   return { id: "evt_1", created, type, data };
@@ -150,6 +150,15 @@ describe("applyEvent", () => {
     expect(applyEvent(emptyLive([]), "{oops").running).toBe(false);
   });
 
+  it("routes OpenCode form events only to the pane for the owning session", () => {
+    const created = event("form.created", { form: { id: "frm_1", sessionID: "ses_1" } });
+    const replied = event("form.replied", { id: "frm_1", sessionID: "ses_1" });
+    expect(readChatEvent(created, "ses_1")?.type).toBe("form.created");
+    expect(readChatEvent(replied, "ses_1")?.type).toBe("form.replied");
+    expect(readChatEvent(created, "ses_other")).toBeNull();
+    expect(readChatEvent(replied, "ses_other")).toBeNull();
+  });
+
   it("marks the turn running and then not", () => {
     expect(
       applyEvent(emptyLive([]), event("session.execution.started", {})).running,
@@ -287,6 +296,19 @@ describe("applyClaudeLine", () => {
     expect(state.permissions).toHaveLength(1);
     expect(state.permissions[0].action).toBe("Bash");
     expect(state.permissions[0].resources.join(" ")).toContain("rm -rf build");
+  });
+
+  it("removes the matching Claude question when the CLI cancels the request", () => {
+    const state = applyClaudeLine(emptyLive([]), {
+      type: "control_request",
+      request_id: "req_1",
+      request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", input: {} },
+    });
+    expect(state.permissions[0].action).toBe("AskUserQuestion");
+    expect(applyClaudeLine(state, {
+      type: "control_cancel_request",
+      request_id: "req_1",
+    }).permissions).toEqual([]);
   });
 
   it("starts the turn at init and ends it at result", () => {

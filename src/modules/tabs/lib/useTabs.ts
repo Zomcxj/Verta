@@ -168,6 +168,8 @@ export type GitCommitFileDiffTab = TabBase & {
  * changed, in a pane of this app's own rather than on the agent's screen. One tab per
  * session, so asking for a session that is already open comes back to that pane.
  */
+export type ChatView = "chat" | "terminal";
+
 export type ChatTab = TabBase & {
   id: number;
   kind: "chat";
@@ -181,7 +183,54 @@ export type ChatTab = TabBase & {
    * existed, which is why sending to such a claude tab is refused rather than guessed.
    */
   cwd?: string;
+  /**
+   * Which surface this tab shows: the transcript, or the session's own shell.
+   *
+   * A chat tab is one tab with two surfaces rather than two tabs for one session, because the
+   * session is the thing being looked at: splitting it would put half a conversation on one tab
+   * and the command it ran on another. Absent means the transcript.
+   */
+  view?: ChatView;
+  /**
+   * The terminal pane this tab owns, once its terminal view has been opened.
+   *
+   * Absent until then: a chat tab starts with no PTY, so opening one costs nothing until asked.
+   */
+  paneTree?: PaneNode;
+  activeLeafId?: number;
+  /**
+   * Transient: a reply is still streaming, so the terminal view must not be opened over it.
+   * Not persisted - a restored tab has no turn in flight.
+   */
+  streaming?: boolean;
 };
+
+/**
+ * A tab that owns terminal panes, whatever its kind.
+ *
+ * A chat tab becomes one the first time its terminal view is opened, and keeps the same `kind`,
+ * so the tab strip, the persistence and the close guards keep treating it as one tab.
+ */
+export type PaneBearingTab =
+  | TerminalTab
+  | (ChatTab & { paneTree: PaneNode; activeLeafId: number });
+
+/** Whether this tab owns terminal panes right now. */
+export function isPaneBearingTab(tab: Tab): tab is PaneBearingTab {
+  if (tab.kind === "terminal") return true;
+  return (
+    tab.kind === "chat" &&
+    tab.paneTree !== undefined &&
+    tab.activeLeafId !== undefined
+  );
+}
+
+/** Whether this tab's terminal pane is the surface on screen, rather than hidden behind the chat. */
+export function isPaneOnScreen(tab: Tab | undefined): tab is PaneBearingTab {
+  if (!tab || !isPaneBearingTab(tab)) return false;
+  if (tab.kind === "terminal") return true;
+  return tab.view === "terminal";
+}
 
 export type Tab =
   | TerminalTab
@@ -210,6 +259,12 @@ export type TabPatch = Partial<{
   activePath: string | null;
   /** The notes folder a notes tab reads, when it moves with the executable. */
   root: string;
+  /** Which surface a chat tab shows; the terminal view is the session's own shell. */
+  view: ChatView;
+  /** The terminal pane a chat tab owns, once its terminal view has been opened. */
+  paneTree: PaneNode;
+  activeLeafId: number;
+  streaming: boolean;
 }>;
 
 export type GitDiffOpenInput = {
@@ -382,6 +437,19 @@ function patchedTab(x: Tab, patch: TabPatch, previewLabel: string): Tab {
       ...(patch.root !== undefined && { root: patch.root }),
     };
   }
+  if (x.kind === "chat") {
+    return {
+      ...x,
+      ...(patch.title !== undefined && { title: patch.title }),
+      ...(patch.cwd !== undefined && { cwd: patch.cwd }),
+      ...(patch.view !== undefined && { view: patch.view }),
+      ...(patch.paneTree !== undefined && { paneTree: patch.paneTree }),
+      ...(patch.activeLeafId !== undefined && {
+        activeLeafId: patch.activeLeafId,
+      }),
+      ...(patch.streaming !== undefined && { streaming: patch.streaming }),
+    };
+  }
   // editor tab: auto-promote from preview the moment the file becomes dirty.
   const autoPin =
     patch.dirty === true && (x as EditorTab).preview ? { preview: false } : {};
@@ -411,6 +479,10 @@ const PATCHED_FIELDS = [
   "preview",
   "activePath",
   "root",
+  "view",
+  "paneTree",
+  "activeLeafId",
+  "streaming",
 ] as const;
 
 /**
@@ -528,7 +600,7 @@ export function applyCloseTabsPlan(
     ? plan.nextActiveId
     : anchorId;
   const disposeLeafIds = closing
-    .filter((tab) => tab.kind === "terminal")
+    .filter(isPaneBearingTab)
     .flatMap((tab) => leafIds(tab.paneTree));
 
   return { tabs: next, closeIds, disposeLeafIds, nextActiveId };
@@ -715,10 +787,47 @@ export function planChatTabOpen(
         tool,
         sessionId,
         title,
+        view: "chat",
         ...(cwd !== null && { cwd }),
       } satisfies ChatTab,
     ],
     targetId: id,
+  };
+}
+
+/**
+ * Attach a lazy PTY pane to a chat tab.
+ *
+ * A chat tab has no pane until its terminal view is asked for, so this is what the first switch
+ * to the terminal allocates: one leaf in the session's own directory, standing where the resume
+ * command will be typed. The second open reuses it, which is why the tab's own `paneTree` is
+ * returned rather than a fresh leaf each time.
+ */
+export function attachChatPane(
+  tabs: Tab[],
+  tabId: number,
+  cwd: string,
+  allocId: () => number,
+): { tabs: Tab[]; leafId: number } | null {
+  const tab = tabs.find((t) => t.id === tabId && t.kind === "chat");
+  if (!tab) return null;
+  if (tab.kind === "chat" && isPaneBearingTab(tab)) {
+    return { tabs, leafId: tab.activeLeafId };
+  }
+  const leafId = allocId();
+  return {
+    tabs: tabs.map((t) =>
+      t.id === tabId && t.kind === "chat"
+        ? {
+            ...t,
+            cwd,
+            paneTree: { kind: "leaf", id: leafId, cwd },
+            activeLeafId: leafId,
+            view: "terminal",
+          }
+        : t,
+    ),
+    leafId,
   };
 }
 
@@ -1156,6 +1265,27 @@ export function useTabs(initial?: Partial<TerminalTab>) {
   );
 
   /**
+   * Attach the lazy PTY pane to an existing chat tab, or hand back the one it already owns.
+   *
+   * Called on the first switch to the terminal view. The pane is allocated here rather than when
+   * the tab opens, so a transcript the reader only reads costs no PTY.
+   */
+  const attachChatPaneToTab = useCallback(
+    (tabId: number, cwd: string) => {
+      const curr = tabsRef.current;
+      const plan = attachChatPane(curr, tabId, cwd, () => nextIdRef.current++);
+      if (!plan) return null;
+      if (plan.tabs !== curr) {
+        tabsRef.current = plan.tabs;
+        setTabs(plan.tabs);
+      }
+      setActiveId(tabId);
+      return plan.leafId;
+    },
+    [],
+  );
+
+  /**
    * Rename the projects panel, if it is open. The panel calls this as its own tab strip
    * moves, so the tab chip and the window title name the list on screen rather than
    * whichever list happened to open it.
@@ -1233,7 +1363,7 @@ export function useTabs(initial?: Partial<TerminalTab>) {
       const fallback = nextActiveTab(curr, id);
       if (fallback === null) return curr;
       const target = curr.find((t) => t.id === id);
-      if (target?.kind === "terminal") {
+      if (target && isPaneBearingTab(target)) {
         toDispose = leafIds(target.paneTree);
       }
       const next = curr.filter((t) => t.id !== id);
@@ -1290,7 +1420,7 @@ export function useTabs(initial?: Partial<TerminalTab>) {
     setTabs((curr) => {
       let changed = false;
       const next = curr.map((t) => {
-        if (t.kind !== "terminal" || !hasLeaf(t.paneTree, leafId)) return t;
+        if (!isPaneBearingTab(t) || !hasLeaf(t.paneTree, leafId)) return t;
         const paneTree = setLeafCwdInTree(t.paneTree, leafId, cwd);
         const isActive = t.activeLeafId === leafId;
         const cwdChanged = isActive && t.cwd !== cwd;
@@ -1309,7 +1439,7 @@ export function useTabs(initial?: Partial<TerminalTab>) {
     setTabs((curr) => {
       let changed = false;
       const next = curr.map((t) => {
-        if (t.id !== tabId || t.kind !== "terminal") return t;
+        if (t.id !== tabId || !isPaneBearingTab(t)) return t;
         if (!hasLeaf(t.paneTree, leafId)) return t;
         if (t.activeLeafId === leafId) return t;
         changed = true;
@@ -1328,7 +1458,7 @@ export function useTabs(initial?: Partial<TerminalTab>) {
     setTabs((curr) => {
       let changed = false;
       const next = curr.map((t) => {
-        if (t.id !== tabId || t.kind !== "terminal") return t;
+        if (t.id !== tabId || !isPaneBearingTab(t)) return t;
         const nextLeaf = nextLeafId(t.paneTree, t.activeLeafId, delta);
         if (nextLeaf === t.activeLeafId) return t;
         changed = true;
@@ -1347,7 +1477,7 @@ export function useTabs(initial?: Partial<TerminalTab>) {
     (tabId: number, direction: PaneDirection, bounds?: PaneBounds[]) => {
       setTabs((curr) =>
         curr.map((t) => {
-          if (t.id !== tabId || t.kind !== "terminal") return t;
+          if (t.id !== tabId || !isPaneBearingTab(t)) return t;
           const paneTree = swapLeafInDirection(
             t.paneTree,
             t.activeLeafId,
@@ -1367,7 +1497,8 @@ export function useTabs(initial?: Partial<TerminalTab>) {
       let newLeafId: number | null = null;
       setTabs((curr) =>
         curr.map((t) => {
-          if (t.id !== tabId || t.kind !== "terminal" || t.blocks) return t;
+          if (t.id !== tabId || !isPaneBearingTab(t)) return t;
+          if (t.kind === "terminal" && t.blocks) return t;
           if (leafIds(t.paneTree).length >= MAX_PANES_PER_TAB) return t;
           const splitId = nextIdRef.current++;
           const leafId = nextIdRef.current++;
@@ -1392,11 +1523,27 @@ export function useTabs(initial?: Partial<TerminalTab>) {
     let didRemove = false;
     setTabs((curr) => {
       const tab = curr.find(
-        (t) => t.kind === "terminal" && hasLeaf(t.paneTree, leafId),
+        (t): t is PaneBearingTab => isPaneBearingTab(t) && hasLeaf(t.paneTree, leafId),
       );
-      if (tab?.kind !== "terminal") return curr;
+      if (!tab) return curr;
       const newTree = removeLeaf(tab.paneTree, leafId);
       if (newTree === null) {
+        // A chat tab keeps its transcript after its last pane goes: the pane was the second
+        // surface of one session, not the tab itself. It falls back to the transcript, and the
+        // next switch to the terminal allocates a fresh pane.
+        if (tab.kind === "chat") {
+          didRemove = true;
+          return curr.map((x) =>
+            x.id === tab.id && x.kind === "chat"
+              ? {
+                  ...x,
+                  paneTree: undefined,
+                  activeLeafId: undefined,
+                  view: "chat",
+                }
+              : x,
+          );
+        }
         const fallback = nextActiveTab(curr, tab.id);
         if (fallback === null) return curr;
         const next = curr.filter((x) => x.id !== tab.id);
@@ -1425,10 +1572,24 @@ export function useTabs(initial?: Partial<TerminalTab>) {
     let removedLeaf: number | null = null;
     setTabs((curr) => {
       const t = curr.find((x) => x.id === tabId);
-      if (t?.kind !== "terminal") return curr;
+      if (!t || !isPaneBearingTab(t)) return curr;
       const target = t.activeLeafId;
       const newTree = removeLeaf(t.paneTree, target);
       if (newTree === null) {
+        if (t.kind === "chat") {
+          // Same rule as `closePaneByLeaf`: the tab outlives its pane, on the transcript.
+          removedLeaf = target;
+          return curr.map((x) =>
+            x.id === tabId && x.kind === "chat"
+              ? {
+                  ...x,
+                  paneTree: undefined,
+                  activeLeafId: undefined,
+                  view: "chat",
+                }
+              : x,
+          );
+        }
         const fallback = nextActiveTab(curr, tabId);
         if (fallback === null) return curr;
         const next = curr.filter((x) => x.id !== tabId);
@@ -1505,6 +1666,7 @@ export function useTabs(initial?: Partial<TerminalTab>) {
     renameProjectsTab,
     openNotesTab,
     openChatTab,
+    attachChatPaneToTab,
     openCommitFileDiffTab,
     closeTab,
     closeTabs,

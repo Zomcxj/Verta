@@ -1,6 +1,6 @@
 import { cn } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";
-import { type Attachment, native } from "@/lib/native";
+import { type Attachment, native, type SessionPanel } from "@/lib/native";
 import { useT } from "@/modules/i18n";
 import type { ChatTool } from "@/modules/chat/lib/tools";
 import {
@@ -12,7 +12,18 @@ import {
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { droppedFiles, pastedFiles, pickFiles, type PickedFile } from "./lib/attachments";
-import { draftKey, isDraftSaveShortcut, loadDraft, saveDraft } from "./lib/drafts";
+import { composerChipClass, composerListClass, JobsChips } from "./SessionStatus";
+import {
+  draftKey,
+  isDraftSaveShortcut,
+  loadDraft,
+  loadStash,
+  newStashId,
+  saveDraft,
+  saveStash,
+  stashKey,
+  type StashedDraft,
+} from "./lib/drafts";
 
 type Props = {
   tool: ChatTool;
@@ -31,6 +42,8 @@ type Props = {
   unavailable?: string | null;
   /** Drawn along the box's bottom row, beside the attach button: a session's model and effort. */
   settings?: React.ReactNode;
+  /** Drawn at the box's top-left: what the session left running beside this conversation. */
+  panel?: SessionPanel | null;
 };
 
 /** How long "saved" or "copied" stays up. */
@@ -55,10 +68,15 @@ export function Composer({
   onStop,
   unavailable,
   settings,
+  panel = null,
 }: Props) {
   const t = useT();
   const key = draftKey(tool, sessionId);
+  const kept = stashKey(tool, sessionId);
   const [text, setText] = useState(() => loadDraft(key));
+  /** What the reader set aside: messages that were in the box and are waiting for their turn. */
+  const [stash, setStash] = useState<StashedDraft[]>(() => loadStash(kept));
+  const [stashOpen, setStashOpen] = useState(false);
   const [hint, setHint] = useState<"none" | "saved" | "copied">("none");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -96,6 +114,70 @@ export function Composer({
       () => undefined,
     );
   }, [text, showHint]);
+
+  // A pane pointed at another session shows that session's stash, not the one it was on.
+  useEffect(() => {
+    setStash(loadStash(kept));
+    setStashOpen(false);
+  }, [kept]);
+
+  /**
+   * Put the box's words aside.
+   *
+   * The draft and the stash are two different promises: the draft is "what I am writing", the
+   * stash is "what I will write later". Moving text between them has to be one action, because
+   * the alternative - copy, clear, paste - loses the text when the clipboard does.
+   */
+  const stashCurrent = useCallback(() => {
+    const outgoing = text.trim();
+    if (outgoing === "") return;
+    const next = [...stash, { id: newStashId(), text: outgoing }];
+    setStash(next);
+    saveStash(kept, next);
+    saveDraft(key, "");
+    setText("");
+  }, [kept, key, stash, text]);
+
+  /** Bring one stashed message back into the box, taking it out of the list. */
+  const restoreStashed = useCallback(
+    (item: StashedDraft) => {
+      // What is in the box is not thrown away to make room: it goes onto the same list, so the
+      // reader can put it back after reading this one.
+      const current = text.trim();
+      const next = stash.filter((other) => other.id !== item.id);
+      if (current !== "") next.push({ id: newStashId(), text: current });
+      setStash(next);
+      saveStash(kept, next);
+      setText(item.text);
+      saveDraft(key, item.text);
+      setStashOpen(false);
+    },
+    [kept, key, stash, text],
+  );
+
+  const removeStashed = useCallback(
+    (item: StashedDraft) => {
+      const next = stash.filter((other) => other.id !== item.id);
+      setStash(next);
+      saveStash(kept, next);
+      if (next.length === 0) setStashOpen(false);
+    },
+    [kept, stash],
+  );
+
+  const sendStashed = async (item: StashedDraft) => {
+    if (onSend === undefined || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await onSend(item.text, []);
+      removeStashed(item);
+    } catch (failure) {
+      setError(String(failure));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   /**
    * Ask Rust about each picked file, one at a time so the first refusal is the one reported.
@@ -181,6 +263,60 @@ export function Composer({
         void attach(droppedFiles(paths));
       }}
     >
+      <JobsChips
+        panel={panel}
+        extraChip={stash.length > 0 ? (
+            <button
+              type="button"
+              data-chat-stash-toggle=""
+              title={t("chat.stashHint")}
+              aria-expanded={stashOpen}
+              onClick={() => setStashOpen((current) => !current)}
+              className={composerChipClass}
+            >
+              {t("chat.stashCount", { count: stash.length })}
+            </button>
+        ) : null}
+        extraList={stashOpen && stash.length > 0 ? (
+        <ul
+          data-chat-stash-list=""
+          className={composerListClass}
+        >
+          {stash.map((item) => (
+            <li key={item.id} className="flex min-w-0 items-center gap-2 px-1 py-0.5 text-[10px] text-muted-foreground">
+              <span className="min-w-0 flex-1 truncate font-mono" title={item.text}>{item.text}</span>
+              <button
+                type="button"
+                disabled={busy || onSend === undefined}
+                onClick={() => void sendStashed(item)}
+                className={cn(composerChipClass, "disabled:opacity-40")}
+              >
+                {t("chat.stashSend")}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => restoreStashed(item)}
+                title={t("chat.stashRestore")}
+                className={cn(composerChipClass, "disabled:opacity-40")}
+              >
+                {t("chat.stashRestore")}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => removeStashed(item)}
+                title={t("chat.stashDelete")}
+                aria-label={t("chat.stashDelete")}
+                className={cn(composerChipClass, "disabled:opacity-40")}
+              >
+                ×
+              </button>
+            </li>
+          ))}
+        </ul>
+        ) : null}
+      />
       <div
         data-chat-composer=""
         data-chat-dragging={dragging ? "" : undefined}
@@ -269,6 +405,16 @@ export function Composer({
                 ? t("chat.draftCopied")
                 : null}
           </span>
+          <button
+            type="button"
+            disabled={busy || text.trim() === ""}
+            title={t("chat.stash")}
+            aria-label={t("chat.stash")}
+            onClick={stashCurrent}
+            className="shrink-0 rounded px-1 text-[10px] text-muted-foreground hover:bg-accent/60 hover:text-foreground disabled:opacity-40"
+          >
+            {t("chat.stash")}
+          </button>
           <button
             type="button"
             disabled={text === ""}

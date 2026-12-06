@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { Tab } from "@/modules/tabs";
+import { isPaneBearingTab } from "@/modules/tabs";
 import {
   leafCommandRunning,
   leafIds,
@@ -54,7 +55,7 @@ export function useAgentStateJudge({ tabs }: { tabs: readonly Tab[] }): void {
   // Read on every tick, so opening or closing a tab never re-creates the interval.
   const leavesRef = useRef<number[]>([]);
   leavesRef.current = tabs.flatMap((tab) =>
-    tab.kind === "terminal" ? leafIds(tab.paneTree) : [],
+    isPaneBearingTab(tab) ? leafIds(tab.paneTree) : [],
   );
   // The ptys each tab is showing, and the session it resumed. The service answers about sessions
   // and the store is keyed by pty, so this is the only place the two can be joined.
@@ -62,7 +63,7 @@ export function useAgentStateJudge({ tabs }: { tabs: readonly Tab[] }): void {
     { kind: string; sessionId?: string; ptys: readonly number[] }[]
   >([]);
   claimsRef.current = tabs
-    .filter((tab) => tab.kind === "terminal")
+    .filter(isPaneBearingTab)
     .map((tab) => ({
       kind: tab.kind,
       sessionId: tab.sessionId,

@@ -1,6 +1,11 @@
 import type { SearchTarget } from "@/modules/header";
 import type { MessageKey } from "@/modules/i18n";
-import { MAX_PANES_PER_TAB, type Tab } from "@/modules/tabs";
+import {
+  MAX_PANES_PER_TAB,
+  isPaneBearingTab,
+  type PaneBearingTab,
+  type Tab,
+} from "@/modules/tabs";
 import { leafIds } from "@/modules/terminal";
 import {
   Cancel01Icon,
@@ -64,7 +69,8 @@ export function createCommandItems(
   ctx: CommandPaletteActionContext,
 ): PaletteItem[] {
   const activeTab = ctx.tabs.find((tab) => tab.id === ctx.activeId);
-  const activeTerminalTab = activeTab?.kind === "terminal" ? activeTab : null;
+  const activeTerminalTab: PaneBearingTab | null =
+    activeTab !== undefined && isPaneBearingTab(activeTab) ? activeTab : null;
   const activePaneCount = activeTerminalTab
     ? leafIds(activeTerminalTab.paneTree).length
     : 0;

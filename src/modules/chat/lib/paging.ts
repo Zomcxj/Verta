@@ -1,4 +1,6 @@
-import type { ConversationBlock } from "@/lib/native";
+import type { ConversationBlock, ConversationPage } from "@/lib/native";
+import { questionText } from "./density";
+import { RAIL_VISIBLE_QUESTIONS } from "./questionRail";
 
 /**
  * How close to the bottom still counts as reading the newest line.
@@ -24,6 +26,27 @@ export function mergeOlder(
   const known = new Set(current.map((block) => block.id));
   const fresh = older.filter((block) => !known.has(block.id));
   return fresh.length === 0 ? current : [...fresh, ...current];
+}
+
+/** Gather the opening window before mounting it so prepends cannot move the first landing. */
+export async function readRecentHistory(
+  readPage: (cursor: string | null) => Promise<ConversationPage>,
+  cancelled: () => boolean,
+): Promise<ConversationPage> {
+  let page = await readPage(null);
+  let blocks = page.blocks;
+  while (
+    !cancelled() &&
+    page.hasMore &&
+    page.nextCursor !== null &&
+    blocks.filter(questionText).length < RAIL_VISIBLE_QUESTIONS
+  ) {
+    const older = await readPage(page.nextCursor).catch(() => null);
+    if (older === null || older.nextCursor === page.nextCursor) break;
+    blocks = mergeOlder(blocks, older.blocks);
+    page = older;
+  }
+  return { ...page, blocks };
 }
 
 /** Whether the reader is at the bottom of a scrolled element. */

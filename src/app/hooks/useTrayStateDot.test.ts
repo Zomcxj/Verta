@@ -70,12 +70,11 @@ describe("what counts as the user being away", () => {
   it("keeps the window's own tab in front until the window cannot be seen", () => {
     // The same answer reached the other way: the set of leaves being looked at is what the latches
     // are decided from, so it is emptied when nobody can see the window, and no longer when the
-    // window merely loses focus.
+    // window merely loses focus. A chat tab counts only while its terminal surface is the one on
+    // screen: a pane behind the transcript is not being looked at.
     expect(app).toMatch(
-      /setForegroundLeaves\(\s*tab\?\.kind === "terminal" && !windowHidden/,
+      /surfaceVisible && !windowHidden \? leafIds\(tab\.paneTree\) : \[\]/,
     );
-    expect(app).not.toMatch(
-      /setForegroundLeaves\(\s*tab\?\.kind === "terminal" && !windowInactive/,
-    );
+    expect(app).not.toMatch(/surfaceVisible && !windowInactive/);
   });
 });

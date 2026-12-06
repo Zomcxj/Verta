@@ -46,6 +46,8 @@ export function BlockView({
   switch (block.kind) {
     case "text":
       return <TextBlock block={block} />;
+    case "question-answer":
+      return <QuestionAnswerBlock text={block.text} />;
     case "reasoning":
       return showMachinery ? (
         <ReasoningBlock
@@ -69,6 +71,96 @@ export function BlockView({
     default:
       return <UnknownBlock block={block} />;
   }
+}
+
+function QuestionAnswerBlock({ text }: { text: string | null }) {
+  const t = useT();
+  return (
+    <div data-chat-question-answer="" className="ml-auto w-fit max-w-[90%] space-y-1 rounded-lg border border-border bg-accent/50 px-3 py-2 text-xs">
+      <div className="font-medium text-muted-foreground">{t("chat.questionSubmitted")}</div>
+      {text ? <div className="whitespace-pre-wrap break-words">{text}</div> : null}
+    </div>
+  );
+}
+
+/**
+ * A run of thoughts and calls, folded into one line.
+ *
+ * opencode's own transcript folds a turn's machinery the same way (`+ 27 commands, 17 thoughts`),
+ * and for the same reason: hiding it entirely leaves an answer that came from nowhere. The line
+ * is a button, and it is a button about *this* run only: opening it puts this run's calls back as
+ * one grey line each, while the mode button in the pane's corner is the one that speaks for every
+ * run at once. A reader who wanted the calls of one turn should not have to give up the folding
+ * everywhere to see them.
+ */
+export function MachinerySummary({
+  tools,
+  thoughts,
+  open,
+  onToggle,
+  children,
+}: {
+  tools: { name: string; count: number }[];
+  thoughts: number;
+  open: boolean;
+  onToggle: () => void;
+  /** The run's own blocks, drawn only while it is open. */
+  children?: React.ReactNode;
+}) {
+  const t = useT();
+  const parts: string[] = [];
+  // Four kinds is what fits on one line; the rest are folded into a count rather than clipped
+  // mid-word, which would read as a different number of calls.
+  for (const tool of tools.slice(0, 4)) {
+    parts.push(
+      t("chat.machineryTool", {
+        count: tool.count,
+        name: tool.count === 1 ? tool.name : pluralName(tool.name),
+      }),
+    );
+  }
+  if (tools.length > 4) {
+    parts.push(t("chat.machineryMore", { count: tools.length - 4 }));
+  }
+  if (thoughts > 0) {
+    parts.push(
+      t(
+        thoughts === 1
+          ? "chat.machineryThoughtOne"
+          : "chat.machineryThoughtMany",
+        { count: thoughts },
+      ),
+    );
+  }
+  if (parts.length === 0) return null;
+  return (
+    <div data-chat-machinery-run={open ? "open" : "closed"}>
+      <button
+        type="button"
+        data-chat-machinery=""
+        aria-expanded={open}
+        title={t(open ? "chat.machineryCollapse" : "chat.machineryExpand")}
+        onClick={onToggle}
+        className="my-0.5 block w-full truncate px-1 text-left font-mono text-[11px] text-muted-foreground hover:text-foreground"
+      >
+        {`+ ${parts.join(", ")}`}
+      </button>
+      {open ? <div className="pt-0.5">{children}</div> : null}
+    </div>
+  );
+}
+
+/**
+ * A tool name for more than one call: `edit` becomes `edits`, `Bash` becomes `Bashes`.
+ *
+ * The names are the agents' own (`bash`, `edit`, `read`), so there is no table to consult; the
+ * endings English actually pluralises with `es` get one, and a name that already ends in `s` is
+ * left alone rather than given a second one.
+ */
+function pluralName(name: string): string {
+  if (/s$/i.test(name)) return name;
+  if (/(x|z|ch|sh)$/i.test(name)) return `${name}es`;
+  return `${name}s`;
 }
 
 /**

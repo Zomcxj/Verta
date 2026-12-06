@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { ConversationBlock } from "@/lib/native";
-import { mergeOlder, shouldStickToBottom } from "./paging";
+import type { ConversationBlock, ConversationPage } from "@/lib/native";
+import { mergeOlder, readRecentHistory, shouldStickToBottom } from "./paging";
 
 function block(id: string): ConversationBlock {
   return {
@@ -30,6 +30,29 @@ describe("mergeOlder", () => {
     const current = [block("b1")];
     expect(mergeOlder(current, [block("b1")])).toBe(current);
     expect(mergeOlder(current, [])).toBe(current);
+  });
+});
+
+describe("readRecentHistory", () => {
+  it("loads five distinct questions at open and keeps the cursor for the rest", async () => {
+    const question = (id: string) => ({ ...block(id), role: "user" });
+    const pages = new Map<string | null, ConversationPage>([
+      [null, { blocks: [question("q4"), question("q5"), block("reply")], hasMore: true, nextCursor: "middle" }],
+      ["middle", { blocks: [question("q3"), question("q4")], hasMore: true, nextCursor: "older" }],
+      ["older", { blocks: [question("q1"), question("q2")], hasMore: true, nextCursor: "rest" }],
+    ]);
+    const reads: (string | null)[] = [];
+    const recent = await readRecentHistory(async (cursor) => {
+      reads.push(cursor);
+      const page = pages.get(cursor);
+      if (!page) throw new Error("unexpected cursor");
+      return page;
+    }, () => false);
+
+    expect(recent.blocks.map((item) => item.id)).toEqual(["q1", "q2", "q3", "q4", "q5", "reply"]);
+    expect(recent.hasMore).toBe(true);
+    expect(recent.nextCursor).toBe("rest");
+    expect(reads).toEqual([null, "middle", "older"]);
   });
 });
 

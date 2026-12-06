@@ -32,9 +32,11 @@ describe("the record of a session opening", () => {
     );
     // A start whose tab is gone is lifted through its own token, because several can be pending.
     expect(app).toMatch(/hideSessionOpening\(start\.token, "tab-closed"\)/);
-    expect(
-      app.match(/hideSessionOpening\(opening, "write-failed"\)/g) ?? [],
-    ).toHaveLength(5);
+    // Every path that writes a resume command can fail to write it, and each one has to say so:
+    // opening a session from the list, opening one in a worktree, restoring them at launch, and
+    // the chat tab's own terminal view.
+    const writeFailed = app.match(/hideSessionOpening\(opening, "write-failed"\)/g) ?? [];
+    expect(writeFailed).toHaveLength(6);
   });
 
   it("lets the rules decide, and the clock only as the last resort", () => {
@@ -91,9 +93,10 @@ describe("the record of a session opening", () => {
     expect(app).toMatch(/return \{ rule, ticks, heldTicks, bytes \}/);
     expect(app).toMatch(/return \{\s*rule: "gave-up",\s*ticks,\s*heldTicks,/);
     expect(app).toMatch(/heldTicks \+= 1/);
-    expect(
-      app.match(/hideSessionOpening\(opening, "ui-painted", wait\)/g) ?? [],
-    ).toHaveLength(5);
+    // Same five-plus-one paths as the write-failed count above: every start that waited also
+    // reports what the wait saw when it lifts.
+    const painted = app.match(/hideSessionOpening\(opening, "ui-painted", wait\)/g) ?? [];
+    expect(painted).toHaveLength(6);
     expect(app).toMatch(/leafScreenTail\(leafId\)/);
   });
 

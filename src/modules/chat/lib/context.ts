@@ -25,11 +25,12 @@ export function contextPercent(usage: ContextUsage): number | null {
 /**
  * The whole reading, in the order it is asked for: used, window, and how full that is.
  *
- * A window the catalogue did not give is left out rather than shown as zero: "300K / 0" would be
- * a wrong number where an absent one is the truth.
+ * A window the catalogue did not give is left out rather than shown as zero: "300K/0" would be
+ * a wrong number where an absent one is the truth. The compact form ("253K/500K 50%") is what the
+ * composer has room for beside the effort control.
  */
 export function contextLabel(usage: ContextUsage): string {
   const percent = contextPercent(usage);
   if (usage.window === null || percent === null) return shortTokens(usage.used);
-  return `${shortTokens(usage.used)} / ${shortTokens(usage.window)} · ${percent}%`;
+  return `${shortTokens(usage.used)}/${shortTokens(usage.window)} ${percent}%`;
 }

@@ -3,7 +3,7 @@
 //! opencode keeps a service on the loopback interface to hold its sessions, and that service is the
 //! only thing allowed to write them: this app reads the store (see `conversation.rs`) and never
 //! writes it. The service's own v2 API is what this module speaks - `prompt` to send, `interrupt`
-//! to stop, the permission routes to approve, and `GET /api/event` for what happens next.
+//! to stop, the permission and form routes to reply, and `GET /api/event` for what happens next.
 //!
 //! Where the service is and what password opens it is already known to this app: `service_turns.rs`
 //! reads `service.json` beside the service's state and authenticates with HTTP Basic. This module
@@ -11,16 +11,17 @@
 //! password is picked up rather than failing until the app restarts.
 //!
 //! The event stream is forwarded, not interpreted: one subscription per session, and every payload
-//! whose `data.sessionID` matches goes to the frontend as a `chat://event` Tauri event. What the
-//! events mean belongs to the pane that draws them.
+//! for that session goes to the frontend as a `chat://event`.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::Serialize;
+use serde_json::{Map, Value};
 use tauri::{AppHandle, Emitter};
 
+use super::claude;
 use super::service_turns::{self, ServiceEndpoint, SERVICE_USER};
 
 /// How long a one-shot request may take. The event stream deliberately has no such bound.
@@ -39,9 +40,8 @@ pub struct PermissionRequest {
     pub action: String,
     pub resources: Vec<String>,
     pub message: Option<String>,
-    /// The arguments the tool would run with. claude's allow has to hand them back as
-    /// `updatedInput`, and the pane is the only place that still has them; opencode has none.
-    pub input: Option<serde_json::Value>,
+    /// The original Claude tool input, including the choices for AskUserQuestion.
+    pub input: Option<Value>,
 }
 
 /// What a subscription reports to the pane.
@@ -353,11 +353,11 @@ fn find_separator(buffer: &[u8]) -> Option<(usize, usize)> {
 
 /// The session an event belongs to, or `None` when it is not a session event.
 pub(crate) fn event_session(payload: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
-    value
-        .get("data")?
-        .get("sessionID")?
+    let value: Value = serde_json::from_str(payload).ok()?;
+    let data = &value["data"];
+    data["sessionID"]
         .as_str()
+        .or_else(|| data["form"]["sessionID"].as_str())
         .map(str::to_string)
 }
 
@@ -780,10 +780,40 @@ pub async fn context_usage(
     })
 }
 
+/// How much of the model's context a session is using, whichever store its tool keeps.
+///
+/// opencode answers from its service. claude keeps no such service: the figure is the newest
+/// assistant line of its own transcript, and the window is not written there at all - so claude
+/// reports the used figure and no percentage rather than inventing a window.
 #[tauri::command]
-pub async fn chat_context(session_id: String) -> Result<ContextUsage, String> {
+pub async fn chat_context(
+    session_id: String,
+    tool: Option<String>,
+) -> Result<ContextUsage, String> {
+    if tool.as_deref() == Some("claude") {
+        return crate::modules::fs::blocking(move || claude_context(&session_id)).await;
+    }
     let service = endpoint()?;
     context_usage(&service, &session_id).await
+}
+
+fn claude_context(session_id: &str) -> Result<ContextUsage, String> {
+    let root = claude::default_root().ok_or("找不到 Claude Code 会话目录的位置")?;
+    let found = claude::context_usage_at(&root, session_id)?;
+    // The window is not in the transcript; it is in the settings that pin one, when they do.
+    let window = super::claude_chat::claude_defaults().context_window;
+    Ok(match found {
+        Some((used, model)) => ContextUsage {
+            used,
+            window,
+            model,
+        },
+        None => ContextUsage {
+            used: 0,
+            window,
+            model: None,
+        },
+    })
 }
 
 /// The directory an opencode session lives in, from the service.
@@ -866,6 +896,71 @@ pub async fn chat_set_model(
 pub async fn chat_interrupt(session_id: String) -> Result<bool, String> {
     let service = endpoint()?;
     interrupt(&service, &session_id).await
+}
+
+async fn list_forms(service: &ServiceEndpoint, session_id: &str) -> Result<Vec<Value>, String> {
+    let response = client(Some(ONESHOT_TIMEOUT))?
+        .get(format!("{}/api/session/{}/form", service.url, path_segment(session_id)))
+        .basic_auth(SERVICE_USER, Some(&service.password))
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach the opencode service: {error}"))?;
+    let mut value = read_json(response).await?;
+    let Value::Array(mut forms) = value["data"].take() else {
+        return Err("invalid form list from the opencode service".into());
+    };
+    forms.retain(|form| {
+        form["sessionID"].as_str() == Some(session_id)
+            && form["id"].is_string()
+            && form["title"].is_string()
+            && form["fields"].is_array()
+    });
+    Ok(forms)
+}
+
+async fn reply_form(
+    service: &ServiceEndpoint,
+    session_id: &str,
+    form_id: &str,
+    answer: Option<&Map<String, Value>>,
+) -> Result<(), String> {
+    if !form_id.starts_with("frm_") || matches!(session_id, "" | "." | "..") {
+        return Err("invalid opencode session or form ID".into());
+    }
+    let path = format!(
+        "{}/api/session/{}/form/{}",
+        service.url,
+        path_segment(session_id),
+        path_segment(form_id)
+    );
+    let client = client(Some(ONESHOT_TIMEOUT))?;
+    let request = match answer {
+        Some(answer) => client
+            .post(format!("{path}/reply"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::json!({ "answer": answer }).to_string()),
+        None => client.delete(path),
+    };
+    let response = request
+        .basic_auth(SERVICE_USER, Some(&service.password))
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach the opencode service: {error}"))?;
+    expect_success(response).await.map(|_| ())
+}
+
+#[tauri::command]
+pub async fn chat_forms(session_id: String) -> Result<Vec<Value>, String> {
+    list_forms(&endpoint()?, &session_id).await
+}
+
+#[tauri::command]
+pub async fn chat_form_reply(
+    session_id: String,
+    form_id: String,
+    answer: Option<Map<String, Value>>,
+) -> Result<(), String> {
+    reply_form(&endpoint()?, &session_id, &form_id, answer.as_ref()).await
 }
 
 #[tauri::command]
@@ -1235,6 +1330,38 @@ mod tests {
         );
         assert_eq!(event_session(r#"{"data":{}}"#), None);
         assert_eq!(event_session("not json"), None);
+        assert_eq!(
+            event_session(r#"{"type":"form.created","data":{"form":{"sessionID":"ses_2"}}}"#),
+            Some("ses_2".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn forms_are_listed_answered_and_cancelled_within_their_own_session() {
+        let fixture = fixture_service(vec![
+            (200, r#"{"data":[{"id":"frm_1","sessionID":"ses_1","title":"Question","fields":[]},{"id":"frm_other","sessionID":"ses_other","title":"Other","fields":[]}]}"#),
+            (204, ""),
+            (204, ""),
+        ]);
+        let endpoint = fixture.endpoint();
+        let forms = list_forms(&endpoint, "ses_1").await.expect("forms");
+        assert_eq!(forms.len(), 1);
+        assert_eq!(forms[0]["id"], "frm_1");
+
+        let answer = serde_json::json!({"one":"b", "many":["a", "c"]});
+        reply_form(&endpoint, "ses_1", "frm_1", answer.as_object())
+            .await
+            .expect("reply");
+        reply_form(&endpoint, "ses_1", "frm_2", None)
+            .await
+            .expect("cancel");
+        let requests = fixture.requests();
+        assert_eq!(requests[0].path, "/api/session/ses_1/form");
+        assert_eq!(requests[1].path, "/api/session/ses_1/form/frm_1/reply");
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&requests[1].body).unwrap()["answer"], answer);
+        assert_eq!(requests[2].path, "/api/session/ses_1/form/frm_2");
+        assert_eq!(requests[2].method, "DELETE");
     }
 
     #[tokio::test]

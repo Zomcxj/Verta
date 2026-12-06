@@ -11,6 +11,7 @@ import { usePreferencesStore } from "@/modules/settings/preferences";
 import { saveNotesTab } from "@/modules/notes";
 import {
   type CloseTabsPlan,
+  isPaneBearingTab,
   nextActiveTab,
   planCloseOtherTabs,
   planCloseTabsToRight,
@@ -90,7 +91,9 @@ export function useTabCloseGuards({
         // notes tab has no dirty prompt of its own - the view registers its saver.
         await saveNotesTab(id).catch(() => {});
       }
-      if (t?.kind === "terminal" && confirmRunningTerminal()) {
+      if (t !== undefined && isPaneBearingTab(t) && confirmRunningTerminal()) {
+        // A chat tab's pane is a live shell too: closing the tab tears down whatever is
+        // running in it, and the pane is not merely hidden the way a view switch hides it.
         const leaves = leafIds(t.paneTree);
         const checks = await Promise.all(leaves.map(isLeafBusy));
         if (checks.some(Boolean)) {
@@ -111,7 +114,7 @@ export function useTabCloseGuards({
         .filter((tab) => tab.kind === "editor" && tab.dirty)
         .map((tab) => tab.id),
       leafIds: affected
-        .filter((tab) => tab.kind === "terminal")
+        .filter(isPaneBearingTab)
         .flatMap((tab) => leafIds(tab.paneTree)),
     };
   }, []);

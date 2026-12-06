@@ -1,6 +1,9 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
 import { listen } from "@tauri-apps/api/event";
-import { type Attachment, native } from "@/lib/native";
+import { type Attachment, type ConversationBlock, native, type QuestionAnswer, type SessionForm, type SessionPanel } from "@/lib/native";
+import { cn } from "@/lib/utils";
 import { useT } from "@/modules/i18n";
 import { runningSessionIds } from "@/modules/launcher/lib/sessions";
 import type { ChatTab } from "@/modules/tabs";
@@ -8,18 +11,27 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
-import { BlockView } from "./BlockView";
+import { BlockView, MachinerySummary } from "./BlockView";
+import { ChatViewToggle } from "./components/ChatViewToggle";
 import { Composer } from "./Composer";
+import { QuestionCard } from "./QuestionCard";
+import { QuestionRail } from "./QuestionRail";
 import { PermissionCards } from "./PermissionCards";
 import { SessionSettings } from "./SessionSettings";
-import { applyClaudeLine, applyEvent, emptyLive, type LiveState } from "./lib/live";
+import { applyClaudeLine, applyEvent, emptyLive, type LiveState, readChatEvent } from "./lib/live";
 import { useChatActivityStore } from "./lib/activity";
-import { loadDensity, nextDensity, saveDensity, type Density } from "./lib/density";
+import { loadDensity, nextDensity, saveDensity, transcriptItems, userQuestions, type Density } from "./lib/density";
 import { optimisticUser } from "./lib/optimistic";
-import { mergeOlder, shouldStickToBottom } from "./lib/paging";
+import { mergeOlder, readRecentHistory, shouldStickToBottom } from "./lib/paging";
+import { resolveActiveQuestionLine } from "./lib/questionRail";
+import { CLAUDE_QUESTION_TOOL, claudeFields, questionReceipt } from "./lib/questions";
+
+/** No run is open, which is the state of every transcript at first. */
+const NO_RUNS: ReadonlySet<string> = new Set();
 
 /** How many messages one read brings back. A message expands fully, so the blocks can outnumber it. */
 const PAGE = 60;
@@ -33,6 +45,17 @@ type Props = {
   tab: ChatTab;
   /** False when another tab is on screen; the pane stays mounted so its place survives. */
   visible: boolean;
+  /** Switch this tab between its transcript and its terminal. */
+  onToggleView: () => void;
+  /** True while a reply streams; the terminal view must not be opened over it. */
+  streaming: boolean;
+  /**
+   * Reports the same streaming turn upward.
+   *
+   * The switch lives outside this pane, and it has to refuse while a reply is in flight: the
+   * transcript is being written, and the terminal layer would cover the one thing that moves.
+   */
+  onStreamingChange: (streaming: boolean) => void;
 };
 
 /**
@@ -42,7 +65,7 @@ type Props = {
  * does wrong:
  *
  * - **Only one page at a time.** A real session holds thousands of messages; the pane reads the
- *   newest page and asks for the one above when the reader scrolls to the top.
+ *   newest page and fills missing navigation before leaving older history to the reader.
  * - **The reader's place is theirs.** A page put in front of them must not move what they are
  *   reading, and new content must not scroll them away from it.
  * - **The newest line is the home position.** Opening a session lands at the bottom, and so
@@ -50,10 +73,21 @@ type Props = {
  * - **The store is the truth.** A turn in flight is drawn from the service's events, and the
  *   moment it ends the newest page is read again, so what is on screen is what was written.
  */
-export function ChatPane({ tab, visible }: Props) {
+export function ChatPane({
+  tab,
+  visible,
+  onToggleView,
+  onStreamingChange,
+}: Props) {
   const t = useT();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [live, setLive] = useState<LiveState>(() => emptyLive([]));
+  const [forms, setForms] = useState<SessionForm[]>([]);
+  const [receipts, setReceipts] = useState<ConversationBlock[]>([]);
+  const formRead = useRef(0);
+  const formRetry = useRef<number | undefined>(undefined);
+  const permissionsRef = useRef(live.permissions);
+  permissionsRef.current = live.permissions;
   const [hasMore, setHasMore] = useState(false);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -67,6 +101,33 @@ export function ChatPane({ tab, visible }: Props) {
   const [stopped, setStopped] = useState(false);
   /** Whether thoughts and tool calls are one grey line, gone, or opened. */
   const [density, setDensity] = useState<Density>(loadDensity);
+  /**
+   * The machinery runs the reader opened by hand, by key.
+   *
+   * `hidden` folds each run of calls into one line; that line is about one run, so opening it must
+   * not change the mode for the rest. The corner button is what speaks for every run - a reader who
+   * asked for "all folded" gets all folded, which is why the mode and the session are part of this
+   * state's key rather than something an effect has to come along and clear.
+   */
+  const [openRuns, setOpenRuns] = useState<{
+    scope: string;
+    keys: ReadonlySet<string>;
+  }>(() => ({ scope: "", keys: NO_RUNS }));
+  const runScope = `${density}:${tab.sessionId}`;
+  const openKeys = openRuns.scope === runScope ? openRuns.keys : NO_RUNS;
+  /** Whether the newest line is off screen, so the jump-to-latest button is offered. */
+  const [away, setAway] = useState(false);
+  /** Which question in the rail matches the reader's current viewport position. */
+  const [activeLine, setActiveLine] = useState(-1);
+  /** Holds a clicked question active across virtualizer layout settles until manual scroll. */
+  const pinnedQuestionRef = useRef<string | null>(null);
+  /**
+   * The model this session is set to, and the work it left running.
+   *
+   * Read from the tool's own store, so it is right with the service stopped as well; refreshed on a
+   * timer because a background shell finishes without saying anything on the transcript's stream.
+   */
+  const [panel, setPanel] = useState<SessionPanel | null>(null);
   /**
    * Tell the tab strip whether this session is working.
    *
@@ -93,28 +154,134 @@ export function ChatPane({ tab, visible }: Props) {
   const landed = useRef(false);
   /** The turn that was running a moment ago, so its end is what asks for the store again. */
   const wasRunning = useRef(false);
-  const wasVisible = useRef(visible);
-  const blocks = live.blocks;
+  // Keep receipts through history resyncs without changing the order of the agent's transcript.
+  const blocks = useMemo(() => {
+    if (receipts.length === 0) return live.blocks;
+    const merged = [...live.blocks];
+    for (const receipt of receipts) {
+      let index = merged.length;
+      while (index > 0 && merged[index - 1].atMs > receipt.atMs) index -= 1;
+      merged.splice(index, 0, receipt);
+    }
+    return merged;
+  }, [live.blocks, receipts]);
+  /**
+   * What the transcript draws, which is not one item per block in `hidden` mode: a run of
+   * thoughts and calls is folded into one line, so the reader still sees that work happened.
+   */
+  const items = useMemo(
+    () => transcriptItems(blocks, density),
+    [blocks, density],
+  );
+  /** Where the reader's own questions are, for the rail on the left. */
+  const questions = useMemo(() => userQuestions(items), [items]);
+  const hasQuestions = questions.length > 0;
+
+  /** Opening a run is a decision about that run, so the mode buttons do not need to be touched. */
+  const toggleRun = useCallback(
+    (key: string) => {
+      setOpenRuns((current) => {
+        const next = new Set(current.scope === runScope ? current.keys : NO_RUNS);
+        if (!next.delete(key)) next.add(key);
+        return { scope: runScope, keys: next };
+      });
+    },
+    [runScope],
+  );
 
   const virtualizer = useVirtualizer({
-    count: blocks.length,
+    count: items.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ESTIMATED_BLOCK_PX,
     overscan: OVERSCAN,
-    getItemKey: (index) => blocks[index]?.id ?? index,
+    getItemKey: (index) => items[index]?.key ?? index,
   });
 
+  const syncActiveQuestion = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const next = resolveActiveQuestionLine({
+      questions,
+      items: virtualizer.getVirtualItems(),
+      scrollTop: el.scrollTop,
+      clientHeight: el.clientHeight,
+      scrollHeight: el.scrollHeight,
+      pinnedKey: pinnedQuestionRef.current,
+    });
+    setActiveLine((current) => (current === next ? current : next));
+  }, [questions, virtualizer]);
+
+  useLayoutEffect(() => {
+    syncActiveQuestion();
+  }, [syncActiveQuestion]);
+
+  // Release a clicked rail jump once the user scrolls the transcript manually.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const clearPin = () => {
+      pinnedQuestionRef.current = null;
+    };
+    const clearOnScrollbar = (event: PointerEvent) => {
+      if (event.clientX >= el.getBoundingClientRect().left + el.clientWidth) {
+        clearPin();
+      }
+    };
+    const clearOnKey = (event: KeyboardEvent) => {
+      if (
+        event.key === "ArrowUp" ||
+        event.key === "ArrowDown" ||
+        event.key === "PageUp" ||
+        event.key === "PageDown" ||
+        event.key === "Home" ||
+        event.key === "End" ||
+        event.key === " "
+      ) {
+        clearPin();
+      }
+    };
+    el.addEventListener("wheel", clearPin, { passive: true });
+    el.addEventListener("touchstart", clearPin, { passive: true });
+    el.addEventListener("pointerdown", clearOnScrollbar);
+    el.addEventListener("keydown", clearOnKey);
+    return () => {
+      el.removeEventListener("wheel", clearPin);
+      el.removeEventListener("touchstart", clearPin);
+      el.removeEventListener("pointerdown", clearOnScrollbar);
+      el.removeEventListener("keydown", clearOnKey);
+    };
+  }, []);
+
+  const readPage = useCallback(
+    (cursor: string | null) => native.agentConversation(tab.tool, tab.sessionId, cursor, PAGE),
+    [tab.tool, tab.sessionId],
+  );
+
+  const refreshForms = useCallback(() => {
+    window.clearTimeout(formRetry.current);
+    const read = ++formRead.current;
+    const load = (delay: number) => {
+      void native.chatForms(tab.sessionId).then((pending) => {
+        if (read === formRead.current) setForms(pending);
+      }).catch(() => {
+        if (read !== formRead.current || delay > 8_000) return;
+        formRetry.current = window.setTimeout(() => load(delay * 2), delay);
+      });
+    };
+    load(500);
+  }, [tab.sessionId]);
+
   /**
-   * Read the newest page again and put it on screen.
+   * Read the newest history again and put it on screen.
    *
    * Only while the reader is at the bottom: a turn ending is not a reason to throw away the
    * pages they scrolled up to read. When they come back down, the tail settles anyway.
    */
   const resync = useCallback(() => {
-    if (!stick.current) return;
-    void native
-      .agentConversation(tab.tool, tab.sessionId, null, PAGE)
+    if (!stick.current || inFlight.current) return;
+    void readRecentHistory(readPage, () => !stick.current)
       .then((page) => {
+        if (!stick.current) return;
         setLive((current) => ({ ...current, blocks: page.blocks }));
         setHasMore(page.hasMore);
         setNextCursor(page.nextCursor);
@@ -122,7 +289,7 @@ export function ChatPane({ tab, visible }: Props) {
       .catch(() => {
         // A failed re-read leaves what is on screen alone; the next turn or a scroll retries.
       });
-  }, [tab.tool, tab.sessionId]);
+  }, [readPage]);
 
   // The first page. Deferred until the pane is shown: a chat tab restored at launch is not
   // worth a query on a store nobody has asked to see yet.
@@ -131,8 +298,7 @@ export function ChatPane({ tab, visible }: Props) {
     let cancelled = false;
     inFlight.current = true;
     setReading(true);
-    native
-      .agentConversation(tab.tool, tab.sessionId, null, PAGE)
+    void readRecentHistory(readPage, () => cancelled)
       .then((page) => {
         if (cancelled) return;
         setLive((current) => ({ ...current, blocks: page.blocks }));
@@ -153,7 +319,7 @@ export function ChatPane({ tab, visible }: Props) {
       cancelled = true;
       inFlight.current = false;
     };
-  }, [visible, tab.tool, tab.sessionId]);
+  }, [visible, readPage]);
 
   /**
    * Whether this session is already working, asked once when the pane opens.
@@ -184,6 +350,7 @@ export function ChatPane({ tab, visible }: Props) {
   useEffect(() => {
     if (tab.tool !== "claude" || !visible) return;
     let cancelled = false;
+    const before = permissionsRef.current;
     void native
       .claudeState(tab.sessionId)
       .then((state) => {
@@ -192,7 +359,7 @@ export function ChatPane({ tab, visible }: Props) {
         setLive((current) => ({
           ...current,
           running: state.running,
-          permissions: state.pending,
+          permissions: current.permissions === before ? state.pending : current.permissions,
         }));
       })
       .catch(() => {
@@ -228,7 +395,9 @@ export function ChatPane({ tab, visible }: Props) {
           if (event.payload?.sessionId !== tab.sessionId) return;
           // The process is gone; whatever it managed to write is in the transcript now.
           setLive((current) =>
-            current.running ? { ...current, running: false } : current,
+            current.running || current.permissions.length > 0
+              ? { ...current, running: false, permissions: [] }
+              : current,
           );
           resync();
         }),
@@ -240,29 +409,33 @@ export function ChatPane({ tab, visible }: Props) {
         void native.claudeClose(tab.sessionId).catch(() => undefined);
       };
     }
-    keep(
-      listen<string>("chat://event", (event) => {
-        if (disposed) return;
-        setLive((current) => applyEvent(current, event.payload));
-      }),
-    );
-    keep(
-      listen<{ sessionId: string; state: string }>("chat://watch", (event) => {
-        if (disposed) return;
-        if (event.payload?.sessionId !== tab.sessionId) return;
-        // A stream that just (re)opened may have missed events while it was down.
-        if (event.payload.state === "connected") resync();
-      }),
-    );
-    void native.chatWatch(tab.sessionId).catch(() => {
-      // No service is a state the composer explains; the transcript is still readable.
+    const events = listen<string>("chat://event", (event) => {
+      if (disposed) return;
+      const payload = readChatEvent(event.payload, tab.sessionId);
+      if (payload === null) return;
+      if (payload.type.startsWith("form.")) refreshForms();
+      else setLive((current) => applyEvent(current, payload));
     });
+    const watch = listen<{ sessionId: string; state: string }>("chat://watch", (event) => {
+      if (disposed || event.payload?.sessionId !== tab.sessionId) return;
+      if (event.payload.state === "connected") {
+        resync();
+        refreshForms();
+      }
+    });
+    keep(events);
+    keep(watch);
+    void Promise.all([events, watch]).then(() => {
+      if (!disposed) return native.chatWatch(tab.sessionId);
+    }).catch(() => undefined);
     return () => {
       disposed = true;
+      formRead.current += 1;
+      window.clearTimeout(formRetry.current);
       for (const off of unlisten) off();
       void native.chatUnwatch(tab.sessionId).catch(() => undefined);
     };
-  }, [tab.tool, tab.sessionId, resync]);
+  }, [tab.tool, tab.sessionId, resync, refreshForms]);
 
   // A turn that has just ended: whatever it wrote is in the store now.
   useEffect(() => {
@@ -270,11 +443,58 @@ export function ChatPane({ tab, visible }: Props) {
     wasRunning.current = live.running;
   }, [live.running, resync]);
 
-  // Coming back to a pane that was hidden: events may have been missed while it was away.
+  /**
+   * The same turn, reported outward: the view switch refuses to open the terminal over a reply
+   * that is still being written. Only a change is reported - the reader's keystrokes do not
+   * depend on it, but every report is a tab patch.
+   */
+  const reportedRunning = useRef<boolean | null>(null);
+  const streamChangeRef = useRef(onStreamingChange);
+  streamChangeRef.current = onStreamingChange;
   useEffect(() => {
-    if (visible && !wasVisible.current) resync();
-    wasVisible.current = visible;
-  }, [visible, resync]);
+    if (reportedRunning.current === live.running) return;
+    reportedRunning.current = live.running;
+    streamChangeRef.current(live.running);
+  }, [live.running]);
+
+  /**
+   * The session's model and its background work, kept fresh while the pane is on screen.
+   *
+   * Polled rather than pushed: the store is the only place either is written, and a background
+   * shell finishing writes nothing this pane subscribes to. Four seconds is slower than the
+   * transcript's own stream and much faster than a reader noticing a stale row. Nothing is asked
+   * while the pane is hidden.
+   */
+  useEffect(() => {
+    if (!visible) return;
+    let cancelled = false;
+    const load = () => {
+      void native
+        .agentPanel(tab.tool, tab.sessionId)
+        .then((next) => {
+          if (!cancelled) setPanel(next);
+        })
+        .catch(() => {
+          // A store that cannot be read leaves the strip as it was; the transcript already says
+          // whatever it can say about the same session.
+        });
+    };
+    load();
+    const timer = window.setInterval(load, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [visible, tab.tool, tab.sessionId]);
+
+  // A turn that just ended may have started or finished work: ask once more, without waiting.
+  useEffect(() => {
+    if (live.running) return;
+    void native
+      .agentPanel(tab.tool, tab.sessionId)
+      .then(setPanel)
+      .catch(() => undefined);
+  }, [live.running, tab.tool, tab.sessionId]);
 
   /**
    * Send one message into the session.
@@ -284,6 +504,7 @@ export function ChatPane({ tab, visible }: Props) {
    */
   const send = useCallback(
     async (text: string, attachments: Attachment[]) => {
+      pinnedQuestionRef.current = null;
       if (tab.tool === "claude") {
         if (tab.cwd === undefined) throw new Error(t("chat.cwdUnknown"));
         await native.claudeSend(tab.sessionId, tab.cwd, text, attachments);
@@ -316,6 +537,14 @@ export function ChatPane({ tab, visible }: Props) {
     }
   }, [tab.tool, tab.sessionId]);
 
+  const replyClaude = useCallback(async (requestId: string, decision: "allow" | "deny", answers?: string[][]) => {
+    await native.claudePermissionReply(tab.sessionId, requestId, decision, answers);
+    setLive((current) => ({
+      ...current,
+      permissions: current.permissions.filter((item) => item.id !== requestId),
+    }));
+  }, [tab.sessionId]);
+
   const replyPermission = useCallback(
     async (
       requestId: string,
@@ -323,42 +552,60 @@ export function ChatPane({ tab, visible }: Props) {
     ) => {
       if (tab.tool === "claude") {
         if (decision !== "allow" && decision !== "deny") return;
-        // The allow has to hand the tool's own arguments back; the card is the last place they
-        // are still around.
-        const asked = live.permissions.find((item) => item.id === requestId);
-        await native.claudePermissionReply(
-          tab.sessionId,
-          requestId,
-          decision,
-          asked?.input ?? null,
-        );
-        // claude's stream has no "replied" line, so the card is taken down here.
-        setLive((current) => ({
-          ...current,
-          permissions: current.permissions.filter((item) => item.id !== requestId),
-        }));
+        await replyClaude(requestId, decision);
         return;
       }
       if (decision === "allow" || decision === "deny") return;
       await native.chatPermissionReply(tab.sessionId, requestId, decision);
     },
-    [live.permissions, tab.sessionId, tab.tool],
+    [replyClaude, tab.sessionId, tab.tool],
   );
+
+  const prompts = useMemo(() => tab.tool !== "claude" ? forms : live.permissions
+    .filter((request) => request.action === CLAUDE_QUESTION_TOOL)
+    .map((request) => ({ id: request.id, title: "", fields: claudeFields(request.input) })),
+  [forms, live.permissions, tab.tool]);
+
+  const replyQuestion = async (form: SessionForm, answer: QuestionAnswer | null) => {
+    const submittedAt = Date.now();
+    if (tab.tool === "claude") {
+      const answers = answer === null ? undefined : form.fields.map(({ key }) => {
+        const value = answer[key];
+        return Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
+      });
+      await replyClaude(form.id, answer === null ? "deny" : "allow", answers);
+    } else {
+      await native.chatFormReply(tab.sessionId, form.id, answer);
+      setForms((current) => current.filter(({ id }) => id !== form.id));
+      refreshForms();
+    }
+    if (answer !== null) {
+      const receipt = questionReceipt(form, answer, submittedAt);
+      setReceipts((current) => current.some(({ id }) => id === receipt.id) ? current : [...current, receipt]);
+    }
+  };
 
   const loadOlder = useCallback(() => {
     if (inFlight.current || !hasMore || nextCursor === null) return;
     const el = scrollRef.current;
     const first = virtualizer.getVirtualItems()[0];
+    // A folded run can grow when older blocks arrive, so anchor to a stable block.
+    let anchorId: string | null = null;
+    if (first) {
+      for (let index = first.index; index < items.length; index += 1) {
+        const item = items[index];
+        if (item?.kind === "block") {
+          anchorId = item.key;
+          break;
+        }
+      }
+    }
     anchor.current =
-      el && first
-        ? {
-            id: blocks[first.index]?.id ?? "",
-            within: Math.max(0, el.scrollTop - first.start),
-          }
+      !stick.current && el && first && anchorId !== null
+        ? { id: anchorId, within: Math.max(0, el.scrollTop - first.start) }
         : null;
     inFlight.current = true;
-    void native
-      .agentConversation(tab.tool, tab.sessionId, nextCursor, PAGE)
+    void readPage(nextCursor)
       .then((page) => {
         setLive((current) => ({
           ...current,
@@ -375,29 +622,54 @@ export function ChatPane({ tab, visible }: Props) {
       .finally(() => {
         inFlight.current = false;
       });
-  }, [blocks, hasMore, nextCursor, tab.tool, tab.sessionId, virtualizer]);
+  }, [hasMore, items, nextCursor, readPage, virtualizer]);
+
+  // A short page offers no scroll gesture to ask for the page above.
+  useEffect(() => {
+    if (!visible || reading || !hasMore || inFlight.current) return;
+    const el = scrollRef.current;
+    if (el === null) return;
+    if (el.scrollHeight <= el.clientHeight + LOAD_MORE_PX) loadOlder();
+  }, [visible, reading, hasMore, loadOlder]);
 
   const onScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    stick.current = shouldStickToBottom(
+    const stuck = shouldStickToBottom(
       el.scrollTop,
       el.scrollHeight,
       el.clientHeight,
     );
+    stick.current = stuck;
+    // Only when it changes: a scroll is one gesture, and re-rendering the whole pane on every
+    // frame of it would cost more than the button saves.
+    setAway((current) => (current === !stuck ? current : !stuck));
+    syncActiveQuestion();
     if (el.scrollTop < LOAD_MORE_PX) loadOlder();
-  }, [loadOlder]);
+  }, [loadOlder, syncActiveQuestion]);
+
+  /** Put the newest line back on screen, which is what the button under the transcript asks for. */
+  const toLatest = useCallback(() => {
+    pinnedQuestionRef.current = null;
+    stick.current = true;
+    setAway(false);
+    if (items.length > 0) {
+      virtualizer.scrollToIndex(items.length - 1, { align: "end" });
+    }
+    if (questions.length > 0) {
+      setActiveLine(questions.length - 1);
+    }
+  }, [items.length, questions.length, virtualizer]);
 
   useLayoutEffect(() => {
-    if (blocks.length === 0) return;
-    const last = blocks.length - 1;
+    if (items.length === 0) return;
+    const last = items.length - 1;
     if (!landed.current) {
       landed.current = true;
       virtualizer.scrollToIndex(last, { align: "end" });
-      // Heights are estimates until the blocks are drawn, so the first landing is repeated
-      // once they are: opening a session must show its newest line, not an estimate of it.
       const el = scrollRef.current;
       if (el) {
+        // Correct the first landing after the visible rows have been measured.
         requestAnimationFrame(() => {
           el.scrollTop = el.scrollHeight;
         });
@@ -407,7 +679,7 @@ export function ChatPane({ tab, visible }: Props) {
     const held = anchor.current;
     if (held) {
       anchor.current = null;
-      const index = blocks.findIndex((block) => block.id === held.id);
+      const index = items.findIndex((item) => item.key === held.id);
       if (index >= 0) {
         const offset = virtualizer.getOffsetForIndex(index, "start");
         if (offset) {
@@ -419,7 +691,7 @@ export function ChatPane({ tab, visible }: Props) {
       }
     }
     if (stick.current) virtualizer.scrollToIndex(last, { align: "end" });
-  }, [blocks, virtualizer]);
+  }, [items, virtualizer]);
 
   /**
    * Why a claude send is not offered, if it is not.
@@ -444,6 +716,7 @@ export function ChatPane({ tab, visible }: Props) {
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-1.5 text-xs text-muted-foreground">
         <span className="min-w-0 flex-1 truncate">{tab.title}</span>
+        <ChatViewToggle view={tab.view ?? "chat"} onToggle={onToggleView} />
         <button
           type="button"
           data-chat-density={density}
@@ -458,12 +731,16 @@ export function ChatPane({ tab, visible }: Props) {
           {t(`chat.density.${density}`)}
         </button>
       </div>
-      <div
-        ref={scrollRef}
-        onScroll={onScroll}
-        data-chat-transcript=""
-        className="min-h-0 flex-1 overflow-y-auto px-4 py-3"
-      >
+      <div className="relative min-h-0 flex-1">
+        <div
+          ref={scrollRef}
+          onScroll={onScroll}
+          data-chat-transcript=""
+          className={cn(
+            "verta-doc-scroll h-full overflow-y-auto py-3",
+            hasQuestions ? "pl-8 pr-4" : "px-4",
+          )}
+        >
         {/* One reading column, whatever the pane is wide: a transcript stretched across a wide
             window is a wall of text, and a bubble on the far right loses the turn it answers.
             The size is the editor's own (13px), not the browser's 16: this is a panel beside the
@@ -473,7 +750,8 @@ export function ChatPane({ tab, visible }: Props) {
           <p className="text-xs text-destructive">
             {t("chat.loadFailed", { error })}
           </p>
-        ) : blocks.length === 0 ? (
+        ) : null}
+        {blocks.length === 0 ? error ? null : (
           <p className="text-xs text-muted-foreground">
             {reading ? t("chat.opening") : t("chat.empty")}
           </p>
@@ -482,23 +760,42 @@ export function ChatPane({ tab, visible }: Props) {
             className="relative w-full"
             style={{ height: virtualizer.getTotalSize() }}
           >
-            {virtualizer.getVirtualItems().map((item) => {
-              const block = blocks[item.index];
-              if (!block) return null;
+            {virtualizer.getVirtualItems().map((entry) => {
+              const item = items[entry.index];
+              if (!item) return null;
               return (
                 <div
-                  key={item.key}
-                  data-index={item.index}
+                  key={entry.key}
+                  data-index={entry.index}
                   ref={virtualizer.measureElement}
                   className="absolute inset-x-0 top-0"
-                  style={{ transform: `translateY(${item.start}px)` }}
+                  style={{ transform: `translateY(${entry.start}px)` }}
                 >
-                  <BlockView
-                    source={{ tool: tab.tool, sessionId: tab.sessionId }}
-                    block={block}
-                    density={density}
-                    running={live.running}
-                  />
+                  {item.kind === "machinery" ? (
+                    <MachinerySummary
+                      tools={item.tools}
+                      thoughts={item.thoughts}
+                      open={openKeys.has(item.key)}
+                      onToggle={() => toggleRun(item.key)}
+                    >
+                      {item.blocks.map((block) => (
+                        <BlockView
+                          key={block.id}
+                          source={{ tool: tab.tool, sessionId: tab.sessionId }}
+                          block={block}
+                          density="collapsed"
+                          running={live.running}
+                        />
+                      ))}
+                    </MachinerySummary>
+                  ) : (
+                    <BlockView
+                      source={{ tool: tab.tool, sessionId: tab.sessionId }}
+                      block={item.block}
+                      density={density}
+                      running={live.running}
+                    />
+                  )}
                 </div>
               );
             })}
@@ -510,15 +807,52 @@ export function ChatPane({ tab, visible }: Props) {
           </p>
         ) : null}
         <PermissionCards
-          requests={live.permissions}
+          requests={live.permissions.filter((request) => tab.tool !== "claude" || request.action !== CLAUDE_QUESTION_TOOL)}
           answers={tab.tool === "claude" ? "two" : "three"}
           onReply={replyPermission}
         />
         </div>
+        </div>
+        {hasQuestions ? (
+          <QuestionRail
+            questions={questions}
+            activeLine={activeLine}
+            onJump={(question) => {
+              pinnedQuestionRef.current = question.key;
+              stick.current = false;
+              setAway(true);
+              const clickedLine = questions.findIndex(
+                (entry) => entry.key === question.key,
+              );
+              if (clickedLine >= 0) setActiveLine(clickedLine);
+              virtualizer.scrollToIndex(question.index, { align: "start" });
+            }}
+          />
+        ) : null}
+        {away ? (
+          <button
+            type="button"
+            data-chat-to-latest=""
+            title={t("chat.toLatest")}
+            aria-label={t("chat.toLatest")}
+            onClick={toLatest}
+            className="absolute bottom-3 left-1/2 z-10 grid size-7 -translate-x-1/2 place-items-center rounded-full border border-border/70 bg-card/90 text-muted-foreground shadow-sm hover:text-foreground"
+          >
+            <HugeiconsIcon icon={ArrowDown01Icon} size={14} strokeWidth={2} />
+          </button>
+        ) : null}
       </div>
+      {prompts.length > 0 ? (
+        <div className="verta-doc-scroll mx-auto grid max-h-[45%] w-full max-w-3xl shrink-0 gap-2 overflow-y-auto px-4 pt-2">
+          {prompts.map((form) => (
+            <QuestionCard key={form.id} form={form} onReply={(answer) => replyQuestion(form, answer)} />
+          ))}
+        </div>
+      ) : null}
       <Composer
         tool={tab.tool}
         sessionId={tab.sessionId}
+        panel={panel}
         onSend={claudeUnavailable === null ? send : undefined}
         onStop={live.running ? stop : undefined}
         unavailable={claudeUnavailable}

@@ -1,5 +1,6 @@
 import { cn } from "@/lib/utils";
 import { ChatStack } from "@/modules/chat";
+import { ChatViewToggle } from "@/modules/chat/components/ChatViewToggle";
 import { EditorStack, GitDiffStack } from "@/modules/editor";
 import { GitHistoryStack } from "@/modules/git-history";
 import { ProjectsView } from "@/modules/projects";
@@ -11,6 +12,7 @@ import { NotesStack } from "@/modules/notes";
 import { PreviewStack } from "@/modules/preview";
 import type { Tab, TabPatch } from "@/modules/tabs";
 import { TerminalStack } from "@/modules/terminal";
+import { usesTerminalLayer } from "@/modules/terminal/lib/liveTerminals";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import { useT } from "@/modules/i18n";
 import {
@@ -57,6 +59,10 @@ type Props = {
   onProjectsSubChange: (sub: ProjectsSub) => void;
   /** Patch a notes tab (its selected note, its dirty flag, its folder). */
   onNotesUpdate: (id: number, patch: TabPatch) => void;
+  /** Switch a chat tab between its transcript and its own terminal. */
+  onToggleChatView: (tabId: number) => void;
+  /** A chat pane reports whether a reply is streaming, so the switch can refuse while it is. */
+  onChatStreaming: (tabId: number, streaming: boolean) => void;
   /** The session-start transition, drawn over the terminal layer only (see
    * `SessionOpeningOverlay`). */
   sessionOpening: boolean;
@@ -125,13 +131,15 @@ export function WorkspaceSurface({
   onNewProjectSession,
   onProjectsSubChange,
   onNotesUpdate,
+  onToggleChatView,
+  onChatStreaming,
   sessionOpening,
   sessionOpeningTool,
   sessionOpeningLeaves,
 }: Props) {
   const t = useT();
   const kind = activeTab?.kind;
-  const isTerminalTab = kind === "terminal";
+  const isTerminalTab = usesTerminalLayer(activeTab);
   const isEditorTab = kind === "editor";
   const isPreviewTab = kind === "preview";
   const isMarkdownTab = kind === "markdown";
@@ -139,7 +147,12 @@ export function WorkspaceSurface({
   const isGitHistoryTab = kind === "git-history";
   const isProjectsTab = kind === "projects";
   const isNotesTab = kind === "notes";
-  const isChatTab = kind === "chat";
+  /**
+   * Whether the transcript is the surface on screen. A chat tab in its terminal view shows the
+   * shell instead, and drawing the transcript over it would cover the pane the reader asked for.
+   */
+  const isChatTab =
+    kind === "chat" && (activeTab?.kind !== "chat" || activeTab.view !== "terminal");
   const transitionVariant = usePreferencesStore((s) => s.sessionTransition);
   /**
    * Whether the transition is covering the pane right now. Only then are the panes hidden:
@@ -237,6 +250,16 @@ export function WorkspaceSurface({
           onFocusLeaf={onFocusLeaf}
         />
         <SessionOpeningOverlay open={sessionOpening} tool={sessionOpeningTool} />
+        {/* The way back. The chat pane's own toggle is inside the surface this one replaced,
+            so without this the terminal view would be a one-way door. */}
+        {activeTab?.kind === "chat" && activeTab.view === "terminal" ? (
+          <div className="absolute right-2 top-2 z-10">
+            <ChatViewToggle
+              view="terminal"
+              onToggle={() => onToggleChatView(activeTab.id)}
+            />
+          </div>
+        ) : null}
       </div>
       <div
         className={cn(LAYER, !isEditorTab && "invisible pointer-events-none")}
@@ -282,7 +305,12 @@ export function WorkspaceSurface({
         className={cn(LAYER, !isChatTab && "invisible pointer-events-none")}
         aria-hidden={!isChatTab}
       >
-        <ChatStack tabs={tabs} activeId={activeId} />
+        <ChatStack
+          tabs={tabs}
+          activeId={activeId}
+          onToggleView={onToggleChatView}
+          onStreamingChange={onChatStreaming}
+        />
       </div>
       <div
         className={cn(

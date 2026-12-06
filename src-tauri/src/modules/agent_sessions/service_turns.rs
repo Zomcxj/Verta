@@ -99,10 +99,29 @@ fn loopback_base(raw: &str) -> Option<String> {
         host
     };
     let address: std::net::IpAddr = host.trim_matches(['[', ']']).parse().ok()?;
+    // A wildcard bind is this machine's own loopback, and opencode 2.4.5 writes it verbatim:
+    // `service.json` says `http://0.0.0.0:49374`, which is not a connectable address and is not
+    // `is_loopback` either, so every read of that file used to answer "the service is not running"
+    // while the service was running. Anything else that is not loopback is still refused: this
+    // password opens one service on one machine.
+    let address = if address.is_unspecified() {
+        match address {
+            std::net::IpAddr::V4(_) => std::net::IpAddr::from([127, 0, 0, 1]),
+            std::net::IpAddr::V6(_) => std::net::IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]),
+        }
+    } else {
+        address
+    };
     if !address.is_loopback() {
         return None;
     }
-    Some(format!("http://{host}:{port}"))
+    // Formatted from the address that survived the check, not from the text in the file: the
+    // wildcard above has to become the loopback address it stands for, or the caller would be
+    // handed a URL it cannot connect to.
+    Some(match address {
+        std::net::IpAddr::V4(ip) => format!("http://{ip}:{port}"),
+        std::net::IpAddr::V6(ip) => format!("http://[{ip}]:{port}"),
+    })
 }
 
 /// Where a tool keeps the record of how to reach its service.
@@ -197,6 +216,22 @@ mod tests {
         let endpoint = endpoint_from_json(REAL).expect("an endpoint");
         assert_eq!(endpoint.url, "http://127.0.0.1:42000");
         assert_eq!(endpoint.password, "synthetic-password");
+    }
+
+    #[test]
+    fn a_wildcard_bind_is_read_as_this_machine_s_loopback() {
+        // Measured on opencode 2.4.5: it binds the wildcard address and writes it into
+        // `service.json` verbatim. `0.0.0.0` is neither connectable nor `is_loopback`, so every
+        // read of that file answered "the service is not running" while the service was running -
+        // which is why the pane's model and effort controls came up empty.
+        for (url, expected) in [
+            ("http://0.0.0.0:42000", "http://127.0.0.1:42000"),
+            ("http://[::]:42000", "http://[::1]:42000"),
+        ] {
+            let text = serde_json::json!({ "url": url, "password": "synthetic-password" });
+            let endpoint = endpoint_from_json(&text.to_string()).expect(url);
+            assert_eq!(endpoint.url, expected);
+        }
     }
 
     #[test]

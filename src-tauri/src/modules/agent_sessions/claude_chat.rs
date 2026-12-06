@@ -25,6 +25,7 @@ use super::chat_service::PermissionRequest;
 /// The program the pane drives. Resolved through `PATH` (`which` honours `PATHEXT` on Windows, so
 /// this finds npm's `claude.cmd`).
 const CLAUDE_PROGRAM: &str = "claude";
+const QUESTION_TOOL: &str = "AskUserQuestion";
 
 /// What the pane needs to know before it offers a send button.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -71,6 +72,11 @@ pub struct ClaudeDefaults {
     pub models: Vec<String>,
     /// The effort levels the CLI accepts.
     pub efforts: Vec<String>,
+    /// The context window the settings pin (`CLAUDE_CODE_MAX_CONTEXT_TOKENS`), when they do.
+    ///
+    /// It lives in the settings' `env` block, which is where this machine's proxy declares 500000;
+    /// without it the pane would have a used figure and no window to read it against.
+    pub context_window: Option<u64>,
 }
 
 /// Read `~/.claude/settings.json` for the model and effort that are already in force.
@@ -123,6 +129,22 @@ fn read_defaults(config_dir: &Path) -> ClaudeDefaults {
             }
         }
     }
+    // No top-level `model`: this machine's settings name it in `env` (a proxy setup), and the
+    // picker's first option is the next-best statement of what the CLI will run with.
+    if defaults.model.is_none() {
+        defaults.model = settings
+            .get("env")
+            .and_then(|env| env.get("ANTHROPIC_MODEL"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| defaults.models.first().cloned());
+    }
+    defaults.context_window = settings
+        .get("env")
+        .and_then(|env| env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"))
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0);
 
     // The effort the settings name for the model in force, matched without regard to case.
     if let Some(model) = defaults.model.as_deref() {
@@ -158,6 +180,8 @@ pub(crate) fn claude_args(session_id: &str, options: &ClaudeOptions) -> Vec<Stri
         "--include-partial-messages",
         "--permission-prompts",
         "host",
+        "--permission-prompt-tool",
+        "stdio",
     ]
     .iter()
     .map(|arg| (*arg).to_string())
@@ -276,6 +300,29 @@ pub(crate) fn control_response(
         },
     })
     .to_string()
+}
+
+fn answered_question_input(mut input: Value, answers: Vec<Vec<String>>) -> Result<Value, String> {
+    let questions = input["questions"]
+        .as_array()
+        .filter(|questions| !questions.is_empty() && questions.len() == answers.len())
+        .ok_or("answer every Claude question")?;
+    let mut selected = serde_json::Map::new();
+    for (question, answer) in questions.iter().zip(answers) {
+        let title = question["question"]
+            .as_str()
+            .filter(|title| !title.trim().is_empty() && !selected.contains_key(*title))
+            .ok_or("invalid Claude question text")?;
+        if answer.is_empty()
+            || answer.iter().any(|value| value.trim().is_empty())
+            || (question["multiSelect"].as_bool() != Some(true) && answer.len() != 1)
+        {
+            return Err("invalid answer for a Claude question".to_string());
+        }
+        selected.insert(title.to_string(), Value::String(answer.join(", ")));
+    }
+    input["answers"] = Value::Object(selected);
+    Ok(input)
 }
 
 /// A `can_use_tool` request as the pane shows it: the tool, and the strings it would work with.
@@ -425,7 +472,8 @@ fn spawn(
     session_id: &str,
     cwd: &str,
     options: &ClaudeOptions,
-) -> Result<(Child, ChildStdin), String> {
+    registry: &mut HashMap<String, Session>,
+) -> Result<(), String> {
     let program = claude_program().ok_or_else(|| {
         "claude is not installed on this machine (no `claude` on PATH)".to_string()
     })?;
@@ -462,6 +510,13 @@ fn spawn(
         .ok_or("claude started without a stdout")?;
 
     let watched = session_id.to_string();
+    let pid = child.id();
+    registry.insert(watched.clone(), Session {
+        child,
+        stdin,
+        options: options.clone(),
+        pending: Vec::new(),
+    });
     let handle = app.clone();
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
@@ -470,7 +525,11 @@ fn spawn(
             if line.trim().is_empty() {
                 continue;
             }
-            remember_pending(&watched, &line);
+            let mut registry = sessions().lock().expect("claude sessions");
+            let Some(session) = registry.get_mut(&watched).filter(|session| session.child.id() == pid) else {
+                break;
+            };
+            remember_pending(&mut session.pending, &line);
             let _ = handle.emit(
                 "claude://event",
                 serde_json::json!({ "sessionId": watched, "line": line }),
@@ -479,6 +538,9 @@ fn spawn(
         // The process is gone (finished, stopped, or crashed). Whatever it was waiting on is
         // moot, and the entry must not outlive it.
         let mut registry = sessions().lock().expect("claude sessions");
+        if registry.get(&watched).is_some_and(|session| session.child.id() != pid) {
+            return;
+        }
         if let Some(mut session) = registry.remove(&watched) {
             let _ = session.child.try_wait();
         }
@@ -487,30 +549,31 @@ fn spawn(
             serde_json::json!({ "sessionId": watched }),
         );
     });
-    Ok((child, stdin))
+    Ok(())
 }
 
 /// Record a tool request in the registry, so `claude_state` can report it.
-fn remember_pending(session_id: &str, line: &str) {
+fn remember_pending(pending: &mut Vec<PermissionRequest>, line: &str) {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return;
     };
-    if value.get("type").and_then(Value::as_str) != Some("control_request") {
+    let kind = value["type"].as_str().unwrap_or_default();
+    if !matches!(kind, "control_request" | "control_cancel_request" | "result") {
         return;
     }
-    let Some(request) = value.get("request") else {
-        return;
-    };
-    if request.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
+    if kind == "result" {
+        pending.clear();
         return;
     }
-    let Some(request_id) = value.get("request_id").and_then(Value::as_str) else {
+    let Some(request_id) = value["request_id"].as_str() else {
         return;
     };
-    let pending = permission_request(request_id, request);
-    let mut registry = sessions().lock().expect("claude sessions");
-    if let Some(session) = registry.get_mut(session_id) {
-        session.pending.push(pending);
+    if kind == "control_cancel_request" {
+        pending.retain(|item| item.id != request_id);
+    } else if value["request"]["subtype"].as_str() == Some("can_use_tool")
+        && !pending.iter().any(|item| item.id == request_id)
+    {
+        pending.push(permission_request(request_id, &value["request"]));
     }
 }
 
@@ -519,12 +582,14 @@ fn write_line(session_id: &str, line: &str) -> Result<(), String> {
     let session = registry
         .get_mut(session_id)
         .ok_or("claude is not running for this session")?;
-    session
-        .stdin
+    write_stream_line(&mut session.stdin, line)
+}
+
+fn write_stream_line(stdin: &mut ChildStdin, line: &str) -> Result<(), String> {
+    stdin
         .write_all(format!("{line}\n").as_bytes())
         .map_err(|error| format!("cannot write to claude: {error}"))?;
-    session
-        .stdin
+    stdin
         .flush()
         .map_err(|error| format!("cannot write to claude: {error}"))
 }
@@ -543,30 +608,17 @@ pub async fn claude_send(
 ) -> Result<(), String> {
     // Built before the process is started: an unreadable attachment must not leave a child behind.
     let line = user_line_with(&text, &attachments.unwrap_or_default())?;
-    let started = sessions().lock().expect("claude sessions").contains_key(&session_id);
+    let options = options_of(&session_id);
+    let mut registry = sessions().lock().expect("claude sessions");
     // Only a *foreign* process is a reason to refuse. Our own process is working on the same
     // session by definition, and claude's registry lists it as busy while a turn runs - so asking
     // there unconditionally would make "send another message mid-turn" impossible.
-    if !started {
+    if !registry.contains_key(&session_id) {
         refuse_if_busy(busy_now().as_deref(), &session_id)?;
+        spawn(&app, &session_id, &cwd, &options, &mut registry)?;
     }
-    if !started {
-        let options = options_of(&session_id);
-        let (child, stdin) = spawn(&app, &session_id, &cwd, &options)?;
-        sessions()
-            .lock()
-            .expect("claude sessions")
-            .insert(
-                session_id.clone(),
-                Session {
-                    child,
-                    stdin,
-                    options,
-                    pending: Vec::new(),
-                },
-            );
-    }
-    write_line(&session_id, &line)
+    let session = registry.get_mut(&session_id).ok_or("claude is not running for this session")?;
+    write_stream_line(&mut session.stdin, &line)
 }
 
 #[tauri::command]
@@ -590,24 +642,31 @@ pub async fn claude_permission_reply(
     session_id: String,
     request_id: String,
     decision: String,
-    input: Option<Value>,
+    answers: Option<Vec<Vec<String>>>,
 ) -> Result<(), String> {
     let allow = match decision.as_str() {
         "allow" => true,
         "deny" => false,
         other => return Err(format!("unknown claude permission decision: {other}")),
     };
-    {
-        let mut registry = sessions().lock().expect("claude sessions");
-        let session = registry
-            .get_mut(&session_id)
-            .ok_or("claude is not running for this session")?;
-        session.pending.retain(|request| request.id != request_id);
-    }
-    write_line(
-        &session_id,
-        &control_response(&request_id, allow, input),
-    )
+    let mut registry = sessions().lock().expect("claude sessions");
+    let session = registry
+        .get_mut(&session_id)
+        .ok_or("claude is not running for this session")?;
+    let index = session.pending.iter().position(|request| request.id == request_id)
+        .ok_or("the Claude request is no longer pending")?;
+    let request = &session.pending[index];
+    let input = match (allow, request.action.as_str(), answers) {
+        (true, QUESTION_TOOL, Some(answers)) => {
+            Some(answered_question_input(request.input.clone().unwrap_or(Value::Null), answers)?)
+        }
+        (true, QUESTION_TOOL, None) => return Err("the Claude question needs an answer".into()),
+        (_, _, Some(_)) => return Err("this Claude request does not accept answers".into()),
+        _ => request.input.clone(),
+    };
+    write_stream_line(&mut session.stdin, &control_response(&request_id, allow, input))?;
+    session.pending.remove(index);
+    Ok(())
 }
 
 #[tauri::command]
@@ -796,6 +855,29 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_settings_file_names_its_model_and_window_in_env() {
+        // This machine's file has no top-level `model`: the name lives in `env`, and the context
+        // window is pinned there too. Without the fallback the pane offered an empty picker.
+        let dir = std::env::temp_dir().join("verta-claude-defaults-env");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let body = serde_json::json!({
+            "env": {
+                "ANTHROPIC_MODEL": "deepseek-v4.1-flash",
+                "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "500000"
+            },
+            "modelPicker": { "options": [
+                { "label": "g", "model": "glm-5.3-flash" },
+                { "label": "d", "model": "deepseek-v4.1-flash" },
+            ]},
+        });
+        std::fs::write(dir.join("settings.json"), body.to_string()).expect("write");
+
+        let defaults = read_defaults(&dir);
+        assert_eq!(defaults.model.as_deref(), Some("deepseek-v4.1-flash"));
+        assert_eq!(defaults.context_window, Some(500_000));
+    }
+
+    #[test]
     fn a_settings_file_this_build_cannot_read_is_not_an_error() {
         let dir = std::env::temp_dir().join("verta-claude-defaults-bad");
         std::fs::create_dir_all(&dir).expect("dir");
@@ -875,6 +957,31 @@ mod tests {
         assert_eq!(shown.action, "WebFetch");
         assert!(shown.resources.is_empty());
         assert!(shown.message.is_none());
+    }
+
+    #[test]
+    fn question_answers_keep_the_original_input_and_use_the_exact_question_text() {
+        let input = serde_json::json!({
+            "questions": [
+                { "question": "Which format?", "options": [{ "label": "Brief" }] },
+                { "question": "Which parts?", "multiSelect": true }
+            ],
+            "metadata": { "source": "test" }
+        });
+        let answers = vec![vec!["Brief".into()], vec!["Intro".into(), "Appendix".into()]];
+        let updated = answered_question_input(input.clone(), answers).expect("valid answers");
+        assert_eq!(updated["questions"], input["questions"]);
+        assert_eq!(updated["metadata"], input["metadata"]);
+        assert_eq!(updated["answers"]["Which format?"], "Brief");
+        assert_eq!(updated["answers"]["Which parts?"], "Intro, Appendix");
+
+        for invalid in [
+            vec![vec!["Brief".into()]],
+            vec![vec!["A".into(), "B".into()], vec!["Appendix".into()]],
+            vec![vec!["Brief".into()], vec![" ".into()]],
+        ] {
+            assert!(answered_question_input(input.clone(), invalid).is_err());
+        }
     }
 
     #[test]

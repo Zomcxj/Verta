@@ -65,6 +65,14 @@ The full index is [docs/README.md](docs/README.md); the documents themselves are
 The system is two processes with a narrow waist: Rust owns every OS resource, the webview owns every
 pixel, and the only thing between them is `invoke()`.
 
+The chat transcript and its question rail use the same paged history. Opening a pane reads enough
+history for five question markers. Earlier pages load on demand or when needed to fill the viewport.
+History images are read on click. Pending OpenCode forms and Claude Code questions appear above the
+composer and are answered through the local agent that issued them. Confirmed answers appear in the
+open pane's transcript and survive a history refresh.
+The composer lists stashed drafts beside background tasks. Sending a stashed draft leaves the
+current composer text and attachments in place.
+
 - [docs/architecture.md](docs/architecture.md) - the two-process model, the command surface per
   module, PTY shell integration, the frontend layout and the module map, and the known gotchas.
 - [docs/terminal-rendering.md](docs/terminal-rendering.md) - the terminal: the model, the renderers,

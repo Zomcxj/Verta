@@ -1,4 +1,8 @@
-import type { Tab } from "@/modules/tabs/lib/useTabs";
+import {
+  isPaneBearingTab,
+  type PaneBearingTab,
+  type Tab,
+} from "@/modules/tabs/lib/useTabs";
 import { hasLeaf } from "@/modules/terminal/lib/panes";
 
 export type ControlContext = {
@@ -23,9 +27,10 @@ export function resolveControlContext(
 ): ControlContext {
   if (callerPaneId != null) {
     const callerTab = tabs.find(
-      (tab) => tab.kind === "terminal" && hasLeaf(tab.paneTree, callerPaneId),
+      (tab): tab is PaneBearingTab =>
+        isPaneBearingTab(tab) && hasLeaf(tab.paneTree, callerPaneId),
     );
-    if (callerTab?.kind === "terminal") {
+    if (callerTab !== undefined) {
       return {
         window_id: "main",
         space_id: DEFAULT_SPACE_ID,
@@ -37,11 +42,19 @@ export function resolveControlContext(
   }
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId);
+  const activePane =
+    activeTab !== undefined && isPaneBearingTab(activeTab) ? activeTab : null;
   return {
     window_id: "main",
     space_id: DEFAULT_SPACE_ID,
     tab_id: activeTab?.id ?? null,
-    pane_id: activeTab?.kind === "terminal" ? activeTab.activeLeafId : null,
+    // A chat tab in its terminal view answers about its pane; in its transcript view it has none on
+    // screen, so the caller gets no pane rather than one it cannot see.
+    pane_id:
+      activePane !== null &&
+      (activePane.kind === "terminal" || activePane.view === "terminal")
+        ? activePane.activeLeafId
+        : null,
     source: "active",
   };
 }

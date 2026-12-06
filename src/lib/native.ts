@@ -945,7 +945,7 @@ export type ConversationBlock = {
   id: string;
   /** `user` / `assistant` / `tool`. */
   role: string;
-  kind: "text" | "reasoning" | "tool" | "file" | "patch" | "unknown";
+  kind: "text" | "reasoning" | "tool" | "file" | "patch" | "question-answer" | "unknown";
   atMs: number;
   /** Markdown for `text`, the thinking for `reasoning`, `name (mime)` for `file`, the file
    * names for `patch`. */
@@ -976,6 +976,27 @@ export type PermissionRequest = {
   input: unknown;
 };
 
+export type QuestionOption = { value: string; label: string; description?: string };
+export type QuestionValue = string | string[] | number | boolean;
+export type QuestionAnswer = Record<string, QuestionValue>;
+
+export type QuestionField = {
+  key: string;
+  title?: string;
+  description?: string;
+  required?: boolean;
+  hidden?: boolean;
+  when?: { key: string; op: "eq" | "neq"; value: string | number | boolean }[];
+} & (
+  | { type: "string"; options?: QuestionOption[]; custom?: boolean; default?: string; placeholder?: string }
+  | { type: "multiselect"; options: QuestionOption[]; custom?: boolean; default?: string[]; minItems?: number; maxItems?: number }
+  | { type: "boolean"; default?: boolean }
+  | { type: "number" | "integer"; default?: number; minimum?: number; maximum?: number }
+  | { type: "external" }
+);
+
+export type SessionForm = { id: string; title: string; fields: QuestionField[] };
+
 /**
  * A file the reader attached to a message.
  *
@@ -998,6 +1019,33 @@ export type ContextUsage = {
   /** The model's window, when the catalogue says; absent means unknown, not zero. */
   window: number | null;
   model: string | null;
+};
+
+/** One unit of work a session started and has not finished. */
+export type PanelJob = {
+  id: string;
+  /** "shell" | "agent" | whatever else the store calls it. */
+  kind: string;
+  /** The command line for a shell, the child session's title for a subagent. */
+  title: string;
+  status: string;
+  sinceMs: number;
+  /** The child session a subagent runs as, when the store names one. */
+  childSessionId: string | null;
+};
+
+/**
+ * What a session is running beside its conversation.
+ *
+ * A background shell and a subagent both outlive the message that started them, so the transcript
+ * cannot show them: its last block already says `completed`. This is where they stay visible.
+ */
+export type SessionPanel = {
+  model: string | null;
+  provider: string | null;
+  /** How much thinking the model is asked for; opencode calls it `variant`. */
+  effort: string | null;
+  jobs: PanelJob[];
 };
 
 /** One model opencode offers in a directory, with the variants it accepts. */
@@ -1104,11 +1152,19 @@ export const native = {
       attachments: attachments ?? null,
     }),
   /** How much of the model's context this session is using, and how much there is. */
-  chatContext: (sessionId: string) =>
-    invoke<ContextUsage>("chat_context", { sessionId }),
+  chatContext: (sessionId: string, tool?: "opencode" | "claude") =>
+    invoke<ContextUsage>("chat_context", { sessionId, tool }),
   /** The directory an opencode session lives in, from the service. */
   chatDirectory: (sessionId: string) =>
     invoke<string | null>("chat_directory", { sessionId }),
+  /**
+   * The model a session is set to, and what it left running.
+   *
+   * Read from the tool's own store rather than from its service, so a pane opened on a stopped
+   * service still says both.
+   */
+  agentPanel: (tool: string, sessionId: string) =>
+    invoke<SessionPanel>("agent_panel", { tool, sessionId }),
   /** The models opencode offers in one directory. */
   chatModels: (directory: string | null) =>
     invoke<OpencodeModel[]>("chat_models", { directory }),
@@ -1134,6 +1190,9 @@ export const native = {
     requestId: string,
     decision: "once" | "always" | "reject",
   ) => invoke<void>("chat_permission_reply", { sessionId, requestId, decision }),
+  chatForms: (sessionId: string) => invoke<SessionForm[]>("chat_forms", { sessionId }),
+  chatFormReply: (sessionId: string, formId: string, answer: QuestionAnswer | null) =>
+    invoke<void>("chat_form_reply", { sessionId, formId, answer }),
   /**
    * Follow one session's events. Payloads arrive as the `chat://event` Tauri event and the
    * connection state as `chat://watch`; one subscription per session.
@@ -1165,13 +1224,13 @@ export const native = {
     sessionId: string,
     requestId: string,
     decision: "allow" | "deny",
-    input?: unknown,
+    answers?: string[][],
   ) =>
     invoke<void>("claude_permission_reply", {
       sessionId,
       requestId,
       decision,
-      input: input ?? null,
+      answers: answers ?? null,
     }),
   /** The pane is gone: kill its process. */
   claudeClose: (sessionId: string) =>

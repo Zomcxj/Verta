@@ -1,4 +1,5 @@
 import { leafIds } from "@/modules/terminal";
+import { isPaneBearingTab } from "@/modules/tabs";
 import type { Tab } from "@/modules/tabs";
 
 /**
@@ -9,6 +10,9 @@ import type { Tab } from "@/modules/tabs";
  * spinning over whatever terminal was on screen by then, until a blind fallback timer ran
  * out, so this is looked up rather than assumed. A leaf lives in exactly one tab, which is
  * what ties the two together; every pane of that tab shares the same layer.
+ *
+ * A chat tab counts only while its terminal view is the surface on screen: the layer belongs to
+ * the terminal, and drawn over the transcript it would cover the wrong thing.
  */
 export function sessionOpeningVisible(
   tabs: Tab[],
@@ -19,7 +23,8 @@ export function sessionOpeningVisible(
   return tabs.some(
     (tab) =>
       tab.id === activeId &&
-      tab.kind === "terminal" &&
+      isPaneBearingTab(tab) &&
+      (tab.kind === "terminal" || tab.view === "terminal") &&
       leafIds(tab.paneTree).includes(leafId),
   );
 }
@@ -39,7 +44,7 @@ export function sessionOpeningAlive(
 ): boolean {
   if (leafId === null) return false;
   return tabs.some(
-    (tab) => tab.kind === "terminal" && leafIds(tab.paneTree).includes(leafId),
+    (tab) => isPaneBearingTab(tab) && leafIds(tab.paneTree).includes(leafId),
   );
 }
 /**
@@ -95,18 +100,17 @@ export function sessionOpeningFor(
 /**
  * Which start the layer should be drawn for, given the tab on screen.
  *
- * There is one layer, because there is one tab on screen; this picks the start that belongs to it.
+ * There is one layer, because there is one tab on screen; this picks the start that belongs to it,
+ * by the same rule as `sessionOpeningVisible` rather than by a second copy of it.
  */
 export function sessionOpeningOnScreen(
   starts: readonly SessionOpeningStart[],
   tabs: Tab[],
   activeId: number,
 ): SessionOpeningStart | null {
-  const active = tabs.find(
-    (tab): tab is Tab & { kind: "terminal" } =>
-      tab.id === activeId && tab.kind === "terminal",
+  return (
+    starts.find((start) =>
+      sessionOpeningVisible(tabs, activeId, start.leafId),
+    ) ?? null
   );
-  if (active === undefined) return null;
-  const leaves = leafIds(active.paneTree);
-  return starts.find((start) => leaves.includes(start.leafId)) ?? null;
 }

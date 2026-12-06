@@ -10,6 +10,7 @@ pub mod conversation;
 mod delete;
 mod dsh;
 mod opencode;
+pub mod panel;
 mod pi;
 mod workbuddy;
 mod zcode;

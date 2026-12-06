@@ -20,8 +20,11 @@ export {
   type ProjectsTab,
   type NotesTab,
   type ChatTab,
+  type ChatView,
+  type PaneBearingTab,
   type GitCommitFileDiffTab,
 } from "./lib/useTabs";
+export { isPaneBearingTab } from "./lib/useTabs";
 export { useTabRestore, useTabPersistence } from "./lib/useTabRestore";
 export { useWorkspaceCwd } from "./lib/useWorkspaceCwd";
 export { useWindowTitle } from "./lib/useWindowTitle";

@@ -15,7 +15,7 @@ describe("shortTokens", () => {
 describe("contextLabel", () => {
   it("says used, window and how full, in that order", () => {
     expect(contextLabel({ used: 299_855, window: 500_000, model: "m" })).toBe(
-      "300K / 500K · 59%",
+      "300K/500K 59%",
     );
   });
 

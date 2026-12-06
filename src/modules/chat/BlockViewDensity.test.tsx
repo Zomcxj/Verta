@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToString } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { ConversationBlock } from "@/lib/native";
-import { BlockView } from "./BlockView";
+import { BlockView, MachinerySummary } from "./BlockView";
 import { nextDensity } from "./lib/density";
 
 const SOURCE = { tool: "opencode", sessionId: "ses_1" };
@@ -92,6 +92,33 @@ describe("BlockView density", () => {
       ),
     ).toContain('data-chat-light="running"');
     expect(html(live)).toContain('data-chat-light="done"');
+  });
+
+  it("opens only the run whose summary was clicked", () => {
+    // The folded line is about one run: it draws that run's calls, and nothing about the mode.
+    const summary = (open: boolean) =>
+      renderToString(
+        createElement(
+          MachinerySummary,
+          { tools: [{ name: "edit", count: 2 }], thoughts: 1, open, onToggle: () => {} },
+          createElement(BlockView, { source: SOURCE, block: call, density: "collapsed" }),
+        ),
+      );
+    expect(summary(false)).toContain("edits");
+    // A tool whose name takes `es` takes it: the line is English, not `Bashs`.
+    const bashes = renderToString(
+      createElement(MachinerySummary, {
+        tools: [{ name: "Bash", count: 2 }],
+        thoughts: 0,
+        open: false,
+        onToggle: () => {},
+      }),
+    );
+    expect(bashes).toContain("Bashes");
+    expect(summary(false)).not.toContain("data-chat-disclosure");
+    // Opened, the run's own calls come back as one grey line each - still folded, so a reader who
+    // wanted the lines is not handed every argument as well.
+    expect(summary(true)).toContain("data-chat-disclosure");
   });
 
   it("cycles folded, hidden, open and back", () => {

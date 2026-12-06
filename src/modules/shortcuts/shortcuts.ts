@@ -37,6 +37,7 @@ export type ShortcutId =
   | "view.zoomOut"
   | "view.zoomReset"
   | "view.zenMode"
+  | "chat.toggleView"
   | "settings.open"
   | "screenshot.capture"
   | "sidebar.toggle"
@@ -309,6 +310,14 @@ export const SHORTCUTS: Shortcut[] = [
     label: "shortcut.zenMode",
     group: "View",
     defaultBindings: [{ [MOD_PROP]: true, shift: true, key: "'" }],
+  },
+  {
+    id: "chat.toggleView",
+    label: "shortcut.chatToggleView",
+    group: "View",
+    // `Mod+\` on the physical Backslash key: the same key that switches a terminal's view in
+    // editors, and unclaimed here.
+    defaultBindings: [{ [MOD_PROP]: true, key: "\\" }],
   },
   // Editor undo/redo: App.tsx registers handlers and useGlobalShortcuts
   // preventDefaults on match. Keep Mod+Y and add macOS Mod+Shift+Z (#941).

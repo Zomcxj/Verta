@@ -15,9 +15,11 @@
 //! rows (4,669 messages). No message uses both, and both are read.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::BufRead;
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -511,7 +513,7 @@ fn tool_output(state: &Value) -> Option<String> {
 fn file_label(file: &Value) -> String {
     match (
         file.get("name").or_else(|| file.get("filename")).and_then(Value::as_str),
-        file.get("mime").and_then(Value::as_str),
+        file["mime"].as_str().or_else(|| image_uri(file).map(|(_, mime)| mime)),
     ) {
         (Some(name), Some(mime)) => format!("{name} ({mime})"),
         (Some(name), None) => name.to_string(),
@@ -525,20 +527,39 @@ fn file_label(file: &Value) -> String {
 /// The payload is a data URL of unbounded size, so a page never carries it: the pane draws the
 /// name and asks for the bytes only when the reader clicks. `None` means the payload is not
 /// something an `<img>` can take.
-pub(crate) fn image_url_of(file: &Value) -> Option<String> {
-    let url = file.get("url").and_then(Value::as_str)?;
-    let mime = file
-        .get("mime")
-        .and_then(Value::as_str)
-        .unwrap_or("image/png");
-    if !mime.starts_with("image/") {
+fn image_url_of(file: &Value) -> Option<String> {
+    let mime = file["mime"].as_str();
+    if mime.is_some_and(|mime| !image_mime(mime)) {
         return None;
     }
-    // Already a data URL on this machine; a plain path would need a scheme the webview can load.
-    if url.starts_with("data:") {
+    if let Some((url, _)) = image_uri(file) {
         return Some(url.to_string());
     }
+    image_data_url(mime?, file["data"].as_str()?)
+}
+
+fn image_uri(file: &Value) -> Option<(&str, &str)> {
+    for url in [file["url"].as_str(), file["uri"].as_str()].into_iter().flatten() {
+        if let Some((header, body)) = url.strip_prefix("data:").and_then(|url| url.split_once(',')) {
+            let mime = header.split(';').next().unwrap_or_default();
+            if image_mime(mime) && !body.is_empty() {
+                return Some((url, mime));
+            }
+        }
+    }
     None
+}
+
+fn image_mime(mime: &str) -> bool {
+    mime.strip_prefix("image/").is_some_and(|subtype| {
+        !subtype.is_empty() && subtype.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'-' | b'_')
+        })
+    })
+}
+
+fn image_data_url(mime: &str, data: &str) -> Option<String> {
+    (image_mime(mime) && !data.trim().is_empty()).then(|| format!("data:{mime};base64,{data}"))
 }
 
 /// The files a `patch` part names, as one line.
@@ -571,13 +592,12 @@ pub fn claude_page(
     cursor: Option<&str>,
     limit: u32,
 ) -> Result<ConversationPage, String> {
-    // claude's cursor is the timestamp of the oldest block on the page.
-    let before_ms = cursor.and_then(|text| text.parse::<i64>().ok());
     let path = claude_transcript(store_root, session_id)
         .ok_or_else(|| format!("no transcript for session {session_id}"))?;
-    let length = std::fs::metadata(&path)
+    let file_length = std::fs::metadata(&path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?
         .len();
+    let length = cursor.and_then(|text| text.parse::<u64>().ok()).unwrap_or(file_length).min(file_length);
     let mut window: u64 = 1 << 20;
     loop {
         let start = length.saturating_sub(window);
@@ -587,20 +607,23 @@ pub fn claude_page(
         file.seek(SeekFrom::Start(start))
             .map_err(|error| format!("cannot seek {}: {error}", path.display()))?;
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
+        file.take(length - start).read_to_end(&mut bytes)
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        let text = String::from_utf8_lossy(&bytes);
-        let mut lines: Vec<&str> = text.split('\n').filter(|line| !line.trim().is_empty()).collect();
-        if start > 0 && !lines.is_empty() {
-            // The first line of a window that does not start at byte 0 is a fragment.
-            lines.remove(0);
-        }
-        let blocks = claude_blocks(&lines, before_ms, limit);
+        let mut offset = start;
+        let lines: Vec<_> = bytes.split_inclusive(|byte| *byte == b'\n')
+            .map(|line| {
+                let position = offset;
+                offset += line.len() as u64;
+                (position, line)
+            })
+            .skip(usize::from(start > 0))
+            .collect();
+        let (blocks, position, has_older_blocks) = claude_blocks(&lines, limit);
         if blocks.len() as u32 >= limit || start == 0 {
-            let next_cursor = blocks.first().map(|block| block.at_ms.to_string());
+            let next_cursor = position.map(|position| position.to_string());
             return Ok(ConversationPage {
                 blocks,
-                has_more: start > 0,
+                has_more: has_older_blocks || start > 0,
                 next_cursor,
             });
         }
@@ -628,18 +651,19 @@ fn claude_transcript(store_root: &Path, session_id: &str) -> Option<std::path::P
     None
 }
 
-/// The content blocks in `lines`, oldest first, at most `limit` of them.
+/// The content blocks in `lines`, oldest first, and whether the window holds more.
 ///
 /// Lines are walked newest first because a tool's result arrives on a line of its own, after the
 /// call it answers; remembering the results on the way back lets each call be given its own.
 ///
-/// A line is taken whole: cutting one in half would lose the rest of it, since the next page asks
-/// for lines strictly older than the boundary.
-fn claude_blocks(lines: &[&str], before_ms: Option<i64>, limit: u32) -> Vec<Block> {
+fn claude_blocks(lines: &[(u64, &[u8])], limit: u32) -> (Vec<Block>, Option<u64>, bool) {
     let mut results: HashMap<String, (String, String)> = HashMap::new();
     let mut blocks: Vec<Block> = Vec::new();
-    for line in lines.iter().rev() {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
+    let mut has_older_blocks = false;
+    let mut oldest = None;
+    for &(position, line) in lines.iter().rev() {
+        let line = String::from_utf8_lossy(line);
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
         let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
@@ -667,8 +691,12 @@ fn claude_blocks(lines: &[&str], before_ms: Option<i64>, limit: u32) -> Vec<Bloc
         if kind != "user" && kind != "assistant" {
             continue;
         }
-        // A system-reminder is injected by the tool, not typed by the person reading this.
-        if value.get("isMeta").and_then(Value::as_bool) == Some(true) {
+        // Resumed background jobs emit user records with an origin instead of isMeta.
+        if value.get("isMeta").and_then(Value::as_bool) == Some(true)
+            || (kind == "user"
+                && value.pointer("/origin/kind").and_then(Value::as_str)
+                    == Some("task-notification"))
+        {
             continue;
         }
         let at_ms = value
@@ -676,34 +704,39 @@ fn claude_blocks(lines: &[&str], before_ms: Option<i64>, limit: u32) -> Vec<Bloc
             .and_then(Value::as_str)
             .and_then(super::stats::iso_ms)
             .unwrap_or(0);
-        if before_ms.is_some_and(|boundary| at_ms >= boundary) {
-            continue;
+        let id = claude_line_id(&value, &line);
+        let mut line_blocks = claude_line_blocks(&id, kind, at_ms, content, &results);
+        if !line_blocks.is_empty() {
+            if blocks.len() as u32 >= limit {
+                has_older_blocks = true;
+                break;
+            }
+            oldest = Some(position);
         }
-        let mut line_blocks = claude_line_blocks(&value, kind, at_ms, content, &results);
         line_blocks.reverse();
         blocks.extend(line_blocks);
-        if blocks.len() as u32 >= limit {
-            break;
-        }
     }
     blocks.reverse();
-    blocks
+    (blocks, oldest, has_older_blocks)
+}
+
+fn claude_line_id(value: &Value, line: &str) -> String {
+    if let Some(id) = value["uuid"].as_str().filter(|id| !id.is_empty()) {
+        return id.to_string();
+    }
+    // Older image records can lack both a UUID and a timestamp.
+    let mut hash = DefaultHasher::new();
+    line.trim().hash(&mut hash);
+    format!("line-{:016x}", hash.finish())
 }
 
 fn claude_line_blocks(
-    value: &Value,
+    id_base: &str,
     kind: &str,
     at_ms: i64,
     content: Option<&Value>,
     results: &HashMap<String, (String, String)>,
 ) -> Vec<Block> {
-    // A line without a uuid still needs an identity of its own: every block of a line is built
-    // from this prefix, and a fixed one made two lines' blocks share ids.
-    let id_base = value
-        .get("uuid")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("line-{at_ms}"));
     let mut out = Vec::new();
     let mut push = |kind: &str, role: &str, text: Option<String>, tool: Option<ToolBlock>, raw: Option<String>, index: usize| {
         out.push(Block {
@@ -820,6 +853,7 @@ pub async fn conversation_image(
     session_id: String,
     block_id: String,
 ) -> Result<Option<String>, String> {
+    super::delete::validate_session_id(&session_id)?;
     match tool.as_str() {
         "opencode" => {
             let store = super::opencode::default_db_path().ok_or(
@@ -830,81 +864,97 @@ pub async fn conversation_image(
             })
             .await
         }
-        // A claude transcript keeps a picture as base64 in the line itself, and the pane reads
-        // that line as part of the page it already has; there is nothing more to fetch.
-        "claude" => Ok(None),
+        "claude" => {
+            let root = dirs::home_dir()
+                .map(|home| home.join(".claude"))
+                .ok_or("cannot locate the home directory, so the claude store is unknown")?;
+            crate::modules::fs::blocking(move || claude_image(&root, &session_id, &block_id)).await
+        }
         other => Err(format!("unsupported tool: {other}")),
     }
 }
 
-/// One opencode attachment's data URL, by the block id the page gave it.
-///
-/// The block id is `<part id>:file:<index>` for a message's `files` array and the part id itself
-/// for a `file` part, so the part is found by its own id rather than by searching the session.
 fn opencode_image(store: &Path, session_id: &str, block_id: &str) -> Result<Option<String>, String> {
     let conn = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| format!("cannot open the opencode store: {error}"))?;
-    // A block id is either `<part id>:file:<index>` (a message's `files` array) or the part id
-    // itself. The id is enough to find the row: no session scan, no guessing.
-    let part_id = block_id.split(":file:").next().unwrap_or(block_id);
-    let index: usize = block_id
-        .rsplit(":file:")
-        .next()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
-
-    // Both stores are searched: a picture the reader attached is a v1 `part` (a `file` part with
-    // its data URL), while a picture a tool returned lives in a v2 `session_part` as the content of
-    // its result. One attachment's picture can only be in one of them.
-    let body = if table_exists(&conn, "part") {
-        conn.prepare("SELECT data FROM part WHERE id = ?1 AND session_id = ?2")
-            .ok()
-            .and_then(|mut stmt| stmt.query_row([part_id, session_id], |row| row.get::<_, String>(0)).ok())
-    } else {
-        None
+    let target = block_id.rsplit_once(':').and_then(|(prefix, index)| {
+        let (id, kind) = prefix.rsplit_once(':')?;
+        Some((id, kind, index.parse::<u32>().ok()?))
+    });
+    let (row, entry) = match target {
+        Some((id, kind @ ("file" | "content"), index)) if table_exists(&conn, "session_message") => {
+            let field = if kind == "file" { "files" } else { "content" };
+            (conn.query_row(
+                "SELECT data FROM session_message WHERE id = ?1 AND session_id = ?2",
+                [id, session_id],
+                |row| row.get::<_, String>(0),
+            ), Some((field, index as usize)))
+        }
+        Some((id, "part", ordinal)) if table_exists(&conn, "session_part") => (
+            conn.query_row(
+                "SELECT data FROM session_part WHERE message_id = ?1 AND session_id = ?2 AND ordinal = ?3",
+                rusqlite::params![id, session_id, ordinal],
+                |row| row.get::<_, String>(0),
+            ),
+            None,
+        ),
+        None if table_exists(&conn, "part") => (
+            conn.query_row(
+                "SELECT data FROM part WHERE id = ?1 AND session_id = ?2",
+                [block_id, session_id],
+                |row| row.get::<_, String>(0),
+            ),
+            None,
+        ),
+        _ => return Ok(None),
     };
-    let body = match body {
-        Some(body) => Some(body),
-        None if table_exists(&conn, "session_part") => conn
-            .prepare("SELECT data FROM session_part WHERE data LIKE ?1 AND session_id = ?2")
-            .ok()
-            .and_then(|mut stmt| {
-                let needle = format!("%\"id\":\"{part_id}\"%");
-                stmt.query_row([&needle, session_id], |row| row.get::<_, String>(0))
-                    .ok()
-            }),
-        None => None,
-    };
-    let Some(body) = body else {
+    let Some(body) = row.optional().map_err(|error| format!("cannot read the opencode store: {error}"))? else {
         return Ok(None);
     };
     let Ok(part) = serde_json::from_str::<Value>(&body) else {
         return Ok(None);
     };
 
-    // A message's own attachments: `files: [{ url }]`.
-    if let Some(files) = part.get("files").and_then(Value::as_array) {
-        return Ok(files.get(index).and_then(image_url_of));
+    if let Some((field, index)) = entry {
+        return Ok(image_url_of(&part[field][index]));
     }
-    // A tool result's content: a list that may hold `{type:"file", uri:"data:..."}`.
-    if let Some(items) = part
-        .get("state")
-        .and_then(|state| state.get("content"))
-        .and_then(Value::as_array)
-    {
-        for item in items {
-            if item.get("type").and_then(Value::as_str) != Some("file") {
-                continue;
-            }
-            if let Some(url) = item.get("uri").and_then(Value::as_str) {
-                if url.starts_with("data:image/") {
-                    return Ok(Some(url.to_string()));
-                }
-            }
+    Ok(image_url_of(&part).or_else(|| {
+        part["state"]["content"].as_array()?.iter()
+            .filter(|item| item["type"].as_str() == Some("file"))
+            .find_map(image_url_of)
+    }))
+}
+
+fn claude_image(root: &Path, session_id: &str, block_id: &str) -> Result<Option<String>, String> {
+    let Some((id, index)) = block_id.rsplit_once('-') else {
+        return Ok(None);
+    };
+    let Ok(index) = index.parse::<usize>() else {
+        return Ok(None);
+    };
+    let Some(path) = claude_transcript(root, session_id) else {
+        return Ok(None);
+    };
+    let file = std::fs::File::open(&path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    for line in std::io::BufReader::new(file).split(b'\n') {
+        let line = line.map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let line = String::from_utf8_lossy(&line);
+        if !line.contains("\"image\"") {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let item = &value["message"]["content"][index];
+        if item["type"].as_str() == Some("image") && claude_line_id(&value, &line) == id {
+            let source = &item["source"];
+            return Ok(source["data"].as_str().and_then(|data| {
+                image_data_url(source["media_type"].as_str().unwrap_or("image/png"), data)
+            }));
         }
     }
-    // The part itself is the file.
-    Ok(image_url_of(&part))
+    Ok(None)
 }
 
 /// One page of a session's transcript, normalized for the chat pane.
@@ -1254,6 +1304,27 @@ mod tests {
             file.text.as_ref().map(|text| text.len()).unwrap_or(0) < 200,
             "the 4 MiB data URL must not survive into the block"
         );
+        let picture = opencode_image(&store, "ses_v2", &file.id).unwrap().expect("picture");
+        assert_eq!(picture.strip_prefix("data:image/png;base64,").unwrap().len(), 4 * 1024 * 1024);
+        assert!(opencode_image(&store, "another_session", &file.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn opencode_history_images_find_inline_content_and_the_exact_part() {
+        let (_temp, store, conn) = empty_store();
+        conn.execute_batch(&format!("{V1_TABLES}{V2_TABLES}")).expect("tables");
+        v2_message(&conn, "msg_inline", "ses_1", "assistant", 1000,
+            r#"{"content":[{"type":"file","uri":"data:image/png;base64,AAAA"}]}"#);
+        v2_message(&conn, "msg_split", "ses_1", "assistant", 2000, r#"{"content":[]}"#);
+        v2_part(&conn, "msg_split", "ses_1", 9, "file", 2000,
+            r#"{"type":"file","uri":"data:image/jpeg;base64,BBBB","mime":"image/jpeg"}"#);
+        drop(conn);
+        let page = opencode_page(&store, "ses_1", None, 10).expect("page");
+        let files: Vec<_> = page.blocks.iter().filter(|block| block.kind == "file").collect();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].text.as_deref(), Some("file (image/png)"));
+        assert_eq!(opencode_image(&store, "ses_1", &files[0].id).unwrap().as_deref(), Some("data:image/png;base64,AAAA"));
+        assert_eq!(opencode_image(&store, "ses_1", &files[1].id).unwrap().as_deref(), Some("data:image/jpeg;base64,BBBB"));
     }
 
     #[test]
@@ -1347,6 +1418,7 @@ mod tests {
             .expect("file block");
         assert_eq!(file.text.as_deref(), Some("shot.png (image/png)"));
         assert!(file.raw.is_none());
+        assert!(opencode_image(&store, "ses_1", &file.id).unwrap().unwrap().starts_with("data:image/png;base64,"));
     }
 
     #[test]
@@ -1421,6 +1493,34 @@ mod tests {
     }
 
     #[test]
+    fn claude_history_images_can_be_looked_up_without_a_uuid_or_timestamp() {
+        let (_temp, root) = claude_fixture();
+        let path = claude_transcript(&root, "ses-abc").expect("transcript");
+        let lines = [
+            r#"{"type":"user","uuid":"with-uuid","message":{"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"BBBB"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"CCCC"}}]}}"#,
+        ];
+        std::fs::write(path, lines.join("\r\n")).expect("write transcript");
+        let page = claude_page(&root, "ses-abc", None, 10).expect("page");
+        assert_eq!(page.blocks.len(), 3);
+        assert_eq!(page.blocks[0].id, "with-uuid-0");
+        assert_ne!(page.blocks[1].id, page.blocks[2].id);
+        let latest = claude_page(&root, "ses-abc", None, 1).expect("latest");
+        let older = claude_page(&root, "ses-abc", latest.next_cursor.as_deref(), 1).expect("older");
+        assert!(latest.has_more);
+        assert_eq!(latest.blocks[0].id, page.blocks[2].id);
+        assert_eq!(older.blocks[0].id, page.blocks[1].id);
+        for (block, image) in page.blocks.iter().zip([
+            "data:image/png;base64,AAAA", "data:image/jpeg;base64,BBBB", "data:image/png;base64,CCCC",
+        ]) {
+            assert_eq!(block.kind, "file");
+            assert!(block.raw.is_none());
+            assert_eq!(claude_image(&root, "ses-abc", &block.id).unwrap().as_deref(), Some(image));
+        }
+    }
+
+    #[test]
     fn a_meta_user_line_is_not_shown_as_something_the_user_typed() {
         let (_temp, root) = claude_fixture();
         let page = claude_page(&root, "ses-abc", None, 50).expect("page");
@@ -1431,6 +1531,19 @@ mod tests {
                 .any(|b| b.text.as_deref().unwrap_or("").contains("system-reminder")),
             "system-reminder lines are injected, not typed"
         );
+    }
+
+    #[test]
+    fn a_background_task_notification_is_not_a_user_message() {
+        let lines = [
+            r#"{"type":"user","uuid":"prompt","timestamp":"2026-11-11T01:00:00.000Z","message":{"role":"user","content":"<task-notification>Help me interpret this</task-notification>"}}"#,
+            r#"{"type":"user","uuid":"notice","timestamp":"2026-11-11T01:00:01.000Z","origin":{"kind":"task-notification"},"promptSource":"system","rowSource":"harness","message":{"role":"user","content":"<task-notification><status>stopped</status><summary>Background shell did not finish</summary></task-notification>"}}"#,
+        ];
+        let lines = [(0, lines[0].as_bytes()), (1, lines[1].as_bytes())];
+        let (blocks, _, has_more) = claude_blocks(&lines, 1);
+        assert!(!has_more);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].id, "prompt-0");
     }
 
     #[test]
@@ -1455,14 +1568,16 @@ mod tests {
     }
 
     #[test]
-    fn a_claude_page_hands_back_the_oldest_timestamp_as_its_cursor() {
+    fn a_claude_page_can_have_older_messages_in_the_same_read_window() {
         let (_temp, root) = claude_fixture();
         let page = claude_page(&root, "ses-abc", None, 2).expect("page");
+        assert_eq!(page.blocks.len(), 2);
+        assert!(page.blocks.iter().all(|block| block.role != "user"));
+        assert!(page.has_more, "the prompt is on the older page");
         let cursor = page.next_cursor.expect("cursor");
-        let next = claude_page(&root, "ses-abc", Some(&cursor), 50).expect("older");
-        assert!(next
-            .blocks
-            .iter()
-            .all(|block| page.blocks.iter().all(|first| first.id != block.id)));
+        let next = claude_page(&root, "ses-abc", Some(&cursor), 1).expect("older");
+        assert_eq!(next.blocks.len(), 1);
+        assert_eq!(next.blocks[0].text.as_deref(), Some("fix the login bug"));
+        assert!(!next.has_more, "the prompt is the first message");
     }
 }
