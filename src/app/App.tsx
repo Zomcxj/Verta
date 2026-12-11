@@ -14,7 +14,7 @@ import {
 } from "@/lib/launchDir";
 import { native, type WireScreenshotSaved } from "@/lib/native";
 import { IS_MAC } from "@/lib/platform";
-import { boxLine, takeBox } from "@/modules/chat/lib/composerBridge";
+import { boxDelta, boxLine, takeBox } from "@/modules/chat/lib/composerBridge";
 import { quoteShellArg } from "@/lib/shellQuote";
 import { useZoom } from "@/lib/useZoom";
 import { isMarkdownPath } from "@/lib/utils";
@@ -1253,12 +1253,22 @@ export default function App() {
    * The two views are one session, and the box the reader was writing in is gone the moment the
    * view switches: without this, half a message - or the files it carried - simply vanished. The
    * words go in as a line, not as a send: the reader still decides when it is sent.
+   *
+   * The pane behind the transcript is hidden, not unmounted, so the box keeps its words and the
+   * switch is offered them again on the way back. What this terminal has already been given is
+   * remembered per pane, and only the rest is typed: coming and going must not type the same
+   * message into the agent's prompt over and over.
    */
+  const handedRef = useRef(new Map<string, string>());
   const handOverBox = useCallback((tabId: number, leafId: number, started: boolean) => {
     const box = takeBox(tabId);
     if (box === null) return;
     const line = boxLine(box, (path) => quoteShellArg(path));
     if (line === "") return;
+    const slot = `${tabId}:${leafId}`;
+    const typed = boxDelta(handedRef.current.get(slot) ?? "", line);
+    handedRef.current.set(slot, line);
+    if (typed === "") return;
     void (async () => {
       if (started) {
         // The agent's own prompt has just been typed; a moment of quiet keeps the two apart.
@@ -1267,7 +1277,7 @@ export default function App() {
         // A terminal that is already running its agent is asked to settle, then takes the words.
         await waitForLeafOutput(leafId);
       }
-      writeToSession(leafId, line);
+      writeToSession(leafId, typed);
     })();
   }, []);
 
