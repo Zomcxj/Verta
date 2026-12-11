@@ -165,12 +165,20 @@ function BlockChrome({
           <CopyButton text={code} />
         </span>
       </div>
-      <div className="overflow-x-auto">{children}</div>
+      {/* A block can be a whole tree dump; past a screenful it scrolls rather than pushing the
+          rest of the answer off the page. */}
+      <div className="max-h-[24rem] overflow-auto">{children}</div>
     </div>
   );
 }
 
 function FinalizedCodeBlock({ code, lang }: { code: string; lang: string }) {
+  // A fence with no language is usually a diagram or a report drawn in ASCII. The header bar and
+  // the second border around it only add noise to the border it already draws itself, so it is
+  // shown as a quiet panel with the copy button on hover.
+  if (lang === "text") {
+    return <PlainCodeBlock code={code} />;
+  }
   if (!isHighlightable(lang)) {
     return (
       <BlockChrome label={lang} code={code}>
@@ -184,6 +192,20 @@ function FinalizedCodeBlock({ code, lang }: { code: string; lang: string }) {
     <BlockChrome label={lang} code={code}>
       <HighlightedPre code={code} lang={lang} />
     </BlockChrome>
+  );
+}
+
+/** A plain fence: the content, a faint panel, and the copy button only while it is hovered. */
+function PlainCodeBlock({ code }: { code: string }) {
+  return (
+    <div className="not-prose group relative my-2 overflow-hidden rounded-md bg-muted/25">
+      <div className="absolute right-1.5 top-1.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+        <CopyButton text={code} />
+      </div>
+      <pre className="m-0 max-h-[24rem] overflow-auto px-3 py-2 font-mono text-[11.5px] leading-relaxed text-foreground">
+        {code}
+      </pre>
+    </div>
   );
 }
 

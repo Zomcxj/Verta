@@ -1,10 +1,11 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
+import { ArrowDown01Icon, Copy01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { listen } from "@tauri-apps/api/event";
-import { type Attachment, type ConversationBlock, type ConversationPage, native, type QuestionAnswer, type SessionForm, type SessionPanel } from "@/lib/native";
+import { type Attachment, type ConversationBlock, type ConversationPage, native, type QuestionAnswer, type SessionForm, type SessionPanel, type TurnStat } from "@/lib/native";
 import { cn } from "@/lib/utils";
-import { useT } from "@/modules/i18n";
+import { copyToClipboard } from "@/lib/clipboard";
+import { useT, type MessageKey } from "@/modules/i18n";
 import { runningSessionIds } from "@/modules/launcher/lib/sessions";
 import { useTerminalFont } from "@/modules/terminal/lib/useTerminalFont";
 import type { ChatTab } from "@/modules/tabs";
@@ -17,6 +18,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { Spinner } from "@/components/ui/spinner";
 import { BlockView, MachinerySummary } from "./BlockView";
 import { ChatViewToggle } from "./components/ChatViewToggle";
 import { Composer } from "./Composer";
@@ -26,18 +28,41 @@ import { PermissionCards } from "./PermissionCards";
 import { SessionSettings } from "./SessionSettings";
 import { applyClaudeLine, applyEvent, applyPiRecord, emptyLive, type LiveState, readChatEvent } from "./lib/live";
 import { useChatActivityStore } from "./lib/activity";
-import { loadDensity, nextDensity, saveDensity, transcriptItems, userQuestions, type Density } from "./lib/density";
+import { loadDensity, nextDensity, questionText, saveDensity, transcriptItems, userQuestions, type Density } from "./lib/density";
 import { optimisticUser } from "./lib/optimistic";
 import { mergeOlder, readRecentHistory, shouldStickToBottom } from "./lib/paging";
 import { resolveActiveQuestionLine } from "./lib/questionRail";
 import { isRecalled, loadRecalled, rememberRecalled, type Recall, turnOf } from "./lib/recall";
-import { CLAUDE_QUESTION_TOOL, claudeFields, piQuestionForm, questionReceipt } from "./lib/questions";
+import { loadLastTurn, pairTurns, rememberLastTurn, type TurnRecord } from "./lib/turnLog";
+import { elapsedLabel, turnRate } from "./lib/turnTime";
+import { borrowable, loadWatched, rememberWatched, sameTurn, watchRecord } from "./lib/turnWatch";
+import { CLAUDE_QUESTION_TOOL, claudeFields, mergeReceipts, piQuestionForm, questionReceipt } from "./lib/questions";
 
 /** No run is open, which is the state of every transcript at first. */
 const NO_RUNS: ReadonlySet<string> = new Set();
 
 /** How many messages one read brings back. A message expands fully, so the blocks can outnumber it. */
 const PAGE = 60;
+
+/**
+ * What the pane says it is doing, in turn.
+ *
+ * One phrase per turn would leave a long turn saying "brewing" for five minutes, so the phrase
+ * moves on every quarter of a minute. A turn starts at a random one of them: two turns in a row
+ * that both said "brewing" would look like the pane had stopped paying attention.
+ */
+const BREWING = [
+  "chat.brewing.2",
+  "chat.brewing.3",
+  "chat.brewing.4",
+  "chat.brewing.5",
+  "chat.brewing.6",
+  "chat.brewing.7",
+  "chat.brewing.8",
+  "chat.brewing.9",
+  "chat.brewing.10",
+] as const satisfies readonly MessageKey[];
+const BREWING_EVERY_MS = 15_000;
 /** How close to the top counts as asking for the page above. */
 const LOAD_MORE_PX = 64;
 /** A first guess per block, replaced by the real height as soon as it is drawn. */
@@ -59,6 +84,15 @@ type Props = {
    * transcript is being written, and the terminal layer would cover the one thing that moves.
    */
   onStreamingChange: (streaming: boolean) => void;
+  /**
+   * Reports that this pane changed the session's own store.
+   *
+   * The terminal view of a chat tab runs its own process on the same session, and a resumed agent
+   * reads its session once, when it starts: a turn written here - or one taken back - leaves that
+   * process showing a conversation the store no longer has. Telling the outside is what lets it be
+   * started again behind the transcript, where nobody is watching the restart.
+   */
+  onStoreMoved: () => void;
 };
 
 /**
@@ -81,6 +115,7 @@ export function ChatPane({
   visible,
   onToggleView,
   onStreamingChange,
+  onStoreMoved,
 }: Props) {
   const t = useT();
   const terminalFont = useTerminalFont();
@@ -163,6 +198,128 @@ export function ChatPane({
   const landed = useRef(false);
   /** The turn that was running a moment ago, so its end is what asks for the store again. */
   const wasRunning = useRef(false);
+  /**
+   * Reports that this pane changed the session's own store, so the terminal behind it reads the
+   * session again. Reached through a ref because the effects that report it depend on the turn,
+   * not on this callback: a new closure each render must not make them fire again.
+   */
+  const storeMovedRef = useRef(onStoreMoved);
+  storeMovedRef.current = onStoreMoved;
+  /**
+   * When the turn on screen started.
+   *
+   * A turn is measured from the moment the reply starts to the moment it ends, so the reader sees
+   * how long a slow answer is taking instead of watching a spinner with no scale.
+   */
+  const turnStart = useRef<number | null>(null);
+  /**
+   * When this turn's first and last words arrived.
+   *
+   * The stores record when a message finished, not how long it streamed, so a rate taken from them
+   * divides by the whole turn - the queue and the thinking included - and reads as a fraction of
+   * what the model did (measured: 3 tok/s for a turn that wrote at about 140). The pane sees every
+   * delta, so it times the window itself and puts it on the store's own token count.
+   */
+  const streamWindow = useRef({ first: 0, textFirst: 0, last: 0 });
+  /** How much of each streamed block has been seen, so a re-render is not read as new words. */
+  const streamedSizes = useRef(new Map<string, number>());
+  const [turnClock, setTurnClock] = useState(0);
+  /**
+   * What each turn of the session came to, read from the store.
+   *
+   * The store records the words and the usage of every turn, so every answer can say what it cost
+   * instead of only the last one - and it survives a restart, which a measurement in the pane does
+   * not.
+   */
+  const [turnStats, setTurnStats] = useState<TurnStat[]>([]);
+  /**
+   * The newest turn this pane did not watch, read from what the last visit measured.
+   *
+   * The store is the first source, but it can be unreadable (the service down, the file moved); a
+   * transcript opened then still says what its last answer came to.
+   */
+  const [remembered, setRemembered] = useState<TurnRecord | null>(() =>
+    loadLastTurn(tab.tool, tab.sessionId),
+  );
+  useEffect(() => {
+    setRemembered(loadLastTurn(tab.tool, tab.sessionId));
+  }, [tab.sessionId, tab.tool]);
+  /**
+   * Read every turn's cost again.
+   *
+   * Called when the pane opens and when a turn ends - the only two moments the store's turn list
+   * changes. The newest turn is also written to the browser, so a later open with the service down
+   * still has its last answer's numbers.
+   */
+  const reloadTurns = useCallback(
+    (measured?: number | null, basis: "text" | "reasoning" = "text") => {
+      void native
+        .chatTurns(tab.tool, tab.sessionId)
+        .then((stats) => {
+          const newest = stats[stats.length - 1];
+          if (newest === undefined) {
+            setTurnStats(stats);
+            return;
+          }
+          // The pane timed this turn's own writing, and that is the only figure for a store that
+          // records none (claude). A store that does record one - pi's `durationMs`, OpenCode's
+          // stream window - is the model call's own time, while the pane sees only the reply's
+          // text: for a model that thinks a lot the pane's span is far shorter than the call, and
+          // dividing the call's tokens by it read three times too fast. So the store's window wins.
+          const measuredMs = measured ?? 0;
+          const timed =
+            measuredMs > 0 && !((newest.activeMs ?? 0) > 0)
+              ? stats.map((stat, index) =>
+                  index === stats.length - 1 ? { ...stat, activeMs: measuredMs } : stat,
+                )
+              : stats;
+          // The measurement is kept with this turn's own clock, so a later re-read can tell whether
+          // the newest turn is still the one that was watched. Without the clock it is only kept
+          // when it can never be borrowed - a store that records its own window.
+          const record = watchRecord(
+            (newest.activeMs ?? 0) > 0 ? newest.ms : null,
+            basis,
+            (newest.activeMs ?? 0) > 0 ? (newest.activeMs as number) : measuredMs,
+          );
+          if (record !== null && ((newest.activeMs ?? 0) > 0 || measuredMs > 0)) {
+            rememberWatched(tab.tool, tab.sessionId, record);
+          }
+          // A turn this pane did not watch has no measurement of its own: what an earlier visit
+          // timed is borrowed only when the store's clock says it is the same turn.
+          const carried = sameTurn(loadWatched(tab.tool, tab.sessionId), newest.ms)
+            ? loadWatched(tab.tool, tab.sessionId)
+            : null;
+          const borrowed = measuredMs > 0 ? null : carried;
+          const patched =
+            borrowed !== null &&
+            !((newest.activeMs ?? 0) > 0) &&
+            borrowable(tab.tool, newest.ms, newest.activeMs ?? 0)
+              ? timed.map((stat, index) =>
+                  index === timed.length - 1 ? { ...stat, activeMs: borrowed.activeMs } : stat,
+                )
+              : timed;
+          setTurnStats(patched);
+          const last = patched[patched.length - 1];
+          if (last === undefined) return;
+          const kept: TurnRecord = {
+            ms: last.ms,
+            activeMs: (last.activeMs ?? 0) > 0 ? (last.activeMs as number) : 0,
+            tokens: last.tokens > 0 ? last.tokens : null,
+            model: last.model,
+          };
+          setRemembered(kept);
+          rememberLastTurn(tab.tool, tab.sessionId, kept);
+        })
+        .catch(() => undefined);
+    },
+    [tab.tool, tab.sessionId],
+  );
+  useEffect(() => {
+    setTurnStats([]);
+    reloadTurns();
+  }, [reloadTurns]);
+  /** Which phrase this turn starts on. */
+  const brewing = useRef(0);
   // Keep receipts through history resyncs without changing the order of the agent's transcript.
   const blocks = useMemo(() => {
     const visible = live.blocks.filter((block) => !isRecalled(recalled, block));
@@ -174,8 +331,10 @@ export function ChatPane({
       while (index > 0 && merged[index - 1].atMs > receipt.atMs) index -= 1;
       merged.splice(index, 0, receipt);
     }
-    return merged;
-  }, [live.blocks, receipts, recalled]);
+    // Pi answers one dialog at a time but its tool call answers them together; folding the run
+    // is what makes the receipt read like claude's, which asks them in one card.
+    return tab.tool === "pi" ? mergeReceipts(merged) : merged;
+  }, [live.blocks, receipts, recalled, tab.tool]);
   /**
    * What the transcript draws, which is not one item per block in `hidden` mode: a run of
    * thoughts and calls is folded into one line, so the reader still sees that work happened.
@@ -187,6 +346,87 @@ export function ChatPane({
   /** Where the reader's own questions are, for the rail on the left. */
   const questions = useMemo(() => userQuestions(items), [items]);
   const hasQuestions = questions.length > 0;
+  /**
+   * The cost line under each answer, matched to the transcript row it belongs under.
+   *
+   * A turn's last row is the row whose block was written last, and the store's stat carries that
+   * same timestamp, so a stat lands under its own answer. A turn still running has no last row
+   * yet, so its stat waits until it ends - the clock under the transcript covers it meanwhile.
+   */
+  type TurnLine = { turn: TurnRecord; answer: string };
+  const turnLines = useMemo(() => {
+    const lines = new Map<number, TurnLine>();
+    const ends: { index: number; atMs: number; answer: string }[] = [];
+    let last = -1;
+    let lastAt = 0;
+    let answer = "";
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item === undefined) continue;
+      // Only a message the reader typed starts a turn: a question card's receipt and a file are
+      // the reader's words too, but they belong to the turn the agent is already answering.
+      if (item.kind === "block" && questionText(item.block) !== "") {
+        if (last >= 0) ends.push({ index: last, atMs: lastAt, answer });
+        last = -1;
+        answer = "";
+      } else {
+        last = i;
+        lastAt =
+          item.kind === "block"
+            ? item.block.atMs
+            : (item.blocks[item.blocks.length - 1]?.atMs ?? 0);
+        // The answer is what the turn's copy button hands back: the assistant's prose, not the
+        // tool output or the thoughts between it.
+        if (
+          item.kind === "block" &&
+          item.block.role === "assistant" &&
+          item.block.kind === "text" &&
+          item.block.text
+        ) {
+          answer = answer === "" ? item.block.text : `${answer}\n\n${item.block.text}`;
+        }
+      }
+    }
+    if (!live.running && last >= 0) ends.push({ index: last, atMs: lastAt, answer });
+    if (turnStats.length === 0) {
+      const newest = ends[ends.length - 1];
+      if (remembered !== null && newest !== undefined) {
+        lines.set(newest.index, { turn: remembered, answer: newest.answer });
+      }
+      return lines;
+    }
+    // The stat that belongs to each turn, paired from the newest back: see `pairTurns` for why the
+    // timestamps alone are not enough.
+    for (const [index, best] of pairTurns(ends, turnStats)) {
+      const end = ends.find((item) => item.index === index);
+      if (end === undefined) continue;
+      lines.set(index, {
+        turn: {
+          ms: best.ms,
+          activeMs: best.activeMs ?? 0,
+          tokens: best.tokens > 0 ? best.tokens : null,
+          model: best.model,
+        },
+        answer: end.answer,
+      });
+    }
+    return lines;
+  }, [items, live.running, turnStats, remembered]);
+  /** The line under an answer: what wrote it, how long it took, and how fast it wrote. */
+  const turnLineText = useCallback(
+    (turn: TurnRecord) => {
+      // The rate divides by the stretch the model spent writing, and only by that: a store that
+      // records no window (pi keeps none) leaves the speed out rather than dividing by the whole
+      // turn, which read as a fraction of the truth.
+      const rate = turn.tokens === null ? null : turnRate(turn.tokens, turn.activeMs);
+      return [turn.model, elapsedLabel(turn.ms), rate === null ? null : t("chat.turnRate", { rate })]
+        .filter(Boolean)
+        .join(" · ");
+    },
+    [t],
+  );
+  /** How long the turn has been going, read against the clock that ticks every second. */
+  const elapsedMs = Math.max(0, turnClock - (turnStart.current ?? turnClock));
 
   /** Opening a run is a decision about that run, so the mode buttons do not need to be touched. */
   const toggleRun = useCallback(
@@ -311,20 +551,47 @@ export function ChatPane({
     // message from the reader. Taking the answer with the question is what "recall" means here.
     const turn = turnOf(blocks, block);
     setRecalled(rememberRecalled(tab.tool, tab.sessionId, turn));
-    if (tab.tool === "pi" || tab.tool === "claude") {
-      setLive((current) => ({ ...current, running: false }));
-    }
+    // The words come back to the box they were written in, so a recall ends with the message
+    // ready to be sent differently rather than retyped.
+    const words = block.role === "user" ? (block.text ?? "").trim() : "";
+    if (words !== "") setRestore({ text: words, at: Date.now() });
+    // A recall that stops a turn in flight is a turn ending too, and the effect below restarts the
+    // terminal for it: asking here as well would start it twice.
+    const streaming = wasRunning.current;
+    // Every tool's turn ends with the recall: the store's turn is gone, and a pane that kept
+    // drawing "replying" would show a reply to a message that no longer exists. The backend stops
+    // the turn as well - a service turn is interrupted before its message is reverted, and a
+    // claude or pi process is closed, which takes its turn with it.
+    setLive((current) => ({ ...current, running: false }));
     void native
       .chatRecall(tab.tool, tab.sessionId, turn.map((item) => item.id))
-      .then(resync)
+      .then(() => {
+        resync();
+        // The store lost a turn, and the terminal view's own process still holds it in memory: it
+        // reads the session once, when it starts. OpenCode's terminal is a second process on the
+        // same session and reads it the same way, so it is restarted for every tool.
+        if (tab.tool === "opencode" || !streaming) storeMovedRef.current();
+      })
       .catch((failure: unknown) => setError(String(failure)));
   }, [blocks, resync, tab.sessionId, tab.tool]);
+
+  // Coming back to a pane is not the same as never having left it: the session's store may have
+  // moved - another view typed into it, another process wrote to it, an agent recorded a message
+  // late - so the newest page is read again when the pane is shown.
+  useEffect(() => {
+    if (!visible) return;
+    resync();
+  }, [visible, resync]);
 
   // The first page. Deferred until the pane is shown: a chat tab restored at launch is not
   // worth a query on a store nobody has asked to see yet.
   useEffect(() => {
     if (!visible) return;
     let cancelled = false;
+    // A question can already be waiting when the pane opens - the agent asked it while another
+    // tab was on screen, or before this pane was ever mounted. Events only announce new ones, so
+    // the pane asks once for what is already there.
+    refreshForms();
     inFlight.current = true;
     setReading(true);
     void readRecentHistory(readPage, () => cancelled)
@@ -348,7 +615,7 @@ export function ChatPane({
       cancelled = true;
       inFlight.current = false;
     };
-  }, [visible, readPage]);
+  }, [visible, readPage, refreshForms]);
 
   /**
    * Whether this session is already working, asked once when the pane opens.
@@ -399,8 +666,16 @@ export function ChatPane({
     };
   }, [visible, tab.tool, tab.sessionId]);
 
-  // The stream: one subscription per session, held while this pane exists.
+  /**
+   * The stream for the two agents this app runs itself.
+   *
+   * Kept apart from the service stream below for one reason: switching tabs must not end a turn.
+   * A claude process blocked on a tool request, or a pi dialog waiting for an answer, has to keep
+   * its subscription while another tab is on screen - the card is what the reader comes back for.
+   * Only the pane going away closes the process.
+   */
   useEffect(() => {
+    if (tab.tool !== "claude" && tab.tool !== "pi") return;
     let disposed = false;
     const unlisten: Array<() => void> = [];
     const keep = (promise: Promise<() => void>) => {
@@ -431,15 +706,7 @@ export function ChatPane({
           resync();
         }),
       );
-      return () => {
-        disposed = true;
-        for (const off of unlisten) off();
-        // Closing the pane closes the turn: a claude process left behind keeps spending quota.
-        void native.claudeClose(tab.sessionId).catch(() => undefined);
-      };
-    }
-    if (tab.tool === "pi") {
-      if (!visible) return;
+    } else {
       keep(listen<{ sessionId: string; record: unknown }>("pi://event", (event) => {
         if (disposed || event.payload?.sessionId !== tab.sessionId) return;
         setLive((current) => applyPiRecord(current, event.payload.record));
@@ -449,12 +716,29 @@ export function ChatPane({
         setLive((current) => ({ ...current, running: false, permissions: [] }));
         resync();
       }));
-      return () => {
-        disposed = true;
-        for (const off of unlisten) off();
-        void native.piClose(tab.sessionId).catch(() => undefined);
-      };
     }
+    return () => {
+      disposed = true;
+      for (const off of unlisten) off();
+      // Closing the pane closes the turn: a process left behind keeps spending quota.
+      if (tab.tool === "claude") void native.claudeClose(tab.sessionId).catch(() => undefined);
+      else void native.piClose(tab.sessionId).catch(() => undefined);
+    };
+  }, [tab.tool, tab.sessionId, resync]);
+
+  // The service's stream: held for the pane's lifetime, like the other two. A subscription is a
+  // socket the service already keeps per session, so hiding the tab is not a reason to drop it -
+  // and dropping it is what loses a turn's `started` event.
+  useEffect(() => {
+    if (tab.tool === "claude" || tab.tool === "pi") return;
+    let disposed = false;
+    const unlisten: Array<() => void> = [];
+    const keep = (promise: Promise<() => void>) => {
+      void promise.then((off) => {
+        if (disposed) off();
+        else unlisten.push(off);
+      });
+    };
     const events = listen<string>("chat://event", (event) => {
       if (disposed) return;
       const payload = readChatEvent(event.payload, tab.sessionId);
@@ -481,13 +765,86 @@ export function ChatPane({
       for (const off of unlisten) off();
       void native.chatUnwatch(tab.sessionId).catch(() => undefined);
     };
-  }, [tab.tool, tab.sessionId, visible, resync, refreshForms]);
+  }, [tab.tool, tab.sessionId, resync, refreshForms]);
 
-  // A turn that has just ended: whatever it wrote is in the store now.
+  // The turn's own clock: when it starts, and what the store says it came to when it ends.
   useEffect(() => {
-    if (wasRunning.current && !live.running) resync();
-    wasRunning.current = live.running;
-  }, [live.running, resync]);
+    if (!live.running) {
+      if (wasRunning.current) {
+        turnStart.current = null;
+        // Whatever it wrote is in the store now.
+        resync();
+        // Pi and claude keep their own process on the session, and a resumed one reads the store
+        // once. opencode's terminal talks to the service, so it is already live.
+        if (tab.tool !== "opencode") storeMovedRef.current();
+        const window = streamWindow.current;
+        streamWindow.current = { first: 0, textFirst: 0, last: 0 };
+        streamedSizes.current.clear();
+        // The reply's own writing time, which is what the CLIs divide by; the thinking is only
+        // the fallback when the model answered with no prose at all.
+        const start = window.textFirst || window.first;
+        reloadTurns(
+          start === 0 ? null : Math.max(0, window.last - start),
+          window.textFirst > 0 ? "text" : "reasoning",
+        );
+      }
+      wasRunning.current = false;
+      return;
+    }
+    if (!wasRunning.current) {
+      turnStart.current = Date.now();
+      streamWindow.current = { first: 0, textFirst: 0, last: 0 };
+      streamedSizes.current.clear();
+      brewing.current = Math.floor(Math.random() * BREWING.length);
+    }
+    wasRunning.current = true;
+  }, [live.running, resync, tab.tool, reloadTurns]);
+
+  // A second between reads is what the elapsed figure needs to move; the turn itself is not
+  // polled for anything.
+  useEffect(() => {
+    if (!live.running) return;
+    setTurnClock(Date.now());
+    const timer = window.setInterval(() => setTurnClock(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [live.running]);
+
+  /**
+   * Time the turn's writing, not its waiting.
+   *
+   * Every delta that lengthens an answer block moves the window's end, and the first one starts it,
+   * so what is measured is the stretch the model spent writing - the same stretch OpenCode's own
+   * footer divides by.
+   */
+  useEffect(() => {
+    if (!live.running) return;
+    const now = Date.now();
+    // Two windows, because they answer two different questions. The reasoning window starts on the
+    // first thing the model writes at all - thinking - and the answer window on the first words of
+    // the reply. A rate over the reply's own window is what the CLIs show; a rate that silently
+    // swallowed the thinking would read too high for a model that thinks a lot.
+    let grew: "reasoning" | "text" | null = null;
+    for (const block of live.blocks) {
+      if (block.role !== "assistant") continue;
+      if (block.kind !== "text" && block.kind !== "reasoning") continue;
+      const size = (block.text ?? "").length;
+      if (size <= (streamedSizes.current.get(block.id) ?? 0)) continue;
+      streamedSizes.current.set(block.id, size);
+      if (block.kind === "text") grew = "text";
+      else if (grew === null) grew = "reasoning";
+    }
+    if (grew === null) return;
+    const window = streamWindow.current;
+    if (window.first === 0) {
+      window.first = now;
+      streamWindow.current = window;
+    }
+    if (grew === "text" && window.textFirst === 0) {
+      window.textFirst = now;
+      streamWindow.current = window;
+    }
+    window.last = now;
+  }, [live.blocks, live.running]);
 
   /**
    * The same turn, reported outward: the view switch refuses to open the terminal over a reply
@@ -497,6 +854,7 @@ export function ChatPane({
   const reportedRunning = useRef<boolean | null>(null);
   const streamChangeRef = useRef(onStreamingChange);
   streamChangeRef.current = onStreamingChange;
+
   useEffect(() => {
     if (reportedRunning.current === live.running) return;
     reportedRunning.current = live.running;
@@ -511,6 +869,146 @@ export function ChatPane({
    * transcript's own stream and much faster than a reader noticing a stale row. Nothing is asked
    * while the pane is hidden.
    */
+  const reloadPanel = useCallback(() => {
+    void native
+      .agentPanel(tab.tool, tab.sessionId)
+      .then((next) => {
+        setPanel(next);
+        setPanelError(null);
+      })
+      // A store that cannot be read is a fact about the strip, not something to swallow: the
+      // reader is told, because an empty strip and an unreadable one look exactly alike.
+      .catch((failure: unknown) => setPanelError(String(failure)));
+  }, [tab.tool, tab.sessionId]);
+  /**
+   * Tasks stopped from this pane.
+   *
+   * Stopping a background task is a control request, not a tool call, so the agent writes nothing
+   * about it into the transcript; without this the row would wait for a record that never comes.
+   * The ids are the CLI's own and are never reused, so the list is only trimmed to stay small.
+   */
+  const [stoppedTasks, setStoppedTasks] = useState<string[]>([]);
+  /**
+   * Why the strip could not be read, when it could not be.
+   *
+   * The three stores are read by three different mechanisms and any of them can fail - a service
+   * that is down, a transcript mid-write, a database locked by its own writer. Showing an empty
+   * strip then says "nothing is running", which is a different and untrue statement.
+   */
+  const [panelError, setPanelError] = useState<string | null>(null);
+  /**
+   * The window a background subagent opens into.
+   *
+   * A subagent is a session of its own in all three tools, so its work is nowhere in this
+   * transcript; the row opens the record that does exist.
+   */
+  const [jobView, setJobView] = useState<{
+    title: string;
+    text: string;
+    job: SessionPanel["jobs"][number];
+    loading: boolean;
+    failed?: boolean;
+  } | null>(null);
+  /** The newest job-window read, so an older one cannot overwrite it. */
+  const jobRequest = useRef(0);
+  const openJob = useCallback(
+    (job: SessionPanel["jobs"][number]) => {
+      // The window opens at once, with the row's own words as its title and the record still on
+      // its way: a slow read (a store being scanned, a subagent's file being written) otherwise
+      // looked like a click that did nothing. `request` is what keeps a slow answer from an
+      // earlier row from landing in this one.
+      const request = jobRequest.current + 1;
+      jobRequest.current = request;
+      const title = job.title || job.id;
+      setJobView({ title, text: "", job, loading: true });
+      void native
+        .chatJobView(tab.tool, tab.sessionId, job.id, job.childSessionId, job.kind)
+        .then((view) => {
+          if (jobRequest.current !== request) return;
+          setJobView({ title, text: view.text, job, loading: false });
+        })
+        // A store that cannot hand the record over says why in the same window: a click that does
+        // nothing at all is the worst answer, and it is what this used to give.
+        .catch((failure: unknown) => {
+          if (jobRequest.current !== request) return;
+          setJobView({ title, text: String(failure), job, loading: false, failed: true });
+        });
+    },
+    [tab.sessionId, tab.tool],
+  );
+  /**
+   * Read the open window's record again while it is open.
+   *
+   * A subagent writes its conversation as it goes, and a row is opened while it is still running:
+   * the first read can land before the reply exists, and a window that never reads again shows the
+   * task alone until it is closed and reopened. Re-reading is what makes it a live view - and a
+   * read that fails keeps what is on screen rather than replacing it with the error.
+   */
+  const openJobRef = jobView === null ? null : jobView.job;
+  useEffect(() => {
+    // A window on a hidden pane is not being read, and a subagent's transcript can be megabytes.
+    if (openJobRef === null || !visible) return;
+    const job = openJobRef;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void native
+        .chatJobView(tab.tool, tab.sessionId, job.id, job.childSessionId, job.kind)
+        .then((view) => {
+          if (cancelled) return;
+          setJobView((current) =>
+            current === null || current.job.id !== job.id || current.text === view.text
+              ? current
+              : { ...current, text: view.text, failed: false },
+          );
+        })
+        .catch(() => undefined);
+    }, 1_500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+    // The window is re-read for as long as it shows this job. The job itself is the dependency,
+    // not the whole view: the text changes on every read, and depending on it would restart the
+    // timer each time.
+  }, [openJobRef, visible, tab.sessionId, tab.tool]);
+  const jobCloseRef = useRef<HTMLButtonElement | null>(null);
+  const jobOpenId = jobView === null ? null : jobView.job.id;
+  useEffect(() => {
+    if (jobOpenId === null) return;
+    // The window takes the keyboard while it is up and gives it back when it closes: Escape is
+    // the way out, and a reader who closed it lands where they were, not at the top of the page.
+    const before = document.activeElement as HTMLElement | null;
+    jobCloseRef.current?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setJobView(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      before?.focus?.();
+    };
+  }, [jobOpenId]);
+  /**
+   * Words a recall put back in the box.
+   *
+   * A stamp travels with them so the same message recalled twice is restored twice: the box is a
+   * value, not an event, and two identical strings would otherwise read as one.
+   */
+  const [restore, setRestore] = useState<{ text: string; at: number } | undefined>(undefined);
+  /**
+   * What the composer's running-jobs strip shows.
+   *
+   * One record, read from the store: opencode's job table, claude's transcript, pi's session file.
+   * A row was also built from the turn's unanswered tool calls, and that was wrong twice over -
+   * the call is answered at once and the work goes on, so the row outlived its own truth, and its
+   * id is a block id rather than a job, which is why clicking it reported that the store had no
+   * record to open. Every one of the three tools writes the work down; the strip reads that.
+   */
+  const jobsPanel = useMemo((): SessionPanel | null => {
+    const jobs = (panel?.jobs ?? []).filter((job) => !stoppedTasks.includes(job.id));
+    if (panel === null && jobs.length === 0) return null;
+    return { jobs };
+  }, [panel, stoppedTasks]);
   useEffect(() => {
     if (!visible) return;
     let cancelled = false;
@@ -518,11 +1016,14 @@ export function ChatPane({
       void native
         .agentPanel(tab.tool, tab.sessionId)
         .then((next) => {
-          if (!cancelled) setPanel(next);
+          if (cancelled) return;
+          setPanel(next);
+          setPanelError(null);
         })
-        .catch(() => {
-          // A store that cannot be read leaves the strip as it was; the transcript already says
-          // whatever it can say about the same session.
+        // The rows on screen stay: a read that failed says nothing about the work it could not
+        // see. What it does say is put beside them.
+        .catch((failure: unknown) => {
+          if (!cancelled) setPanelError(String(failure));
         });
     };
     load();
@@ -533,14 +1034,18 @@ export function ChatPane({
     };
   }, [visible, tab.tool, tab.sessionId]);
 
-  // A turn that just ended may have started or finished work: ask once more, without waiting.
+  // A turn that just ended may have started or finished work: ask once more, without waiting. A
+  // hidden pane asks nothing - the four-second poll covers it when the reader comes back.
   useEffect(() => {
-    if (live.running) return;
+    if (live.running || !visible) return;
     void native
       .agentPanel(tab.tool, tab.sessionId)
-      .then(setPanel)
-      .catch(() => undefined);
-  }, [live.running, tab.tool, tab.sessionId]);
+      .then((next) => {
+        setPanel(next);
+        setPanelError(null);
+      })
+      .catch((failure: unknown) => setPanelError(String(failure)));
+  }, [live.running, visible, tab.tool, tab.sessionId]);
 
   /**
    * Send one message into the session.
@@ -567,12 +1072,20 @@ export function ChatPane({
       if (tab.tool === "pi") {
         if (tab.cwd === undefined) throw new Error(t("chat.cwdUnknown"));
         await native.piSend(tab.sessionId, tab.cwd, text, attachments);
-        // Pi records a queued message only when the current turn ends, so show it now; the
-        // later `message_end` settles this bubble rather than adding a second one.
-        setLive((current) => ({
-          ...current,
-          blocks: [...current.blocks, optimisticUser(text, Date.now())],
-        }));
+        // Pi records a queued message only when the current turn ends, so show it now - unless
+        // its own echo already arrived while this call was in flight, which happens whenever the
+        // agent is idle. Appending unconditionally is what drew the message twice.
+        setLive((current) => {
+          const already = current.blocks.some(
+            (block) => block.role === "user" && block.text === text,
+          );
+          return already
+            ? current
+            : {
+                ...current,
+                blocks: [...current.blocks, optimisticUser(text, Date.now())],
+              };
+        });
         return;
       } else {
         await native.chatSend(tab.sessionId, text, attachments);
@@ -594,6 +1107,47 @@ export function ChatPane({
       await native.chatInterrupt(tab.sessionId);
     }
   }, [tab.tool, tab.sessionId]);
+
+  /** Stop one of the jobs the panel lists, then read the panel again so the chip goes away. */
+  const cancelJob = useCallback(
+    (job: SessionPanel["jobs"][number]) => {
+      if (job.cancel === "job") {
+        void native
+          .chatCancelJob(job.id)
+          .then(() => reloadPanel())
+          .catch((failure: unknown) => setPanelError(String(failure)));
+        return;
+      }
+      if (job.cancel === "task") {
+        // A `stop_task` is a control request, not a tool call: the CLI writes no `TaskStop` line
+        // for it, so the row is ended here rather than waiting for a record that never comes. It
+        // is ended *after* the CLI accepted it - hiding a row on a request that failed is how a
+        // task the reader thought they had stopped keeps running.
+        void native
+          .claudeStopTask(tab.sessionId, job.id)
+          .then(() => {
+            setStoppedTasks((current) => [...current, job.id].slice(-20));
+            reloadPanel();
+          })
+          .catch((failure: unknown) => setPanelError(String(failure)));
+        return;
+      }
+      if (job.cancel === "pid") {
+        void native
+          .piKillProcess(tab.sessionId, Number(job.id))
+          .then(() => {
+            setStoppedTasks((current) => [...current, job.id].slice(-20));
+            reloadPanel();
+          })
+          .catch((failure: unknown) => setPanelError(String(failure)));
+        return;
+      }
+      // A tool call the session is still in has no handle of its own, so stopping the turn is
+      // what ends it; the transcript then says what happened to it.
+      void stop();
+    },
+    [reloadPanel, stop, tab.sessionId],
+  );
 
   const replyClaude = useCallback(async (requestId: string, decision: "allow" | "deny", answers?: string[][]) => {
     await native.claudePermissionReply(tab.sessionId, requestId, decision, answers);
@@ -658,16 +1212,31 @@ export function ChatPane({
   const replyQuestion = async (form: SessionForm, answer: QuestionAnswer | null) => {
     const submittedAt = Date.now();
     if (tab.tool === "pi") {
-      let response: { value?: string; confirmed?: boolean; cancelled?: boolean };
-      if (answer === null) {
-        response = { cancelled: true };
+      // A held `ask_user` call answers several questions at once, in the order it asked them.
+      if (form.id.startsWith("ask:")) {
+        const answers = answer === null ? [] : form.fields.map(({ key }) => {
+          const value = answer[key];
+          return typeof value === "boolean" ? String(value) : String(value ?? "");
+        });
+        await native.piAnswerAsk(tab.sessionId, answers);
+        // The card is gone once it has been answered: the call it was drawn for is complete, and
+        // leaving it up would let the reader submit into a call that no longer holds questions.
+        setLive((current) => ({
+          ...current,
+          permissions: current.permissions.filter((item) => item.id !== form.id),
+        }));
       } else {
-        const value = answer["0"];
-        if (typeof value === "boolean") response = { confirmed: value };
-        else if (typeof value === "string") response = { value };
-        else throw new Error(t("chat.questionUnsupported"));
+        let response: { value?: string; confirmed?: boolean; cancelled?: boolean };
+        if (answer === null) {
+          response = { cancelled: true };
+        } else {
+          const value = answer["0"];
+          if (typeof value === "boolean") response = { confirmed: value };
+          else if (typeof value === "string") response = { value };
+          else throw new Error(t("chat.questionUnsupported"));
+        }
+        await replyPiDialog(form.id, response);
       }
-      await replyPiDialog(form.id, response);
     } else if (tab.tool === "claude") {
       const answers = answer === null ? undefined : form.fields.map(({ key }) => {
         const value = answer[key];
@@ -791,8 +1360,23 @@ export function ChatPane({
       }
       if (tab.tool === "pi") return;
     }
-    if (stick.current) virtualizer.scrollToIndex(last, { align: "end" });
+    if (stick.current) {
+      virtualizer.scrollToIndex(last, { align: "end" });
+      // The turn's clock sits under the last row rather than inside the virtual list, so
+      // scrolling to the last index leaves it below the fold - under the composer.
+      const el = scrollRef.current;
+      if (el) requestAnimationFrame(() => { el.scrollTop = el.scrollHeight; });
+    }
   }, [items, virtualizer, tab.tool]);
+
+  // The clock appearing is not a new row, so the list does not move for it: the reader who is at
+  // the bottom has to be taken to the bottom again, or the line shows up cut off.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the effect reads no value from these; it re-runs when they change, which is the point - a new clock or a settled stat changes the height under the fold
+  useEffect(() => {
+    if (!stick.current) return;
+    const el = scrollRef.current;
+    if (el) requestAnimationFrame(() => { el.scrollTop = el.scrollHeight; });
+  }, [live.running, turnStats]);
 
   /**
    * Why a claude send is not offered, if it is not.
@@ -830,7 +1414,7 @@ export function ChatPane({
             setDensity(next);
             saveDensity(next);
           }}
-          className="shrink-0 rounded border border-border/60 px-1.5 py-0.5 text-[10px] hover:bg-accent/40"
+          className="inline-flex h-[18px] shrink-0 items-center justify-center rounded border border-border/60 px-1.5 py-0 leading-none text-[10px] hover:bg-accent/40"
         >
           {t(`chat.density.${density}`)}
         </button>
@@ -870,6 +1454,7 @@ export function ChatPane({
             {virtualizer.getVirtualItems().map((entry) => {
               const item = items[entry.index];
               if (!item) return null;
+              const line = turnLines.get(entry.index);
               return (
                 <div
                   key={entry.key}
@@ -905,11 +1490,45 @@ export function ChatPane({
                       onRecall={recall}
                     />
                   )}
+                  {/* What this turn came to, under the answer it belongs to. It is drawn like a
+                      folded thought - the same size and colour - because it is the same kind of
+                      aside: what the agent was doing, not what it said. The copy of the answer
+                      sits at its left, where the reader reaches for it after reading the turn. */}
+                  {line === undefined ? null : (
+                    <p
+                      data-chat-turn-stat=""
+                      className="flex items-center gap-1.5 pt-1 pb-2 text-[11px] font-semibold text-muted-foreground"
+                    >
+                      {line.answer === "" ? null : <TurnCopy text={line.answer} />}
+                      <span>{turnLineText(line.turn)}</span>
+                    </p>
+                  )}
                 </div>
               );
             })}
           </div>
         )}
+        {/* The turn that is running: what it is doing now, and for how long. The line for a turn
+            that has ended sits under its own answer, in the list above. */}
+        {blocks.length > 0 && live.running ? (
+          <p
+            data-chat-turn-clock=""
+            className="flex items-center gap-1.5 pt-1 pb-2 text-[11px] font-semibold text-muted-foreground"
+          >
+            <Spinner aria-label={t("chat.waiting")} className="size-3 text-muted-foreground" />
+            <span>
+              {t("chat.turnWaiting", {
+                phrase: t(
+                  BREWING[
+                    (brewing.current + Math.floor(elapsedMs / BREWING_EVERY_MS)) %
+                      BREWING.length
+                  ] ?? BREWING[0],
+                ),
+                elapsed: elapsedLabel(elapsedMs),
+              })}
+            </span>
+          </p>
+        ) : null}
         {stopped ? (
           <p data-chat-stopped="" className="pt-1 pb-2 text-[10px] text-muted-foreground">
             {t("chat.stopped")}
@@ -962,13 +1581,69 @@ export function ChatPane({
           ))}
         </div>
       ) : null}
+      {/* What a background subagent did, floating over the transcript: its record is a session of
+          its own, so reading it here beats switching tabs to find it. */}
+      {jobView === null ? null : (
+        <div
+          data-chat-job-window=""
+          // A window over the pane is a dialog: it says so, it is modal, and it is named by the
+          // row it was opened from.
+          role="dialog"
+          aria-modal="true"
+          aria-label={jobView.title}
+          className="fixed inset-0 z-50 flex items-center justify-center p-6"
+        >
+          {/* The backdrop is the control that closes: the card itself stays a plain surface. */}
+          <button
+            type="button"
+            title={t("chat.jobClose")}
+            aria-label={t("chat.jobClose")}
+            onClick={() => setJobView(null)}
+            className="absolute inset-0 cursor-default bg-black/40"
+          />
+          {/* No wider than the transcript's own column: the window explains a row of it, and one
+              that reached past the pane read as a different surface. */}
+          <div className="relative flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl">
+            <div className="flex shrink-0 items-center gap-2 border-b border-border/70 px-3 py-2">
+              <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{jobView.title}</span>
+              <button
+                ref={jobCloseRef}
+                type="button"
+                title={t("chat.jobClose")}
+                aria-label={t("chat.jobClose")}
+                onClick={() => setJobView(null)}
+                className="shrink-0 rounded px-1.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+              >
+                ×
+              </button>
+            </div>
+            {/* The wheel scrolls the record itself, and the page behind it stays put: a long
+                subagent transcript is read here, not scrolled through the transcript underneath. */}
+            <pre className="verta-doc-scroll min-h-0 flex-1 overflow-auto overscroll-contain whitespace-pre-wrap px-3 py-2 font-mono text-[11px] leading-relaxed text-foreground/90">
+              {jobView.loading
+                ? t("chat.jobLoading")
+                : jobView.failed
+                  ? t("chat.jobFailed", { reason: jobView.text })
+                  : jobView.text}
+            </pre>
+          </div>
+        </div>
+      )}
       <Composer
         tool={tab.tool}
         sessionId={tab.sessionId}
-        panel={panel}
+        tabId={tab.id}
+        // opencode's job table and claude's background tasks are read from disk; a tool call that
+        // has not answered yet is running work in the transcript itself.
+        panel={jobsPanel}
+        panelError={panelError}
+        visible={visible}
+        restore={restore}
         onSend={unavailable === null ? send : undefined}
         onStop={live.running ? stop : undefined}
         unavailable={unavailable}
+        onCancelJob={cancelJob}
+        onOpenJob={openJob}
         // Inside the box, on its own row: what the next turn runs with belongs with the message
         // about to be sent, not in the header above the transcript.
         settings={
@@ -981,10 +1656,43 @@ export function ChatPane({
               piSettings={piSettings}
               visible={visible}
               running={live.running}
+              // The app restarts the terminal behind the transcript, where nobody is watching it.
+              onTerminalStale={() => storeMovedRef.current()}
             />
           ) : undefined
         }
       />
     </div>
+  );
+}
+
+/** The copy of one turn's answer, at the left of the line that says what the turn cost. */
+function TurnCopy({ text }: { text: string }) {
+  const t = useT();
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      data-chat-copy=""
+      title={copied ? t("chat.copied") : t("chat.copy")}
+      aria-label={copied ? t("chat.copied") : t("chat.copy")}
+      onClick={() => {
+        void copyToClipboard(text).then(
+          () => {
+            setCopied(true);
+            window.setTimeout(() => setCopied(false), 1500);
+          },
+          // A clipboard the webview refuses loses the copy, not the text.
+          () => undefined,
+        );
+      }}
+      className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+    >
+      <HugeiconsIcon
+        icon={copied ? Tick02Icon : Copy01Icon}
+        size={12}
+        strokeWidth={1.75}
+      />
+    </button>
   );
 }

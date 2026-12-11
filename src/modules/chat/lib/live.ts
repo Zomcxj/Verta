@@ -220,10 +220,27 @@ export function applyPiRecord(state: LiveState, record: unknown): LiveState {
     const index = typeof update.contentIndex === "number" ? update.contentIndex : 0;
     const kind = update.type === "thinking_delta" ? "reasoning" : update.type === "text_delta" ? "text" : null;
     if (kind === null || typeof update.delta !== "string") return state;
-    const id = `live:pi:${index}:${kind}`;
+    // The message id is part of the block id. Without it every turn of a conversation streamed
+    // into the same two blocks, because Pi restarts `contentIndex` at 0 for each message - so a
+    // second answer replaced the first on screen instead of following it.
+    const messageId = piMessageId(update) ?? piMessageId(event) ?? "current";
+    const id = `live:pi:${messageId}:${index}:${kind}`;
     const existing = state.blocks.find((block) => block.id === id);
     const block: ConversationBlock = { id, role: "assistant", kind, atMs: Date.now(), text: `${existing?.text ?? ""}${update.delta}`, tool: null, raw: null };
-    return { ...state, blocks: existing ? state.blocks.map((item) => item.id === id ? block : item) : [...state.blocks, block] };
+    if (existing) {
+      return { ...state, blocks: state.blocks.map((item) => item.id === id ? block : item) };
+    }
+    // Pi streams a message's parts by content index, but a later part can start before an earlier
+    // one is announced: inserting by index keeps a thought above the answer it precedes instead of
+    // leaving the text first until the turn settles.
+    const prefix = `live:pi:${messageId}:`;
+    const at = state.blocks.findIndex(
+      (item) => item.id.startsWith(prefix) && piContentIndex(item.id) > index,
+    );
+    const blocks = at === -1
+      ? [...state.blocks, block]
+      : [...state.blocks.slice(0, at), block, ...state.blocks.slice(at)];
+    return { ...state, blocks };
   }
   if (type === "message_end" && isRecord(event.message)) {
     const message = event.message;
@@ -236,15 +253,24 @@ export function applyPiRecord(state: LiveState, record: unknown): LiveState {
         if (item.type === "thinking" && typeof item.thinking === "string") return [{ id: `${id}:${index}`, role: "assistant", kind: "reasoning", atMs, text: item.thinking, tool: null, raw: null }];
         return [];
       });
-      return { ...state, blocks: [...state.blocks.filter((block) => !/^live:pi:\d+:/.test(block.id)), ...settled] };
+      // Only this message's streamed blocks are settled: the pattern carries the message id, so a
+      // previous turn's blocks are left where they are.
+      const streaming = new RegExp(`^live:pi:${escapeRegExp(id)}:\\d+:`);
+      return { ...state, blocks: [...state.blocks.filter((block) => !streaming.test(block.id)), ...settled] };
     }
     if (message.role === "user") {
       const atMs = typeof message.timestamp === "number" ? message.timestamp : Date.now();
       const text = userMessageText(message.content);
       // A queued follow-up is shown as soon as it is accepted; the RPC copy settles that same
       // bubble rather than adding a second one when the agent finally records the message.
+      //
+      // Both optimistic prefixes are matched. The pane's own is `live:user:`; pi's echo of the
+      // same message is `live:pi:user:`, and matching only the first left the reader looking at
+      // their message twice until the next read from the store collapsed the pair.
       const kept = state.blocks.filter((block) => !(
-        block.id.startsWith("live:user:") && block.role === "user" && block.text === text
+        (block.id.startsWith("live:user:") || block.id.startsWith("live:pi:user:")) &&
+        block.role === "user" &&
+        block.text === text
       ));
       return { ...state, blocks: [...kept, { id: `live:pi:user:${atMs}:${kept.length}`, role: "user", kind: "text", atMs, text, tool: null, raw: null }] };
     }
@@ -532,21 +558,28 @@ function withClaudeText(
   const id = `live:${state.streamingMessage ?? "current"}:${kind}`;
   const index = state.blocks.findIndex((block) => block.id === id);
   if (index === -1) {
-    return {
-      ...state,
-      blocks: [
-        ...state.blocks,
-        {
-          id,
-          role: "assistant",
-          kind,
-          atMs: Date.now(),
-          text,
-          tool: null,
-          raw: null,
-        },
-      ],
+    const block: ConversationBlock = {
+      id,
+      role: "assistant",
+      kind,
+      atMs: Date.now(),
+      text,
+      tool: null,
+      raw: null,
     };
+    // A thought that settles after the answer has already streamed still belongs above it: the
+    // order is the message's, not the order the two happened to arrive in.
+    if (kind === "reasoning") {
+      const textId = `live:${state.streamingMessage ?? "current"}:text`;
+      const at = state.blocks.findIndex((item) => item.id === textId);
+      if (at !== -1) {
+        return {
+          ...state,
+          blocks: [...state.blocks.slice(0, at), block, ...state.blocks.slice(at)],
+        };
+      }
+    }
+    return { ...state, blocks: [...state.blocks, block] };
   }
   const blocks = state.blocks.slice();
   blocks[index] = {
@@ -591,6 +624,29 @@ function withClaudeTool(
     tool: typeof update === "function" ? update(block.tool) : update,
   };
   return { ...state, blocks };
+}
+
+/** The id Pi gives one message, wherever the shape puts it. */
+function piMessageId(value: Record<string, unknown>): string | undefined {
+  for (const key of ["messageId", "id", "messageID"]) {
+    const found = value[key];
+    if (typeof found === "string" && found !== "") return found;
+  }
+  const nested = value.message;
+  if (isRecord(nested)) return piMessageId(nested);
+  return undefined;
+}
+
+/** A string a `RegExp` treats literally. */
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** The content index a streamed pi block was written at, for ordering one message's parts. */
+function piContentIndex(id: string): number {
+  const parts = id.split(":");
+  const index = Number(parts[3]);
+  return Number.isFinite(index) ? index : Number.MAX_SAFE_INTEGER;
 }
 
 /** The id claude gives one message, when the shape carries one. */

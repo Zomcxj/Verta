@@ -55,13 +55,19 @@ export function loadRecalled(tool: string, sessionId: string): Recall[] {
   }
 }
 
+/**
+ * Everything from a message onward.
+ *
+ * A recall is the agent's own rewind: rolling back to a point in the conversation means that point
+ * and every turn after it, not just the reply that followed. Anything left behind would be a reply
+ * to a question the reader has just taken back, which is exactly the state rewind exists to avoid.
+ */
 export function turnOf(
   blocks: readonly ConversationBlock[],
   block: ConversationBlock,
 ): ConversationBlock[] {
   const at = blocks.findIndex((item) => item.id === block.id);
-  const nextUser = blocks.findIndex((item, index) => index > at && item.role === "user");
-  return at < 0 ? [block] : [...blocks.slice(at, nextUser < 0 ? undefined : nextUser)];
+  return at < 0 ? [block] : [...blocks.slice(at)];
 }
 
 export function isRecalled(recalled: readonly Recall[], block: ConversationBlock): boolean {

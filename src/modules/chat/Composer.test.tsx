@@ -38,6 +38,7 @@ describe("Composer", () => {
       createElement(Composer, {
         tool: "opencode",
         sessionId: "ses_1",
+        tabId: 1,
         onSend: async () => {},
       }),
     );
@@ -51,6 +52,7 @@ describe("Composer", () => {
       createElement(Composer, {
         tool: "opencode",
         sessionId: "ses_2",
+        tabId: 1,
         onSend: async () => {},
       }),
     );
@@ -63,6 +65,7 @@ describe("Composer", () => {
       createElement(Composer, {
         tool: "opencode",
         sessionId: "ses_1",
+        tabId: 1,
         onSend: async () => {},
       }),
     );
@@ -75,6 +78,7 @@ describe("Composer", () => {
       createElement(Composer, {
         tool: "claude",
         sessionId: "ses-abc",
+        tabId: 1,
         onSend: async () => {},
       }),
     );
@@ -91,6 +95,7 @@ describe("Composer", () => {
       createElement(Composer, {
         tool: "opencode",
         sessionId: "ses_1",
+        tabId: 1,
         onSend: async () => {},
         onStop: async () => {},
       }),
@@ -106,6 +111,7 @@ describe("Composer", () => {
       createElement(Composer, {
         tool: "claude",
         sessionId: "ses-abc",
+        tabId: 1,
         unavailable: reason,
       }),
     );

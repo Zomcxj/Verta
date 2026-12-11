@@ -1,6 +1,7 @@
 import type { ConversationBlock } from "@/lib/native";
 import { describe, expect, it } from "vitest";
 import { applyClaudeLine, applyEvent, applyPiRecord, emptyLive, readChatEvent } from "./live";
+import { optimisticUser } from "./optimistic";
 
 function event(type: string, data: Record<string, unknown>, created = 1000) {
   return { id: "evt_1", created, type, data };
@@ -19,6 +20,37 @@ function blocksOf(state: { blocks: ConversationBlock[] }): ConversationBlock[] {
 }
 
 describe("applyPiRecord", () => {
+  it("keeps a second turn's answer instead of replacing the first", () => {
+    // Pi restarts `contentIndex` at 0 for every message, so a block id without the message id made
+    // turn two overwrite turn one - which looked like "the answer switches" rather than "the
+    // conversation grows".
+    const delta = (messageId: string, text: string) => ({
+      type: "message_update",
+      messageId,
+      assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: text },
+    });
+    let state = applyPiRecord(emptyLive([]), delta("m1", "first answer"));
+    state = applyPiRecord(state, delta("m2", "second answer"));
+    const answers = state.blocks.filter((block) => block.role === "assistant");
+    expect(answers.map((block) => block.text)).toEqual(["first answer", "second answer"]);
+  });
+
+  it("settles the pane's own optimistic bubble instead of adding a second one", () => {
+    // What the reader saw happen: the pane adds its bubble on send, Pi echoes the same message
+    // back, and for one render the message was on screen twice.
+    let state = {
+      ...emptyLive([]),
+      blocks: [optimisticUser("ship it", 1)],
+    };
+    state = applyPiRecord(state, {
+      type: "message_end",
+      message: { role: "user", timestamp: 2, content: "ship it" },
+    });
+    const mine = state.blocks.filter((block) => block.role === "user");
+    expect(mine).toHaveLength(1);
+    expect(mine[0].text).toBe("ship it");
+  });
+
   it("keeps the sent prompt and shows one tool block when Pi starts executing it", () => {
     let state = applyPiRecord(emptyLive([]), {
       type: "message_end", message: { role: "user", timestamp: 1, content: "Ask a question" },

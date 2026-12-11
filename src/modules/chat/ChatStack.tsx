@@ -9,6 +9,8 @@ type Props = {
   onToggleView: (tabId: number) => void;
   /** A pane reports whether a reply is streaming, so the switch can refuse while it is. */
   onStreamingChange: (tabId: number, streaming: boolean) => void;
+  /** A pane changed the session's own store, so the terminal behind it has to read it again. */
+  onStoreMoved: (tabId: number) => void;
 };
 
 /**
@@ -21,6 +23,7 @@ export function ChatStack({
   activeId,
   onToggleView,
   onStreamingChange,
+  onStoreMoved,
 }: Props) {
   const chats = tabs.filter((t): t is ChatTab => t.kind === "chat" && !t.cold);
   if (chats.length === 0) return null;
@@ -46,6 +49,7 @@ export function ChatStack({
               onStreamingChange={(streaming) =>
                 onStreamingChange(tab.id, streaming)
               }
+              onStoreMoved={() => onStoreMoved(tab.id)}
             />
           </div>
         );

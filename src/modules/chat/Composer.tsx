@@ -1,18 +1,19 @@
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { cn } from "@/lib/utils";
-import { copyToClipboard } from "@/lib/clipboard";
+import { bringWindowForward } from "@/lib/windowFocus";
 import { type Attachment, native, type SessionPanel } from "@/lib/native";
 import { useT } from "@/modules/i18n";
 import type { ChatTool } from "@/modules/chat/lib/tools";
 import {
   ArrowUp01Icon,
-  Copy01Icon,
   PlusSignIcon,
   StopIcon,
 } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { droppedFiles, pastedFiles, pickFiles, type PickedFile } from "./lib/attachments";
-import { composerChipClass, composerChipClassLg, composerListClass, JobsChips } from "./SessionStatus";
+import { rememberBox } from "./lib/composerBridge";
+import { composerChipClass, composerListClass, JobsChips } from "./SessionStatus";
 import {
   draftKey,
   isDraftSaveShortcut,
@@ -28,6 +29,8 @@ import {
 type Props = {
   tool: ChatTool;
   sessionId: string;
+  /** The tab this box belongs to, so the app can hand its words over on a view switch. */
+  tabId: number;
   /** Sends the text and whatever is attached; absent for a tool this pane cannot send to. */
   onSend?: (text: string, attachments: Attachment[]) => Promise<void>;
   /**
@@ -42,8 +45,23 @@ type Props = {
   unavailable?: string | null;
   /** Drawn along the box's bottom row, beside the attach button: a session's model and effort. */
   settings?: React.ReactNode;
+  /** Why the running-jobs strip could not be read, when it could not be. */
+  panelError?: string | null;
+  /** Whether this pane is the surface on screen; a hidden one keeps nothing attached. */
+  visible?: boolean;
   /** Drawn at the box's top-left: what the session left running beside this conversation. */
   panel?: SessionPanel | null;
+  /** Stop one of the jobs the panel lists. */
+  onCancelJob?: (job: SessionPanel["jobs"][number]) => void;
+  /** Open what a background subagent did, in a window of its own. */
+  onOpenJob?: (job: SessionPanel["jobs"][number]) => void;
+  /**
+   * Words to put back in the box, with a stamp so the same words can be restored twice.
+   *
+   * A recalled message was written here, so a recall ends with it here again, ready to be sent
+   * differently rather than retyped.
+   */
+  restore?: { text: string; at: number };
 };
 
 /** How long "saved" or "copied" stays up. */
@@ -64,11 +82,17 @@ const HINT_MS = 2000;
 export function Composer({
   tool,
   sessionId,
+  tabId,
   onSend,
   onStop,
   unavailable,
   settings,
   panel = null,
+  panelError = null,
+  visible = true,
+  onCancelJob,
+  onOpenJob,
+  restore,
 }: Props) {
   const t = useT();
   const key = draftKey(tool, sessionId);
@@ -77,16 +101,49 @@ export function Composer({
   /** What the reader set aside: messages that were in the box and are waiting for their turn. */
   const [stash, setStash] = useState<StashedDraft[]>(() => loadStash(kept));
   const [stashOpen, setStashOpen] = useState(false);
-  const [hint, setHint] = useState<"none" | "saved" | "copied">("none");
+  const [hint, setHint] = useState<"none" | "saved">("none");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** What is going with the next message. Rust decides whether each can travel at all. */
   const [attached, setAttached] = useState<Attachment[]>([]);
+  /** Paths the agent must read itself: folders and office files the pane cannot inline. */
+  const [paths, setPaths] = useState<PickedFile[]>([]);
   /** Whether a file is being dragged over the box right now. */
   const [dragging, setDragging] = useState(false);
-  const timer = useRef<number | null>(null);
+  /**
+   * What is attached belongs to the box that is on screen.
+   *
+   * A tab is hidden, not unmounted, so attachments and dropped paths stayed in the state of a pane
+   * the reader had left - and the next message in that session carried files chosen for another
+   * view, or for another day. Leaving the pane drops them, the way closing a dialog would.
+   */
+  useEffect(() => {
+    if (visible) return;
+    setAttached([]);
+    setPaths([]);
+  }, [visible]);
 
-  const showHint = useCallback((next: "saved" | "copied") => {
+  // What the box holds, where the app can take it when the view is switched: the terminal is the
+  // same session, so a message half-written here belongs there too.
+  const tabIdRef = useRef(tabId);
+  tabIdRef.current = tabId;
+  useEffect(() => {
+    rememberBox(tabIdRef.current, {
+      text,
+      paths: paths.map((item) => item.path),
+    });
+  }, [text, paths]);
+
+  const timer = useRef<number | null>(null);
+  /** The box itself, so a restored message leaves the caret in it. */
+  const boxRef = useRef<HTMLTextAreaElement | null>(null);
+  /** The words and the stash as they are now, for effects that must not re-run on every edit. */
+  const textRef = useRef(text);
+  textRef.current = text;
+  const stashRef = useRef(stash);
+  stashRef.current = stash;
+
+  const showHint = useCallback((next: "saved") => {
     setHint(next);
     if (timer.current !== null) window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
@@ -106,14 +163,6 @@ export function Composer({
     saveDraft(key, text);
     showHint("saved");
   }, [key, text, showHint]);
-
-  const copy = useCallback(() => {
-    void copyToClipboard(text).then(
-      () => showHint("copied"),
-      // A clipboard the webview refuses loses the copy, not the draft.
-      () => undefined,
-    );
-  }, [text, showHint]);
 
   // A pane pointed at another session shows that session's stash, not the one it was on.
   useEffect(() => {
@@ -165,6 +214,29 @@ export function Composer({
     [kept, stash],
   );
 
+  /**
+   * Put a recalled message back in the box.
+   *
+   * A recall takes the reader's own words off the transcript, and they were written here, so they
+   * end up here again - ready to be sent differently rather than retyped. Whatever is already in
+   * the box is not thrown away to make room: it goes onto the stash list, exactly as bringing a
+   * stashed message back does.
+   */
+  useEffect(() => {
+    if (restore === undefined) return;
+    const current = textRef.current.trim();
+    if (current !== "" && current !== restore.text) {
+      const next = [...stashRef.current, { id: newStashId(), text: current }];
+      setStash(next);
+      saveStash(kept, next);
+    }
+    setText(restore.text);
+    saveDraft(key, restore.text);
+    setStashOpen(false);
+    setHint("none");
+    boxRef.current?.focus();
+  }, [restore, kept, key]);
+
   const sendStashed = async (item: StashedDraft) => {
     if (onSend === undefined || busy) return;
     setBusy(true);
@@ -196,25 +268,90 @@ export function Composer({
             ? current
             : [...current, described],
         );
-      } catch (failure) {
-        setError(String(failure));
+      } catch {
+        // A folder, or an office file the pane cannot inline: the agent can still read it from
+        // disk, so it travels as a path and the chip shows only its name.
+        setPaths((current) =>
+          current.some((item) => item.path === file.path) ? current : [...current, file],
+        );
       }
     }
   }, []);
 
+  // A folder cannot be read by the webview's HTML5 drop: only Tauri's own drag-drop reports its
+  // path. The listener is the window's, so it only acts when the pointer is over this box.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    const overComposer = (x: number, y: number) => {
+      let lx = x;
+      let ly = y;
+      if (x > window.innerWidth || y > window.innerHeight) {
+        const dpr = window.devicePixelRatio || 1;
+        lx = x / dpr;
+        ly = y / dpr;
+      }
+      return document.elementFromPoint(lx, ly)?.closest("[data-chat-drop-zone]") != null;
+    };
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        const payload = event.payload;
+        if (payload.type === "enter" || payload.type === "over") {
+          setDragging(overComposer(payload.position.x, payload.position.y));
+          return;
+        }
+        if (payload.type === "leave") {
+          setDragging(false);
+          return;
+        }
+        if (payload.type === "drop") {
+          setDragging(false);
+          if (payload.paths.length === 0) return;
+          if (!overComposer(payload.position.x, payload.position.y)) return;
+          bringWindowForward();
+          void attach(droppedFiles(payload.paths));
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      setDragging(false);
+      unlisten?.();
+    };
+  }, [attach]);
+
   const send = useCallback(() => {
     const outgoing = text.trim();
     // A picture with no words is a message; an empty box with nothing attached is not.
-    if (onSend === undefined || (outgoing === "" && attached.length === 0) || busy) return;
+    if (
+      onSend === undefined ||
+      (outgoing === "" && attached.length === 0 && paths.length === 0) ||
+      busy
+    ) {
+      return;
+    }
+    // Paths the agent must read itself are appended to the message: there is no content block for
+    // a folder, and the agent already knows how to open a path.
+    const body =
+      paths.length === 0
+        ? outgoing
+        : `${outgoing}${outgoing === "" ? "" : "\n\n"}${paths
+            .map((item) => `Attached: ${item.path}`)
+            .join("\n")}`;
     setBusy(true);
     setError(null);
-    void onSend(outgoing, attached)
+    void onSend(body, attached)
       .then(() => {
         // The draft is only cleared once the service has taken the message: a send that failed
         // must leave the reader's words where they were.
         saveDraft(key, "");
         setText("");
         setAttached([]);
+        setPaths([]);
       })
       .catch((failure: unknown) => {
         setError(String(failure));
@@ -222,7 +359,7 @@ export function Composer({
       .finally(() => {
         setBusy(false);
       });
-  }, [attached, busy, key, onSend, text]);
+  }, [attached, busy, key, onSend, paths, text]);
 
   const stop = useCallback(() => {
     if (onStop === undefined || busy) return;
@@ -238,7 +375,9 @@ export function Composer({
   }, [busy, onStop]);
 
   const canSend =
-    onSend !== undefined && (text.trim() !== "" || attached.length > 0) && !busy;
+    onSend !== undefined &&
+    (text.trim() !== "" || attached.length > 0 || paths.length > 0) &&
+    !busy;
   const running = onStop !== undefined;
 
   return (
@@ -263,8 +402,15 @@ export function Composer({
         void attach(droppedFiles(paths));
       }}
     >
+      {/* The box sits in the transcript's own reading column, not stretched across the pane: the
+          thing being written answers the thing being read, so the two should line up. */}
+      <div data-chat-drop-zone="" className="mx-auto w-full max-w-3xl">
       <JobsChips
         panel={panel}
+        tool={tool}
+        error={panelError}
+        onCancelJob={onCancelJob}
+        onOpenJob={onOpenJob}
         extraChip={stash.length > 0 ? (
             <button
               type="button"
@@ -272,9 +418,13 @@ export function Composer({
               title={t("chat.stashHint")}
               aria-expanded={stashOpen}
               onClick={() => setStashOpen((current) => !current)}
-              className={composerChipClassLg}
+              // The same chip as the counts beside it: one row of controls is one size, and a count
+              // that was set larger than its neighbours read as a different kind of thing.
+              className={composerChipClass}
             >
-              {t("chat.stashCount", { count: stash.length })}
+              {stash.length === 1
+                ? t("chat.stashCountOne")
+                : t("chat.stashCount", { count: stash.length })}
             </button>
         ) : null}
         extraList={stashOpen && stash.length > 0 ? (
@@ -321,11 +471,16 @@ export function Composer({
         data-chat-composer=""
         data-chat-dragging={dragging ? "" : undefined}
         className={cn(
-          "rounded-xl border bg-card/60 px-2.5 pt-2 pb-1.5 transition-colors",
+          // The box reads as a surface above the transcript rather than a hole in it: a hairline
+          // highlight on its top edge and a soft shadow under it, deepening while the reader is
+          // writing in it. Shadows are spelled out because the theme's own scale is flat.
+          "rounded-xl border bg-card/80 px-2.5 pt-2 pb-1.5 transition-[box-shadow,border-color,background-color] duration-150",
+          "shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_2px_4px_-2px_rgba(0,0,0,0.35),0_12px_28px_-16px_rgba(0,0,0,0.55)]",
+          "focus-within:shadow-[inset_0_1px_0_rgba(255,255,255,0.09),0_4px_10px_-4px_rgba(0,0,0,0.4),0_18px_40px_-20px_rgba(0,0,0,0.65)]",
           dragging ? "border-ring bg-accent/30" : "border-border/70",
         )}
       >
-        {attached.length === 0 ? null : (
+        {attached.length === 0 && paths.length === 0 ? null : (
           <div className="mb-1.5 flex flex-wrap gap-1">
             {attached.map((item) => (
               <span
@@ -351,9 +506,35 @@ export function Composer({
                 </button>
               </span>
             ))}
+            {paths.map((item) => (
+              <span
+                key={item.path}
+                data-chat-attachment="path"
+                className="flex max-w-full items-center gap-1 rounded-md bg-accent/50 px-1.5 py-0.5 text-[10px]"
+              >
+                {/* The kind is not spelled out here: a folder or a file is what its name says,
+                    and a leading "path" read as a field label rather than as part of the message. */}
+                <span className="max-w-48 truncate" title={item.path}>
+                  {item.name}
+                </span>
+                <button
+                  type="button"
+                  title={t("chat.detach")}
+                  onClick={() =>
+                    setPaths((current) =>
+                      current.filter((other) => other.path !== item.path),
+                    )
+                  }
+                  className="shrink-0 rounded px-0.5 text-muted-foreground hover:bg-accent"
+                >
+                  ×
+                </button>
+              </span>
+            ))}
           </div>
         )}
         <textarea
+          ref={boxRef}
           value={text}
           rows={2}
           placeholder={t("chat.draftPlaceholder")}
@@ -399,11 +580,7 @@ export function Composer({
           {settings}
           <span className="flex-1" />
           <span className="shrink-0 text-[10px] text-muted-foreground">
-            {hint === "saved"
-              ? t("chat.draftSaved")
-              : hint === "copied"
-                ? t("chat.draftCopied")
-                : null}
+            {hint === "saved" ? t("chat.draftSaved") : null}
           </span>
           <button
             type="button"
@@ -414,16 +591,6 @@ export function Composer({
             className="shrink-0 rounded px-1 text-[10px] text-muted-foreground hover:bg-accent/60 hover:text-foreground disabled:opacity-40"
           >
             {t("chat.stash")}
-          </button>
-          <button
-            type="button"
-            disabled={text === ""}
-            title={t("chat.copyDraft")}
-            aria-label={t("chat.copyDraft")}
-            onClick={copy}
-            className="grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent/60 hover:text-foreground disabled:opacity-40"
-          >
-            <HugeiconsIcon icon={Copy01Icon} size={13} strokeWidth={2} />
           </button>
           {running ? (
             <button
@@ -452,6 +619,7 @@ export function Composer({
       {unavailable === null || unavailable === undefined ? null : (
         <p className="mt-1 px-1 text-[10px] text-muted-foreground">{unavailable}</p>
       )}
+      </div>
     </div>
   );
 }

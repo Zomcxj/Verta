@@ -29,15 +29,18 @@ describe("recalled chat messages", () => {
     expect(loadRecalled("claude", "ses-a")).toEqual([]);
   });
 
-  it("selects the user's words and everything before the next message from the reader", () => {
+  it("selects the user's words and everything after them", () => {
     const user = sent("u1", 1);
     const thought: ConversationBlock = { ...sent("a1", 2), role: "assistant", text: "thinking" };
     const reply: ConversationBlock = { ...sent("a2", 3), role: "assistant", text: "done" };
     const next = sent("u2", 4);
+    // A rewind takes the point and every turn after it: leaving a later turn behind would leave a
+    // reply to a question the reader has just taken back.
     expect(turnOf([user, thought, reply, next], user).map((block) => block.id)).toEqual([
       "u1",
       "a1",
       "a2",
+      "u2",
     ]);
     expect(turnOf([user, thought, reply, next], next).map((block) => block.id)).toEqual(["u2"]);
   });

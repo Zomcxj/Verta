@@ -131,11 +131,19 @@ describe("BlockView density", () => {
       createElement(BlockView, { source: SOURCE, block: user, onRecall: () => {} }),
     );
     expect(out).toContain('data-chat-recall=""');
-    // The icon is centred inside the bubble, not hung off one side.
+    // The actions hang under the bubble's right edge, outside it: inside, they took a line of the
+    // message being read.
     expect(out.indexOf("bg-accent/50")).toBeLessThan(out.indexOf("data-chat-recall"));
-    expect(out).toContain("justify-center");
-    // The agent's own words are never the reader's to take back.
-    expect(html(block({ text: "done" }))).not.toContain("data-chat-recall");
+    // Right-aligned under the bubble, not centred in the pane.
+    expect(out).toContain("justify-end");
+    expect(out).toContain("ml-auto");
+    // Every message can be copied, and the reader's own can also be taken back.
+    expect(out).toContain('data-chat-copy=""');
+    // The agent's own words are never the reader's to take back, and the copy of an answer now
+    // sits on the turn line below it, so the answer block carries neither action.
+    const answer = html(block({ text: "done" }));
+    expect(answer).not.toContain("data-chat-recall");
+    expect(answer).not.toContain('data-chat-copy=""');
   });
 
   it("cycles folded, hidden, open and back", () => {

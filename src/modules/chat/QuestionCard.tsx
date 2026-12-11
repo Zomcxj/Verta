@@ -3,7 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { QuestionAnswer, QuestionField, QuestionValue, SessionForm } from "@/lib/native";
 import { useT } from "@/modules/i18n";
-import { activeFields, formAnswer, type QuestionDraft } from "./lib/questions";
+import { activeFields, completeAnswer, type QuestionDraft } from "./lib/questions";
 
 export function QuestionCard({ form, onReply, continueValue, focusText }: {
   form: SessionForm;
@@ -22,9 +22,25 @@ export function QuestionCard({ form, onReply, continueValue, focusText }: {
   ));
   const [busy, setBusy] = useState<"submit" | "skip" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /**
+   * Which question is on screen.
+   *
+   * One at a time, the way the CLI asks them: a card holding several questions is answered a step
+   * at a time with the arrows, and only the last step submits. Every answer is kept in `values`,
+   * so going back shows what was already picked instead of starting over.
+   */
+  const [step, setStep] = useState(0);
   const active = activeFields(form.fields, values);
+  const visibleFields = active.filter((field) => !field.hidden);
   const unsupported = form.fields.length === 0 || active.some((field) => field.type === "external");
-  const answer = unsupported ? null : formAnswer(active, values);
+  // Only what is on screen is answered, and every question on screen has to be answered: the card
+  // goes back as one answer or not at all.
+  const answer = unsupported ? null : completeAnswer(visibleFields, values);
+  // A single question is the whole card: no arrows, no step counter, nothing to page through.
+  const stepped = visibleFields.length > 1;
+  const at = Math.min(step, Math.max(0, visibleFields.length - 1));
+  const current = visibleFields[at];
+  const last = at >= visibleFields.length - 1;
 
   const reply = async (response: QuestionAnswer | null) => {
     if (busy !== null) return;
@@ -51,31 +67,55 @@ export function QuestionCard({ form, onReply, continueValue, focusText }: {
         if (answer !== null) void reply(answer);
       }}
     >
-      <h2 id={heading} className="break-words font-semibold" aria-live="polite">
-        {form.title || t("chat.questionTitle")}
-      </h2>
+      <div className="flex min-w-0 items-baseline justify-between gap-2">
+        <h2 id={heading} className="break-words font-semibold" aria-live="polite">
+          {form.title || t("chat.questionTitle")}
+        </h2>
+        {stepped ? (
+          <span className="shrink-0 text-[11px] text-muted-foreground">
+            {t("chat.questionStep", { current: at + 1, total: visibleFields.length })}
+          </span>
+        ) : null}
+      </div>
       {unsupported ? (
         <p className="text-muted-foreground">{t("chat.questionUnsupported")}</p>
-      ) : active.filter((field) => !field.hidden).map((field) => (
+      ) : current === undefined ? null : (
         <QuestionInput
-          key={field.key}
-          field={field}
-          hideLegend={Boolean(form.title && field.title?.trim() === form.title.trim())}
-          value={values.get(field.key)}
-          onChange={(value) => setValues((current) => new Map(current).set(field.key, value))}
+          key={current.key}
+          field={current}
+          hideLegend={Boolean(form.title && current.title?.trim() === form.title.trim())}
+          value={values.get(current.key)}
+          onChange={(value) => setValues((existing) => new Map(existing).set(current.key, value))}
           disabled={busy !== null}
         />
-      ))}
+      )}
       {error !== null ? (
         <p role="alert" className="break-words text-destructive">{t("chat.permissionFailed", { error })}</p>
       ) : null}
-      <div className="flex flex-wrap justify-end gap-1.5">
+      <div className="flex flex-wrap items-center justify-end gap-1.5">
         <Button type="button" size="xs" variant="ghost" disabled={busy !== null} onClick={() => void reply(null)}>
           {busy === "skip" ? t("chat.questionSubmitting") : t("chat.questionSkip")}
         </Button>
-        <Button type="submit" size="xs" disabled={answer === null || busy !== null}>
-          {busy === "submit" ? t("chat.questionSubmitting") : continueValue !== undefined && answer?.answer === continueValue ? t("chat.questionContinue") : t("chat.questionSubmit")}
-        </Button>
+        {stepped ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            disabled={at === 0 || busy !== null}
+            onClick={() => setStep(at - 1)}
+          >
+            {t("chat.questionPrevious")}
+          </Button>
+        ) : null}
+        {stepped && !last ? (
+          <Button type="button" size="xs" disabled={busy !== null} onClick={() => setStep(at + 1)}>
+            {t("chat.questionNext")}
+          </Button>
+        ) : (
+          <Button type="submit" size="xs" disabled={answer === null || busy !== null}>
+            {busy === "submit" ? t("chat.questionSubmitting") : continueValue !== undefined && answer?.answer === continueValue ? t("chat.questionContinue") : t("chat.questionSubmit")}
+          </Button>
+        )}
       </div>
     </form>
   );
@@ -158,6 +198,18 @@ function ChoiceInput({ field, value, onChange }: FieldProps & {
   const [checked, setChecked] = useState(() => selected.filter((choice) =>
     options.some((option) => option.value === choice),
   ));
+  /** The custom answer's own field, so the control beside it can put the cursor in it. */
+  const customRef = useRef<HTMLInputElement>(null);
+  /**
+   * Whether the custom answer is the chosen option.
+   *
+   * It is chosen before it is typed in, like any other option: a field the reader can type in
+   * without picking it would answer the question with every stray keystroke.
+   */
+  const [customChosen, setCustomChosen] = useState(() => custom.trim() !== "");
+  useEffect(() => {
+    if (customChosen) customRef.current?.focus();
+  }, [customChosen]);
 
   return (
     <div className="grid gap-1">
@@ -176,7 +228,9 @@ function ChoiceInput({ field, value, onChange }: FieldProps & {
                 setChecked(choices);
                 onChange([...new Set([...choices, ... (custom.trim() ? [custom.trim()] : [])])]);
               } else {
-                setCustom("");
+                // One answer at a time, but the custom text is the reader's own words: picking a
+                // choice takes the answer back from it and leaves the words where they were.
+                setCustomChosen(false);
                 onChange(option.value);
               }
             }}
@@ -187,30 +241,37 @@ function ChoiceInput({ field, value, onChange }: FieldProps & {
           </span>
         </label>
       ))}
-      {!multiple && !field.required && selected.length > 0 ? (
-        <Button type="button" size="xs" variant="ghost" className="w-fit" onClick={() => {
-          setCustom("");
-          onChange(undefined);
-        }}>
-          {t("chat.questionNoChoice")}
-        </Button>
-      ) : null}
       {field.custom ? (
-        <Input
-          aria-label={t("chat.questionCustom")}
-          placeholder={t("chat.questionCustom")}
-          className="h-7 rounded-md text-xs"
-          value={custom}
-          onChange={(event) => {
-            const next = event.currentTarget.value;
-            setCustom(next);
-            if (multiple) {
-              onChange([...new Set(next.trim() ? [...checked, next.trim()] : checked)]);
-            } else {
-              onChange(next.trim() || undefined);
-            }
-          }}
-        />
+        // The custom answer is an option like the others - a real radio, so the mark appears the
+        // moment it is clicked and the choice is one the keyboard can reach - and the field is
+        // dead until it is picked, so no stray keystroke answers the question.
+        <label className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 hover:bg-accent/60 has-checked:bg-accent">
+          <input
+            name={name}
+            type={multiple ? "checkbox" : "radio"}
+            aria-label={t("chat.questionCustom")}
+            className="size-3.5 shrink-0 accent-primary"
+            checked={customChosen}
+            onChange={(event) => setCustomChosen(event.currentTarget.checked)}
+          />
+          <Input
+            ref={customRef}
+            aria-label={t("chat.questionCustom")}
+            placeholder={t("chat.questionCustom")}
+            className="h-7 rounded-md text-xs"
+            value={custom}
+            disabled={!customChosen}
+            onChange={(event) => {
+              const next = event.currentTarget.value;
+              setCustom(next);
+              if (multiple) {
+                onChange([...new Set(next.trim() ? [...checked, next.trim()] : checked)]);
+              } else {
+                onChange(next.trim() || undefined);
+              }
+            }}
+          />
+        </label>
       ) : null}
     </div>
   );

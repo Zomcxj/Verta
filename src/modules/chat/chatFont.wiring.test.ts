@@ -19,9 +19,12 @@ describe("chat typography", () => {
     expect(status).toContain('className="flex min-w-0 items-center gap-2 px-1 py-0.5 text-[11px]');
   });
 
-  it("gives the stash chip one step more than the other composer chips", () => {
-    expect(status).toContain('composerChipClassLg = "shrink-0 rounded bg-foreground/5 px-1.5 py-0.5 text-[12px]');
+  it("sets every chip of the composer's control row in one size", () => {
+    // A held-back message and the running work are two counts side by side at the box's top-left,
+    // and they read as one row: one size, one weight, one colour. The stash count was set a step
+    // larger and read as a different kind of control.
+    expect(status).toContain('composerChipClass = "shrink-0 rounded bg-foreground/5 px-1.5 py-0.5 text-[11px]');
     expect(composer).toContain('data-chat-stash-toggle=""');
-    expect(composer).toContain("className={composerChipClassLg}");
+    expect(composer).toContain("className={composerChipClass}");
   });
 });

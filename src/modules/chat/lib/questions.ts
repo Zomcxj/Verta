@@ -13,9 +13,20 @@ function splitPiTitle(raw: string): { header: string; question: string } {
 }
 
 export function piQuestionForm(request: PermissionRequest): SessionForm | null {
-  const inputs = Array.isArray(request.input) ? request.input : [request.input];
+  // A held `ask_user` call arrives as one request carrying every question, which is what the pane
+  // draws as a single card. A dialog the extension opened on its own arrives as one record.
+  const card = request.input && typeof request.input === "object" && !Array.isArray(request.input)
+    ? (request.input as Record<string, unknown>).questions
+    : undefined;
+  const inputs = Array.isArray(card)
+    ? card
+    : Array.isArray(request.input) ? request.input : [request.input];
   const primary = inputs[0] && typeof inputs[0] === "object" ? inputs[0] as Record<string, unknown> : {};
-  const title = splitPiTitle(typeof primary.title === "string" ? primary.title : "").question;
+  // A held call's questions have no single title of their own; the card's heading is the first
+  // question's, and each question keeps its own field title.
+  const title = Array.isArray(card)
+    ? ""
+    : splitPiTitle(typeof primary.title === "string" ? primary.title : "").question;
   const fields: QuestionField[] = inputs.flatMap((input, index): QuestionField[] => {
     const record = input && typeof input === "object" ? input as Record<string, unknown> : {};
     const questionTitle = splitPiTitle(typeof record.title === "string" ? record.title : "").question;
@@ -57,7 +68,9 @@ export function piQuestionForm(request: PermissionRequest): SessionForm | null {
 export function questionReceipt(form: SessionForm, answer: QuestionAnswer, atMs: number): ConversationBlock {
   const lines: string[] = [];
   for (const field of form.fields) {
-    if (field.hidden || !Object.prototype.hasOwnProperty.call(answer, field.key)) continue;
+    // An answer keyed by something the field does not name is not this field's answer. Written as
+    // a destructure rather than `Object.hasOwn`: this project's lib target predates it.
+    if (field.hidden || !(field.key in answer)) continue;
     const value = answer[field.key];
     const options = "options" in field ? field.options : undefined;
     const values = Array.isArray(value) ? value : [value];
@@ -76,6 +89,39 @@ export function questionReceipt(form: SessionForm, answer: QuestionAnswer, atMs:
     tool: null,
     raw: null,
   };
+}
+
+/**
+ * One receipt for a run of answers given in the same breath.
+ *
+ * Pi asks one dialog per question, but its own tool call answers them together - the transcript
+ * holds a single `ask_user` result with `Q1/A1, Q2/A2` in it. Claude asks several questions in one
+ * card, so it already produces one receipt. Folding pi's consecutive answers here is what makes the
+ * two read the same way: one box, one heading, a line per question.
+ *
+ * Only blocks that are already receipts are folded, and only into the newest one: an answer the
+ * reader gave after seeing the agent's next reply belongs to a different exchange.
+ */
+export function mergeReceipts(blocks: readonly ConversationBlock[]): ConversationBlock[] {
+  const merged: ConversationBlock[] = [];
+  for (const block of blocks) {
+    const previous = merged[merged.length - 1];
+    if (
+      block.kind !== "question-answer" ||
+      previous === undefined ||
+      previous.kind !== "question-answer"
+    ) {
+      merged.push(block);
+      continue;
+    }
+    merged[merged.length - 1] = {
+      ...previous,
+      // The later block's time keeps the box where the last answer was given.
+      atMs: block.atMs,
+      text: [previous.text, block.text].filter((line): line is string => Boolean(line)).join("\n"),
+    };
+  }
+  return merged;
 }
 
 export function claudeFields(input: unknown): QuestionField[] {
@@ -123,6 +169,25 @@ export function activeFields(fields: QuestionField[], values: QuestionDraft): Qu
     const matches = values.get(key) === value;
     return op === "eq" ? matches : !matches;
   }) ?? true);
+}
+
+/**
+ * The answer to a whole card, or nothing at all.
+ *
+ * A card holding several questions is answered as one thing. Handing the agent a half-filled card
+ * is worse than handing it nothing: opencode reads the blank ones as "Unanswered", ends the tool
+ * call and asks the rest again, which looks like the question being interrupted and repeated.
+ */
+export function completeAnswer(
+  fields: QuestionField[],
+  values: QuestionDraft,
+): QuestionAnswer | null {
+  // A field the card does not draw is not a question the reader can answer, so it is not asked for
+  // and not sent either.
+  const asked = fields.filter((field) => !field.hidden);
+  const answer = formAnswer(asked, values);
+  if (answer === null) return null;
+  return asked.every((field) => field.key in answer) ? answer : null;
 }
 
 export function formAnswer(fields: QuestionField[], values: QuestionDraft): QuestionAnswer | null {

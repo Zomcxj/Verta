@@ -4,12 +4,14 @@ import {
   type ContextUsage,
   type ConversationPage,
   EFFORT_LEVELS,
+  type OpencodeAgent,
   type OpencodeModel,
   type OpencodeSessionModel,
   type PiState,
   native,
 } from "@/lib/native";
-import { useT } from "@/modules/i18n";
+import { useT, type MessageKey } from "@/modules/i18n";
+import { usePreferencesStore } from "@/modules/settings/preferences";
 import { useEffect, useState } from "react";
 import {
   Select,
@@ -44,6 +46,14 @@ type Props = {
    * place but has to restart its process to change effort, which ends the turn it was running.
    */
   running: boolean;
+  /**
+   * Tell the app that the terminal behind this pane is now out of date.
+   *
+   * claude reads its permission mode once, when a process comes up, and the terminal is a second
+   * process on the same session: a mode switched here leaves that one running in the old mode until
+   * it is started again.
+   */
+  onTerminalStale?: () => void;
 };
 
 function modelLabel(provider: string, model: string): string {
@@ -64,6 +74,12 @@ function ModelPicker({ model, provider, models, disabled, onPick, label }: {
     if (list === undefined) groups.set(item.providerID, [item.id]);
     else list.push(item.id);
   }
+  // The dropdown is portalled out of the pane, so it does not inherit the terminal font the
+  // transcript is drawn in; it has to be handed the same family and size or the list looks like a
+  // different app from the box it opens from. The preference is read directly rather than through
+  // the resolved theme font, so a test does not need a ThemeProvider to render the picker.
+  const fontFamily = usePreferencesStore((state) => state.terminalFontFamily);
+  const fontSize = usePreferencesStore((state) => state.terminalFontSize);
   const selected = model ? modelLabel(provider, model) : "";
   return (
     <Select
@@ -86,7 +102,11 @@ function ModelPicker({ model, provider, models, disabled, onPick, label }: {
         side="top"
         align="start"
         className="[&>[data-radix-select-viewport]]:h-auto"
-        style={{ maxHeight: "min(22.5rem, var(--radix-select-content-available-height))" }}
+        style={{
+          maxHeight: "min(22.5rem, var(--radix-select-content-available-height))",
+          fontFamily,
+          fontSize,
+        }}
       >
         {[...groups].map(([name, list]) => (
           <SelectGroup key={name}>
@@ -94,7 +114,7 @@ function ModelPicker({ model, provider, models, disabled, onPick, label }: {
               {name}
             </SelectLabel>
             {list.map((id) => (
-              <SelectItem key={id} value={modelLabel(name, id)} className="font-mono text-xs">
+              <SelectItem key={id} value={modelLabel(name, id)} className="text-[12px]">
                 {id}
               </SelectItem>
             ))}
@@ -131,14 +151,86 @@ function EffortPicker({ value, levels, disabled, hint, onPick }: {
   );
 }
 
+/**
+ * claude's own permission modes.
+ *
+ * The CLI takes these in place, so this is a switch and not a restart: "plan" reads and proposes,
+ * "bypassPermissions" stops asking. `auto` is offered because the CLI has it, and it is the only
+ * one whose availability depends on the model - the CLI refuses it rather than this pane hiding it.
+ */
+function PermissionPicker({ value, disabled, onPick }: {
+  value: string;
+  disabled?: boolean;
+  onPick: (mode: string) => void;
+}) {
+  const t = useT();
+  const modes = ["default", "plan", "acceptEdits", "auto", "dontAsk", "bypassPermissions"] as const;
+  const label = (mode: string) => t(`chat.permission.${mode}` as MessageKey);
+  return (
+    <Select value={value} disabled={disabled} onValueChange={onPick}>
+      <SelectTrigger
+        className={effortTriggerClass}
+        aria-label={t("chat.permission")}
+        title={t("chat.permissionHint")}
+      >
+        <SelectValue placeholder={t("chat.permission")}>{label(value)}</SelectValue>
+      </SelectTrigger>
+      <SelectContent side="top" align="start">
+        {modes.map((mode) => (
+          <SelectItem key={mode} value={mode} className="text-xs">
+            {label(mode)}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
+/**
+ * The agent opencode runs the session as.
+ *
+ * Its "plan mode" is not a mode but an agent: `plan` is a read-only one that proposes, `build` is
+ * the one that acts. Switching is the service's own call, and it takes effect from the next model
+ * call, so nothing is restarted.
+ */
+function AgentPicker({ value, agents, disabled, onPick }: {
+  value: string;
+  agents: OpencodeAgent[];
+  disabled?: boolean;
+  onPick: (agent: string) => void;
+}) {
+  const t = useT();
+  const current = agents.find((agent) => agent.id === value);
+  return (
+    <Select value={value} disabled={disabled || agents.length === 0} onValueChange={onPick}>
+      <SelectTrigger
+        className={effortTriggerClass}
+        aria-label={t("chat.agent")}
+        title={current?.description ?? undefined}
+      >
+        <SelectValue placeholder={t("chat.agent")}>{current?.name ?? value}</SelectValue>
+      </SelectTrigger>
+      <SelectContent side="top" align="start">
+        {agents.map((agent) => (
+          <SelectItem key={agent.id} value={agent.id} className="text-xs">
+            {agent.name ?? agent.id}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
 /** Shared controls fed by each agent's own protocol. */
-export function SessionSettings({ tool, sessionId, cwd, reported, running, piSettings, visible }: Props) {
+export function SessionSettings({ tool, sessionId, cwd, reported, running, piSettings, visible, onTerminalStale }: Props) {
   const t = useT();
   return tool === "claude" ? (
     <ClaudeSettingsControls
       sessionId={sessionId}
       reported={reported}
       running={running}
+      visible={visible}
+      onTerminalStale={onTerminalStale}
       t={t}
     />
   ) : tool === "pi" ? (
@@ -147,6 +239,7 @@ export function SessionSettings({ tool, sessionId, cwd, reported, running, piSet
     <OpencodeSettingsControls
       sessionId={sessionId}
       cwd={cwd}
+      visible={visible}
       running={running}
       t={t}
     />
@@ -186,8 +279,6 @@ function PiSettings({ sessionId, cwd, saved, visible, t }: { sessionId: string; 
   // The saved choice is enough to make the picker usable while RPC is still starting.
   const models = state?.models.map(({ provider, id }) => ({ providerID: provider, id })) ??
     (modelId ? [{ providerID: provider || "pi", id: modelId }] : []);
-  const hasSaved = Boolean(saved?.model || saved?.thinkingLevel);
-  const loading = Boolean(cwd) && !hasSaved && state === null && error === null;
   const update = async (change: () => Promise<void>) => {
     if (!cwd || saving) return;
     setSaving(true);
@@ -226,7 +317,6 @@ function PiSettings({ sessionId, cwd, saved, visible, t }: { sessionId: string; 
         onPick={(level) => void update(() => native.piSetThinking(sessionId, level))}
       />
       {usage !== null ? <ContextUsageLabel usage={usage} /> : null}
-      {loading ? <span role="status" className="text-muted-foreground">{t("chat.piLoading")}</span> : null}
       {error === null ? null : <span role="alert" className="max-w-full break-words text-destructive">{error}</span>}
     </>
   );
@@ -239,15 +329,21 @@ function ClaudeSettingsControls({
   sessionId,
   reported,
   running,
+  visible,
+  onTerminalStale,
   t,
 }: {
   sessionId: string;
   reported: string | undefined;
   running: boolean;
+  visible: boolean;
+  onTerminalStale?: () => void;
   t: Labels;
 }) {
   const [settings, setSettings] = useState<ClaudeSettings | null>(null);
-  const [chosen, setChosen] = useState<ClaudeOptions>({ model: null, effort: null });
+  const [chosen, setChosen] = useState<ClaudeOptions>({ model: null, effort: null, permission: null });
+  /** The mode the running process reports; `null` when no process is up for the session. */
+  const [live, setLive] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -275,6 +371,32 @@ function ClaudeSettingsControls({
     };
   }, [sessionId]);
 
+  // The CLI answers a mode request on its own stream, not to this command, and it answers with
+  // the mode it actually took: asking again every second or so is what keeps this picker honest.
+  // A hidden pane asks nothing - the picker is not on screen, and the poll is one IPC per second
+  // per tab.
+  useEffect(() => {
+    if (!visible) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    const ask = () => {
+      void native
+        .claudeState(sessionId)
+        .then((state) => {
+          if (!cancelled) setLive(state.permission ?? null);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (!cancelled) timer = window.setTimeout(ask, 1_500);
+        });
+    };
+    ask();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [sessionId, visible]);
+
   // What the CLI reports is the truth about what is running; the saved choice fills the gap.
   const model = reported ?? chosen.model ?? settings?.model ?? "";
   const effort = chosen.effort ?? settings?.effort ?? "";
@@ -284,6 +406,22 @@ function ClaudeSettingsControls({
 
   return (
     <>
+      <PermissionPicker
+        // A running process reports the mode it is in - which is not always the one asked for -
+        // and that is what the picker shows; the saved choice fills the gap while nothing runs.
+        value={live ?? chosen.permission ?? "default"}
+        onPick={(mode) => {
+          setError(null);
+          setChosen((current) => ({ ...current, permission: mode }));
+          void native
+            .claudeSetPermission(sessionId, mode)
+            // The terminal behind this pane is a second process on the same session, and a claude
+            // process keeps the mode it started with: the app starts it again in this one, the way
+            // a recall already does after it rewrites the session.
+            .then(() => onTerminalStale?.())
+            .catch((failure: unknown) => setError(String(failure)));
+        }}
+      />
       <ModelPicker
         model={model}
         provider="Claude Code"
@@ -323,23 +461,29 @@ function ClaudeSettingsControls({
 function OpencodeSettingsControls({
   sessionId,
   cwd,
+  visible,
   running,
   t,
 }: {
   sessionId: string;
   cwd?: string;
+  visible: boolean;
   running: boolean;
   t: Labels;
 }) {
   const [current, setCurrent] = useState<OpencodeSessionModel | null>(null);
   const [models, setModels] = useState<OpencodeModel[]>([]);
+  const [agents, setAgents] = useState<OpencodeAgent[]>([]);
+  const [agent, setAgent] = useState("");
   const [error, setError] = useState<string | null>(null);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `visible` is the reload trigger; the body does not read it, but the pane being shown again is when a service that was down can be asked once more
   useEffect(() => {
     let cancelled = false;
     let attempts = 0;
     let timer: number | null = null;
     const load = () => {
+      if (cancelled) return;
       attempts += 1;
       void (async () => {
         // The directory decides which models exist, and a chat tab does not always carry one: the
@@ -351,12 +495,26 @@ function OpencodeSettingsControls({
           native.chatModels(directory),
         ]);
         if (cancelled) return;
+        // An empty catalogue is a service still coming up, not a directory without models: ask
+        // again instead of leaving the pickers disabled for the rest of the pane's life.
+        if (catalogue.length === 0) throw new Error("no models yet");
         setCurrent(session);
         setModels(catalogue);
+        // The agent list is asked for on its own: a service that cannot answer it must not leave
+        // the model and effort pickers empty as well.
+        void native
+          .chatAgents(sessionId)
+          .then((choices) => {
+            if (cancelled) return;
+            setAgents(choices.agents);
+            setAgent(choices.agent ?? "");
+          })
+          .catch(() => undefined);
       })().catch(() => {
-        // The service is not up yet on a cold start; ask again instead of leaving the row empty.
-        if (cancelled || attempts >= 5) return;
-        timer = window.setTimeout(load, attempts * 1200);
+        // The service is not up yet on a cold start: ask again, but give up after half a minute
+        // so a session the service has forgotten does not poll forever.
+        if (cancelled || attempts >= 20) return;
+        timer = window.setTimeout(load, 1_500);
       });
     };
     load();
@@ -364,7 +522,7 @@ function OpencodeSettingsControls({
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [cwd, sessionId]);
+  }, [cwd, sessionId, visible]);
 
   const provider = current?.providerID ?? "";
   const model = current?.model ?? "";
@@ -409,6 +567,17 @@ function OpencodeSettingsControls({
 
   return (
     <>
+      <AgentPicker
+        value={agent}
+        agents={agents}
+        onPick={(next) => {
+          setError(null);
+          setAgent(next);
+          void native
+            .chatSetAgent(sessionId, next)
+            .catch((failure: unknown) => setError(String(failure)));
+        }}
+      />
       <ModelPicker
         model={model}
         provider={provider}

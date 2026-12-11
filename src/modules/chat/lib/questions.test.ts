@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { QuestionField, QuestionValue } from "@/lib/native";
 import { transcriptItems, userQuestions } from "./density";
-import { PI_OTHER_OPTION, activeFields, claudeFields, formAnswer, piQuestionForm, questionReceipt } from "./questions";
+import { PI_OTHER_OPTION, activeFields, claudeFields, completeAnswer, formAnswer, mergeReceipts, piQuestionForm, questionReceipt } from "./questions";
 
 describe("interactive questions", () => {
   it("shows one Pi question once and keeps the receipt to question plus answer", () => {
@@ -58,6 +58,23 @@ describe("interactive questions", () => {
     expect(claudeFields({ questions: [{ question: "Missing choices" }] })).toEqual([]);
   });
 
+  it("answers a card as a whole, so a half-filled card is never sent", () => {
+    // opencode reads a blank question as "Unanswered", ends the tool call and asks the rest again;
+    // the card must therefore stay open instead of sending the part that is filled in.
+    const fields: QuestionField[] = [
+      { key: "q0", type: "string", options: [{ label: "前端框架", value: "前端框架" }], custom: true },
+      { key: "q1", type: "string", options: [{ label: "出题追问", value: "出题追问" }], custom: true },
+    ];
+    expect(completeAnswer(fields, new Map([["q0", "前端框架"]]))).toBeNull();
+    expect(completeAnswer(fields, new Map())).toBeNull();
+    expect(completeAnswer(fields, new Map([["q0", "前端框架"], ["q1", "出题追问"]])))
+      .toEqual({ q0: "前端框架", q1: "出题追问" });
+    // A question that is off the card is not asked for, and not sent either.
+    const paged: QuestionField[] = [...fields, { key: "hidden", type: "number", hidden: true }];
+    expect(completeAnswer(paged, new Map([["q0", "前端框架"], ["q1", "出题追问"]])))
+      .toEqual({ q0: "前端框架", q1: "出题追问" });
+  });
+
   it("uses option values, preserves false, and omits inactive answers", () => {
     const fields: QuestionField[] = [
       { key: "pick", type: "string", options: [{ label: "Brief", value: "b" }], required: true },
@@ -75,5 +92,75 @@ describe("interactive questions", () => {
     expect(formAnswer(active, new Map(values).set("many", []))).toBeNull();
     const expanded = new Map(values).set("expand", true).set("details", " ");
     expect(formAnswer(activeFields(fields, expanded), expanded)).toBeNull();
+  });
+
+  it("folds pi's one-dialog-at-a-time answers into the one box claude draws", () => {
+    // Pi's own tool result is a single `ask_user` call carrying `Q1/A1, Q2/A2`, so the pane should
+    // show one receipt rather than one per dialog it had to draw.
+    const first = questionReceipt(
+      { id: "pi-a", title: "你更喜欢哪种天气？", fields: [{ key: "0", title: "你更喜欢哪种天气？", type: "string", required: true }] },
+      { "0": "晴天（推荐）" },
+      100,
+    );
+    const second = questionReceipt(
+      { id: "pi-b", title: "周末你更想怎么度过？", fields: [{ key: "0", title: "周末你更想怎么度过？", type: "string", required: true }] },
+      { "0": "出去探险（推荐）" },
+      200,
+    );
+    const merged = mergeReceipts([first, second]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.text).toBe("你更喜欢哪种天气？: 晴天（推荐）\n周末你更想怎么度过？: 出去探险（推荐）");
+    // The box stays where the last answer was given.
+    expect(merged[0]?.atMs).toBe(200);
+  });
+
+  it("reads a held ask_user call as one card with a field per question", () => {
+    // Pi announces the whole call before opening any dialog, so the pane gets every question at
+    // once and draws one card - the same shape claude's AskUserQuestion already has.
+    const held = {
+      id: "ask:call-1",
+      action: "select",
+      resources: [],
+      message: null,
+      input: {
+        questions: [
+          { title: "天气偏好\n\n你更喜欢哪种天气？", method: "select", options: ["晴天", "雨天"] },
+          { title: "周末安排\n\n周末更想怎么度过？", method: "select", options: ["出门", "宅家"] },
+        ],
+      },
+    };
+    const form = piQuestionForm(held);
+    expect(form?.id).toBe("ask:call-1");
+    expect(form?.fields).toHaveLength(2);
+    expect(form?.fields.map((field) => field.title)).toEqual([
+      "你更喜欢哪种天气？",
+      "周末更想怎么度过？",
+    ]);
+    expect(form?.fields[1]).toMatchObject({ options: [{ value: "出门" }, { value: "宅家" }] });
+  });
+
+  it("keeps a dialog the extension opened on its own as a single question", () => {
+    const dialog = { id: "dialog-1", action: "select", resources: ["One", "Two"], message: null, input: { title: "Continue?" } };
+    const form = piQuestionForm(dialog);
+    expect(form?.id).toBe("dialog-1");
+    expect(form?.fields).toHaveLength(1);
+    expect(form?.title).toBe("Continue?");
+  });
+
+  it("does not fold an answer across a reply, and leaves other blocks alone", () => {
+    const receipt = questionReceipt(
+      { id: "pi-a", title: "Continue?", fields: [{ key: "0", title: "Continue?", type: "string", required: true }] },
+      { "0": "yes" },
+      100,
+    );
+    const reply = { id: "live:1:text", role: "assistant" as const, kind: "text" as const, atMs: 150, text: "done", tool: null, raw: null };
+    const later = questionReceipt(
+      { id: "pi-c", title: "And then?", fields: [{ key: "0", title: "And then?", type: "string", required: true }] },
+      { "0": "rest" },
+      200,
+    );
+    const merged = mergeReceipts([receipt, reply, later]);
+    expect(merged).toHaveLength(3);
+    expect(merged.map((block) => block.id)).toEqual([receipt.id, reply.id, later.id]);
   });
 });

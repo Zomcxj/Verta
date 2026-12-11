@@ -1,6 +1,20 @@
-import { ArrowTurnBackwardIcon } from "@hugeicons/core-free-icons";
+import {
+  AiBrain01Icon,
+  AiMagicIcon,
+  ArrowTurnBackwardIcon,
+  BookOpen01Icon,
+  ComputerTerminal01Icon,
+  Copy01Icon,
+  FilePenIcon,
+  GlobeIcon,
+  QuestionIcon,
+  Search01Icon,
+  Tick02Icon,
+  Wrench01Icon,
+} from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { cn } from "@/lib/utils";
+import { copyToClipboard } from "@/lib/clipboard";
 import { type ConversationBlock, native } from "@/lib/native";
 import { useT } from "@/modules/i18n";
 import { MarkdownRender } from "@/modules/markdown/MarkdownRender";
@@ -169,6 +183,25 @@ function pluralName(name: string): string {
 }
 
 /**
+ * The mark beside a tool call, by what the tool does rather than which agent named it.
+ *
+ * Every tool used to share one terminal glyph, so a turn of `read`, `edit` and `skill` calls read
+ * as if it had only run shell commands. The name is still in the line; the mark is what makes the
+ * kinds tell apart at a glance.
+ */
+function toolIcon(name: string) {
+  const tool = name.toLowerCase();
+  if (/skill|magic|spark/.test(tool)) return AiMagicIcon;
+  if (/read|cat|open|book/.test(tool)) return BookOpen01Icon;
+  if (/edit|write|patch|apply/.test(tool)) return FilePenIcon;
+  if (/grep|glob|search|find/.test(tool)) return Search01Icon;
+  if (/web|fetch|browser|http/.test(tool)) return GlobeIcon;
+  if (/question|ask/.test(tool)) return QuestionIcon;
+  if (/task|subagent|agent/.test(tool)) return Wrench01Icon;
+  return ComputerTerminal01Icon;
+}
+
+/**
  * The body of the conversation: the user's words and the assistant's answer, as markdown.
  *
  * `path` is empty on purpose: a transcript is not a file, so relative images in it have
@@ -178,26 +211,63 @@ function pluralName(name: string): string {
 function TextBlock({ block, onRecall }: { block: ConversationBlock; onRecall?: (block: ConversationBlock) => void }) {
   const t = useT();
   const text = block.text ?? "";
+  const [copied, setCopied] = useState(false);
+
+  const copy = () => {
+    void copyToClipboard(text).then(
+      () => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1500);
+      },
+      // A clipboard the webview refuses loses the copy, not the text.
+      () => undefined,
+    );
+  };
+
+  // The actions sit outside the bubble, under its right edge: inside it they took a line of the
+  // reader's own message, and a message is the thing being read.
+  const actions = (
+    <div className="mt-0.5 flex justify-end gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+      <button
+        type="button"
+        data-chat-copy=""
+        title={copied ? t("chat.copied") : t("chat.copy")}
+        aria-label={copied ? t("chat.copied") : t("chat.copy")}
+        onClick={copy}
+        className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+      >
+        <HugeiconsIcon
+          icon={copied ? Tick02Icon : Copy01Icon}
+          size={12}
+          strokeWidth={1.75}
+        />
+      </button>
+      {onRecall === undefined ? null : (
+        <button
+          type="button"
+          data-chat-recall=""
+          title={t("chat.recall")}
+          aria-label={t("chat.recall")}
+          onClick={() => onRecall(block)}
+          className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+        >
+          <HugeiconsIcon icon={ArrowTurnBackwardIcon} size={12} strokeWidth={1.75} />
+        </button>
+      )}
+    </div>
+  );
+
   if (block.role === "user") {
     return (
-      <div data-chat-role="user" className="group flex justify-end pb-3">
-        <div className="max-w-[85%] rounded-2xl bg-accent/50 px-3 py-2">
-          <MarkdownRender content={text} path="" />
-          {onRecall === undefined ? null : (
-            <div className="mt-1 flex justify-center">
-              <button
-                type="button"
-                data-chat-recall=""
-                title={t("chat.recall")}
-                aria-label={t("chat.recall")}
-                onClick={() => onRecall(block)}
-                className="rounded p-0.5 text-muted-foreground opacity-60 transition-opacity hover:bg-accent hover:text-foreground hover:opacity-100 focus-visible:opacity-100"
-              >
-                <HugeiconsIcon icon={ArrowTurnBackwardIcon} size={12} strokeWidth={1.75} />
-              </button>
-            </div>
-          )}
+      <div data-chat-role="user" className="group pb-3">
+        <div className="flex justify-end">
+          <div className="max-w-[85%] rounded-2xl bg-accent/50 px-3 py-2">
+            <MarkdownRender content={text} path="" />
+          </div>
         </div>
+        {/* The bubble's own right edge, not the column's centre: the actions belong under the
+            message they act on, and a centred row put them in the middle of the pane. */}
+        <div className="ml-auto w-fit max-w-[85%] pr-1">{actions}</div>
       </div>
     );
   }
@@ -226,6 +296,7 @@ function ReasoningBlock({
   return (
     <Disclosure
       label={t("chat.reasoning")}
+      icon={<HugeiconsIcon icon={AiBrain01Icon} size={12} strokeWidth={1.75} />}
       summary={chatBlockSummary(block)}
       light={light}
       defaultOpen={density === "expanded"}
@@ -256,6 +327,7 @@ function ToolCallBlock({
   return (
     <Disclosure
       label={t("chat.tool")}
+      icon={<HugeiconsIcon icon={toolIcon(tool.name)} size={12} strokeWidth={1.75} />}
       summary={chatBlockSummary(block)}
       light={
         tool.status === "error"
@@ -424,12 +496,15 @@ function Disclosure({
   summary,
   light,
   defaultOpen = false,
+  icon,
   children,
 }: {
   label: string;
   summary: string;
   light: Light;
   defaultOpen?: boolean;
+  /** Drawn in place of the label, so a process reads as a mark rather than a word. */
+  icon?: React.ReactNode;
   children: React.ReactNode;
 }) {
   const [open, setOpen] = useState(defaultOpen);
@@ -449,12 +524,33 @@ function Disclosure({
       <button
         type="button"
         aria-expanded={open}
+        title={label}
         onClick={() => setOpen((was) => !was)}
         className="flex w-full min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-[11px] text-muted-foreground hover:bg-accent/40"
       >
         <StatusLight light={light} />
-        <span className="shrink-0">{label}</span>
-        <span className="min-w-0 flex-1 truncate font-mono opacity-60">
+        {icon === undefined ? (
+          <span className="shrink-0">{label}</span>
+        ) : (
+          <span
+            className={cn(
+              "shrink-0",
+              light === "error" ? "text-destructive" : "opacity-70",
+            )}
+            role="img"
+            aria-label={label}
+          >
+            {icon}
+          </span>
+        )}
+        {/* A failure says so in red, not just in the light: the line is read at a glance, and a
+            shell that exited non-zero is the one thing here worth catching the eye. */}
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate font-mono opacity-60",
+            light === "error" && "text-destructive opacity-100",
+          )}
+        >
           {summary}
         </span>
       </button>
