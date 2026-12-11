@@ -1,4 +1,12 @@
-export type AgentTool = "opencode" | "pi" | "claude";
+/**
+ * The agents the session list reads. workbuddy is not one of them (see `AGENT_TOOLS` in `tools.ts`),
+ * but `SessionTarget` still accepts it: the manage view can delete a workbuddy session, because a
+ * row is a row whichever tool wrote it.
+ */
+export type AgentTool = "opencode" | "pi" | "claude" | "zcode" | "codex" | "dsh";
+
+/** Every tool a session can be deleted from, which is one more than the list reads. */
+export type DeletableTool = AgentTool | "workbuddy";
 
 export type AgentSession = {
   tool: AgentTool;
@@ -32,14 +40,14 @@ export type WireAgentSessionsPayload = {
 
 /** What the backend accepts: an id, never a path. */
 export type SessionTarget = {
-  tool: AgentTool;
+  tool: DeletableTool;
   id: string;
   /** Same meaning as `AgentSession.distro`: a delete must carry the same source back. */
   distro: string | null;
 };
 
 export type DeleteOutcome = {
-  tool: AgentTool;
+  tool: DeletableTool;
   id: string;
   deleted: boolean;
   reason: string | null;

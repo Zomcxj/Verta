@@ -69,8 +69,9 @@ const HEATMAP_WEEKS = 53;
 /**
  * The agents this window reads. A store that is absent simply has no rows.
  *
- * The three terminal agents keep sessions as well (opencode, pi, Claude Code); the three IDE agents
- * (zcode, workbuddy, dsh) are usage only, which is all they record.
+ * The terminal agents keep sessions as well (opencode, pi, Claude Code, codex, zcode, dsh); the IDE
+ * agent (workbuddy) is usage only, which is all it records here - its sessions are not listed but
+ * their usage is.
  */
 /**
  * The shares the model table can fold at, in percent.
@@ -97,6 +98,7 @@ const TOOLS = [
   // Terminal agents first, then the IDE ones, each group by its first letter: the row reads as the
   // same two families the product talks about, and the order does not move when one is uninstalled.
   "claude",
+  "codex",
   "opencode",
   "pi",
   "dsh",

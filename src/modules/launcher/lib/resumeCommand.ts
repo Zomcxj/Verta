@@ -37,6 +37,12 @@ export function newSessionCommand(
 ): string {
   if (tool === "opencode") return distro ? WSL_OPENCODE : "opencode";
   if (tool === "claude") return "claude";
+  // zcode and dsh are launched by their own product shells rather than as a binary: the zcode agent
+  // is a bundled runtime the Electron app spawns, and dsh boots a *profile* (`dsh web`, `dsh
+  // headless`), so neither has one "start a session" command line. They can be resumed and deleted
+  // from the list; starting one is the product's own business, so the terminal starts a plain shell.
+  if (tool === "zcode" || tool === "dsh") return "cmd";
+  if (tool === "codex") return "codex";
   return "pi";
 }
 
@@ -72,6 +78,26 @@ export function resumeCommand(
     // distro - these sessions live in this machine's home directory and the Rust side answers an
     // empty list for a distro.
     return `claude --resume ${id}`;
+  }
+  if (tool === "codex") {
+    // `codex resume <session-id>`, measured against codex 0.177.1: a UUID is taken as an id, and the
+    // command picks the session up in the directory the terminal opened in (its picker filters by
+    // cwd by default). Nothing else comes along for the same reason as Claude Code.
+    return `codex resume ${id}`;
+  }
+  if (tool === "dsh") {
+    // dsh does have a resume flag, but it belongs to a *profile*: `dsh --profile headless
+    // --session-id <id> "..."` is documented (measured against the installed CLI: "adopt the
+    // persisted Session with this id"), while the interactive app and the web UI take none. Resuming
+    // in a terminal would therefore start a one-shot agent run rather than the session's window, and
+    // on a machine where that profile is not installed it fails outright. The row is refused instead
+    // of picking one of those silently, and the caller says why (`launcher.resumeUnavailable`).
+    throw new Error(`no interactive resume command exists for ${tool}`);
+  }
+  if (tool === "zcode") {
+    // zcode's agent is a bundled runtime the Electron app speaks to over stdio; there is no CLI at
+    // all to hand a session id to.
+    throw new Error(`no resume command exists for ${tool}`);
   }
   // pi looks sessions up by id within its own cwd, which the terminal's working
   // directory provides.

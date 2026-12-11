@@ -1,4 +1,9 @@
-import type { AgentSession, AgentTool, SessionTarget } from "./types";
+import type {
+  AgentSession,
+  AgentTool,
+  DeletableTool,
+  SessionTarget,
+} from "./types";
 
 /**
  * Selection identity. The two tools mint ids in different shapes, but a key is
@@ -7,9 +12,18 @@ import type { AgentSession, AgentTool, SessionTarget } from "./types";
  */
 export type SessionKey = string & { readonly __sessionKey: unique symbol };
 
-export function sessionKey(
-  session: Pick<AgentSession, "tool" | "id" | "distro">,
-): SessionKey {
+/**
+ * The key of a session, whether it is a row of the list or a target the backend reported on.
+ *
+ * `SessionTarget`'s tool is `DeletableTool`, one wider than the list's: a workbuddy session can be
+ * deleted but is not listed, so a delete outcome carries a name no row here has. A key is a string
+ * either way, and a tool with no rows simply matches none.
+ */
+export function sessionKey(session: {
+  tool: DeletableTool | AgentTool;
+  id: string;
+  distro: string | null;
+}): SessionKey {
   return `${session.tool}:${session.distro ?? ""}:${session.id}` as SessionKey;
 }
 
@@ -63,7 +77,16 @@ export type DeletionSummary = {
 };
 
 export function deletionSummary(sessions: AgentSession[]): DeletionSummary {
-  const byTool: Record<AgentTool, number> = { opencode: 0, pi: 0, claude: 0 };
+  // Every tool this build can be handed a row for, zeroed: the map is read by key, and a missing one
+  // would make a selected row of that tool vanish from the summary.
+  const byTool: Record<AgentTool, number> = {
+    opencode: 0,
+    pi: 0,
+    claude: 0,
+    zcode: 0,
+    codex: 0,
+    dsh: 0,
+  };
   let subagents = 0;
   for (const session of sessions) {
     byTool[session.tool] += 1;

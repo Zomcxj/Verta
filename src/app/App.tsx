@@ -1069,6 +1069,10 @@ export default function App() {
       }
       if (!plan) {
         console.error("[verta] refusing to build a resume command", session.id);
+        // An id the shell cannot take and a tool with no command-line resume both come back as
+        // "no plan", and either way the click did nothing visible: say so, and name the tool, since
+        // some of them (zcode, dsh) can only be reopened in their own client.
+        toast.error(t("launcher.resumeUnavailable", { tool: session.tool }));
         return;
       }
       const { leafId } = newAgentTab(
@@ -1149,7 +1153,7 @@ export default function App() {
         workspace,
       );
       if (!plan) {
-        return t("launcher.resumeBadId", { id: session.id });
+        return t("launcher.resumeUnavailable", { tool: session.tool });
       }
       const { leafId } = newAgentTab(
         worktreePath,

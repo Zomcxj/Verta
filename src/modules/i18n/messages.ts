@@ -855,7 +855,7 @@ const zh = {
   "launcher.deleting": "删除中",
   "launcher.deleteConfirm": "删除会话",
   "launcher.deleteWarnChildren": "删除父会话会连带删除它的子会话。",
-  "launcher.resumeBadId": "会话 id 含非法字符，无法构造恢复命令：{id}",
+  "launcher.resumeUnavailable": "无法在终端里恢复这个会话：{tool} 没有可从命令行调用的续接入口，请在它自己的客户端里打开。",
   "launcher.deleteWarnArtifacts": "删除会话时会连同它的产物目录一起删除。",
   "launcher.deleteWarnActive": "其中包含当前已在终端打开的会话。",
   "launcher.deleteSubagents": "其中 {count} 条是子代理或分叉会话。",
@@ -2487,8 +2487,8 @@ const en: Record<MessageKey, string> = {
   "launcher.deleteConfirm": "Delete session",
   "launcher.deleteWarnChildren":
     "Deleting a parent session also deletes its child sessions.",
-  "launcher.resumeBadId":
-    "That session id contains characters a resume command cannot carry: {id}",
+  "launcher.resumeUnavailable":
+    "This session cannot be resumed in a terminal: {tool} has no command-line entry point for it. Open it in its own client.",
   "launcher.deleteWarnArtifacts":
     "Deleting a session also deletes the artifacts folder that belongs to it.",
   "launcher.deleteWarnActive": "One of these is currently open in a terminal.",

@@ -141,6 +141,14 @@ export const ACTIVE_WINDOW_BY_TOOL: Readonly<Record<AgentTool, number>> = {
   opencode: 3 * 60_000,
   pi: 3 * 60_000,
   claude: 3 * 60_000,
+  // The three agents added beside the original three write on the same rhythm: zcode and codex
+  // rewrite their row as a turn progresses, and dsh appends a compressed frame per append (its
+  // largest log here holds 8,599 frames back to back). Measured rather than guessed would need a
+  // running session of each; until then an unmeasured tool keeps the measured window, which is the
+  // same rule this table followed when there were two of them.
+  zcode: 3 * 60_000,
+  codex: 3 * 60_000,
+  dsh: 3 * 60_000,
 };
 
 /**
