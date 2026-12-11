@@ -830,6 +830,43 @@ export function attachChatPane(
   };
 }
 
+/**
+ * Give a chat tab a fresh PTY pane, so the session in it is read again.
+ *
+ * The terminal view of a chat tab is a second process on the same session, and a resumed agent
+ * reads its session once, when it starts. A store that has moved since - a turn written from the
+ * transcript, a recall that took one back - leaves that process showing a conversation that is no
+ * longer the one on disk, and nothing it is told will make it read again. Replacing the leaf is
+ * what does: a new leaf is a new shell, and the caller resumes the session in it.
+ *
+ * Only a single-leaf pane is replaced. A split belongs to the reader, and collapsing it into one
+ * shell to refresh it would take away more than the refresh is worth.
+ */
+export function restartChatPane(
+  tabs: Tab[],
+  tabId: number,
+  cwd: string,
+  allocId: () => number,
+): { tabs: Tab[]; leafId: number } | null {
+  const tab = tabs.find((t) => t.id === tabId);
+  if (tab?.kind !== "chat" || !isPaneBearingTab(tab)) return null;
+  if (tab.paneTree.kind !== "leaf") return null;
+  const leafId = allocId();
+  return {
+    tabs: tabs.map((t) =>
+      t.id === tabId && t.kind === "chat"
+        ? {
+            ...t,
+            cwd,
+            paneTree: { kind: "leaf" as const, id: leafId, cwd },
+            activeLeafId: leafId,
+          }
+        : t,
+    ),
+    leafId,
+  };
+}
+
 export function useTabs(initial?: Partial<TerminalTab>) {
   const t = useT();
   // The names a tab falls back to when there is nothing better to show: a
@@ -1307,6 +1344,24 @@ export function useTabs(initial?: Partial<TerminalTab>) {
   );
 
   /**
+   * Replace a chat tab's PTY pane with a fresh one, so a later switch to its terminal reads the
+   * session as it is now instead of as it was when that pane started.
+   */
+  const restartChatPaneToTab = useCallback(
+    (tabId: number, cwd: string) => {
+      const curr = tabsRef.current;
+      const plan = restartChatPane(curr, tabId, cwd, () => nextIdRef.current++);
+      if (!plan) return null;
+      if (plan.tabs !== curr) {
+        tabsRef.current = plan.tabs;
+        setTabs(plan.tabs);
+      }
+      return plan.leafId;
+    },
+    [],
+  );
+
+  /**
    * Rename the projects panel, if it is open. The panel calls this as its own tab strip
    * moves, so the tab chip and the window title name the list on screen rather than
    * whichever list happened to open it.
@@ -1689,6 +1744,7 @@ export function useTabs(initial?: Partial<TerminalTab>) {
     openChatTab,
     showTerminalTabAsChat,
     attachChatPaneToTab,
+    restartChatPaneToTab,
     openCommitFileDiffTab,
     closeTab,
     closeTabs,

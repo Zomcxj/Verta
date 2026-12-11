@@ -67,6 +67,36 @@ describe("resumeCommand (claude)", () => {
     ).toBe("claude --resume b282aa01-3997-4af9-96d5-76c8aa9f9ded");
   });
 
+  it("starts the terminal in the mode the pane is showing", () => {
+    // The terminal is a second process on the same session, and a claude process reads its mode
+    // once, when it comes up: without the flag it starts on the user's own setting while the pane
+    // claims the mode the reader picked.
+    expect(
+      resumeCommand(
+        {
+          tool: "claude",
+          id: "b282aa01-3997-4af9-96d5-76c8aa9f9ded",
+          cwd: "C:/Users/cxj/Desktop/dsh",
+          permission: "acceptEdits",
+        },
+        true,
+      ),
+    ).toBe("claude --permission-mode acceptEdits --resume b282aa01-3997-4af9-96d5-76c8aa9f9ded");
+  });
+
+  it("keeps a word that is not a mode out of the command line", () => {
+    const command = resumeCommand(
+      {
+        tool: "claude",
+        id: "b282aa01-3997-4af9-96d5-76c8aa9f9ded",
+        cwd: "C:/work",
+        permission: "plan; rm -rf /",
+      },
+      true,
+    );
+    expect(command).toBe("claude --resume b282aa01-3997-4af9-96d5-76c8aa9f9ded");
+  });
+
   it("carries nothing for a distro, because its sessions are never inside one", () => {
     const command = resumeCommand(
       {

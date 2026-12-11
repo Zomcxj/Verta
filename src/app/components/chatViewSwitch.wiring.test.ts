@@ -67,4 +67,12 @@ describe("the chat tab's view switch", () => {
     expect(toggleButton).toContain("h-[18px]");
     expect(toggleButton).toContain("font-mono");
   });
+
+  it("keeps every control in the header corner the same height", () => {
+    // Reported as "右上角的几个按钮高度要同步": the density button was sized by its padding and
+    // the switch by a fixed height, so the pair sat a couple of pixels apart.
+    expect(chatPane).toContain("data-chat-density={density}");
+    expect(chatPane).toContain("h-[18px] shrink-0 items-center justify-center rounded border");
+    expect(toggleButton).toContain("h-[18px]");
+  });
 });

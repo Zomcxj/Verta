@@ -33,10 +33,11 @@ describe("the record of a session opening", () => {
     // A start whose tab is gone is lifted through its own token, because several can be pending.
     expect(app).toMatch(/hideSessionOpening\(start\.token, "tab-closed"\)/);
     // Every path that writes a resume command can fail to write it, and each one has to say so:
-    // opening a session from the list, opening one in a worktree, restoring them at launch, and
-    // the chat tab's own terminal view.
+    // opening a session from the list, opening one in a worktree, restoring them at launch, the
+    // chat tab's own terminal view, and the chat terminal's command - which is built once the
+    // session's own permission mode is known, so it has one more way to come up empty.
     const writeFailed = app.match(/hideSessionOpening\(opening, "write-failed"\)/g) ?? [];
-    expect(writeFailed).toHaveLength(6);
+    expect(writeFailed).toHaveLength(7);
   });
 
   it("lets the rules decide, and the clock only as the last resort", () => {

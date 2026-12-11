@@ -12,11 +12,14 @@ function callbackBody(name: string): string {
 }
 
 describe("chat to terminal switches", () => {
-  it("resumes every chat-capable agent, closing its own in-app process first", () => {
+  it("resumes every chat-capable agent and leaves the pane's own process running", () => {
     const toggle = callbackBody("toggleChatView");
     expect(toggle).not.toContain("chat.terminalUnsupported");
     expect(toggle).toContain("planSessionResume(tab.tool");
-    expect(toggle).toContain("native.claudeClose(tab.sessionId)");
-    expect(toggle).toContain("native.piClose(tab.sessionId)");
+    // The pane's process holds the background work - shells and subagents - so switching the view
+    // must not end it. Closing it here is what killed a running subagent and had the terminal's own
+    // CLI record it as "didn't finish before the previous session ended".
+    expect(toggle).not.toContain("claudeClose");
+    expect(toggle).not.toContain("piClose");
   });
 });

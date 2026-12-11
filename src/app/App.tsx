@@ -14,6 +14,7 @@ import {
 } from "@/lib/launchDir";
 import { native, type WireScreenshotSaved } from "@/lib/native";
 import { IS_MAC } from "@/lib/platform";
+import { boxLine, takeBox } from "@/modules/chat/lib/composerBridge";
 import { quoteShellArg } from "@/lib/shellQuote";
 import { useZoom } from "@/lib/useZoom";
 import { isMarkdownPath } from "@/lib/utils";
@@ -280,11 +281,61 @@ async function paintsWithoutLaunchLine(
  * A newly attached shell can swallow the first byte written to it: the pty is live before the
  * shell has taken the terminal over. Wait for its first output (the prompt) instead of guessing a
  * delay, so the resume command arrives whole. A prompt already printed satisfies this at once.
+ *
+ * Waiting for the *first* byte is not enough, which is what a lost first letter looks like from
+ * the outside: a shell that is still drawing its prompt has taken the terminal over but is not
+ * reading yet, and the first character written is consumed by the line discipline before the
+ * prompt finishes. So the wait ends when the output has stopped growing - a prompt is a burst that
+ * ends, and a command typed into a shell that has finished printing it is never lost. The quiet
+ * period is short because this is a wait the reader sits through, and it is capped like the first
+ * wait so a shell that never goes quiet cannot hold the pane.
  */
+/**
+ * Type a command into a freshly attached shell without losing its first character.
+ *
+ * A shell that has only just printed its prompt still has a line discipline that has not finished
+ * switching over, and the first byte written is the one it eats. Waiting for the prompt to settle
+ * (below) fixes most of it; a leading newline fixes the rest, because a newline at a prompt is a
+ * no-op - an empty command, answered by another prompt - so the character that gets lost is that
+ * one, and the command that follows arrives whole.
+ */
+/**
+ * The permission mode a claude session is in, for the terminal that has to start in it.
+ *
+ * A running process reports its own mode; a session with no process answers with what it will
+ * start with. `null` covers both "nothing is known" and "the store could not be asked", which
+ * leaves the command without the flag - the CLI's own setting is a better default than a guess.
+ */
+async function claudePermissionMode(sessionId: string): Promise<string | null> {
+  try {
+    const state = await native.claudeState(sessionId);
+    return state.permission ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function typeIntoLeaf(leafId: number, command: string): Promise<boolean> {
+  if (!writeToSession(leafId, "\r")) return false;
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  return writeToSession(leafId, `${command}\r`);
+}
+
 async function waitForLeafOutput(leafId: number, timeoutMs = 2_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
+  const quietMs = 40;
+  let lastBytes = -1;
+  let quietSince = 0;
   while (Date.now() < deadline) {
-    if (leafOutputBytes(leafId) > 0) return;
+    const bytes = leafOutputBytes(leafId);
+    if (bytes > 0) {
+      if (bytes !== lastBytes) {
+        lastBytes = bytes;
+        quietSince = Date.now();
+      } else if (Date.now() - quietSince >= quietMs) {
+        return;
+      }
+    }
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
@@ -413,6 +464,7 @@ export default function App() {
     openChatTab,
     showTerminalTabAsChat,
     attachChatPaneToTab,
+    restartChatPaneToTab,
     openCommitFileDiffTab,
     closeTab,
     closeTabs,
@@ -1134,7 +1186,7 @@ export default function App() {
         // painted on screen.
         const baseBytes = leafOutputBytes(leafId);
         const baseFrame = leafFrameCount(leafId);
-        if (!writeToSession(leafId, `${plan.command}\r`)) {
+        if (!(await typeIntoLeaf(leafId, plan.command))) {
           console.error(`[verta] terminal ${leafId} closed before resume`);
           hideSessionOpening(opening, "write-failed");
           return;
@@ -1153,20 +1205,36 @@ export default function App() {
     [newAgentTab, showSessionOpening, hideSessionOpening, setActiveId],
   );
 
-  const chatTerminalStarted = useRef(new Set<number>());
+  // Keyed by tab *and* leaf: a tab whose terminal was replaced has a new leaf that was never given
+  // a command, and a guard that only knew the tab left that leaf sitting at a bare prompt.
+  const chatTerminalStarted = useRef(new Set<string>());
   const startChatTerminal = useCallback(
     (tabId: number, tool: ChatTool, sessionId: string, cwd: string, leafId: number, withOverlay: boolean) => {
-      if (chatTerminalStarted.current.has(tabId)) return;
-      const plan = planSessionResume(tool, sessionId, cwd, { kind: "local" });
-      if (!plan) return;
-      chatTerminalStarted.current.add(tabId);
+      const key = `${tabId}:${leafId}`;
+      if (chatTerminalStarted.current.has(key)) return;
+      // An id the shell cannot take is refused before anything is attached; the command itself is
+      // built below, once the session's own mode is known.
+      if (!planSessionResume(tool, sessionId, cwd, { kind: "local" })) return;
+      chatTerminalStarted.current.add(key);
       const opening = withOverlay ? showSessionOpening(leafId, tool) : null;
       void (async () => {
         await whenSessionReady(leafId);
+        // A claude terminal starts in the mode the pane is showing: it is a second process on the
+        // same session, and a claude process reads its mode once, when it comes up.
+        const permission = tool === "claude" ? await claudePermissionMode(sessionId) : null;
+        const plan = planSessionResume(tool, sessionId, cwd, { kind: "local" }, permission);
+        if (plan === null) {
+          chatTerminalStarted.current.delete(key);
+          if (opening !== null) hideSessionOpening(opening, "write-failed");
+          return;
+        }
         await waitForLeafOutput(leafId);
         const baseBytes = leafOutputBytes(leafId);
         const baseFrame = leafFrameCount(leafId);
-        if (!writeToSession(leafId, `${plan.command}\r`)) {
+        if (!(await typeIntoLeaf(leafId, plan.command))) {
+          // Nothing was typed, so this tab is not started: the switch to the terminal asks again
+          // rather than showing a shell nobody gave a command to.
+          chatTerminalStarted.current.delete(key);
           if (opening !== null) hideSessionOpening(opening, "write-failed");
           return;
         }
@@ -1177,6 +1245,51 @@ export default function App() {
       })();
     },
     [hideSessionOpening, showSessionOpening],
+  );
+
+  /**
+   * Type what the transcript's box held into the terminal that is now on screen.
+   *
+   * The two views are one session, and the box the reader was writing in is gone the moment the
+   * view switches: without this, half a message - or the files it carried - simply vanished. The
+   * words go in as a line, not as a send: the reader still decides when it is sent.
+   */
+  const handOverBox = useCallback((tabId: number, leafId: number, started: boolean) => {
+    const box = takeBox(tabId);
+    if (box === null) return;
+    const line = boxLine(box, (path) => quoteShellArg(path));
+    if (line === "") return;
+    void (async () => {
+      if (started) {
+        // The agent's own prompt has just been typed; a moment of quiet keeps the two apart.
+        await delay(300);
+      } else {
+        // A terminal that is already running its agent is asked to settle, then takes the words.
+        await waitForLeafOutput(leafId);
+      }
+      writeToSession(leafId, line);
+    })();
+  }, []);
+
+  /**
+   * Start the terminal behind a chat tab again, so it reads the session as it is now.
+   *
+   * That terminal is a second process on the same session, and a resumed agent reads the session
+   * once, when it starts. Every turn this pane writes - and every recall - leaves it showing a
+   * conversation the store no longer holds, and the reader only finds out by switching over to it.
+   * The restart happens behind the transcript, where nobody watches it: the pane is replaced and
+   * the session typed into the new one. A terminal the reader is looking at is theirs, and is left
+   * alone - it is the live one.
+   */
+  const restartChatTerminal = useCallback(
+    (tabId: number) => {
+      const tab = tabsRef.current.find((item) => item.id === tabId);
+      if (tab?.kind !== "chat" || !tab.cwd || tab.view === "terminal") return;
+      const leafId = restartChatPaneToTab(tabId, tab.cwd);
+      if (leafId === null) return;
+      startChatTerminal(tabId, tab.tool, tab.sessionId, tab.cwd, leafId, false);
+    },
+    [restartChatPaneToTab, startChatTerminal],
   );
 
   /**
@@ -1192,13 +1305,16 @@ export default function App() {
         session.title || session.id,
         session.cwd,
       );
-      // The pane is attached now, not on the first switch: the terminal is ready behind the
-      // transcript, so switching never has to allocate one or play the session-start cover.
-      if (session.cwd && session.tool !== "claude") {
-        attachChatPaneToTab(tabId, session.cwd);
-      }
+      // The pane is attached *and* its session resumed now, not on the first switch: the terminal
+      // is already running behind the transcript, so switching to it shows a session that is
+      // ready rather than a shell that is still being handed its command. Nothing is covered
+      // here - the transcript is on top, and there is nothing to hide the start from.
+      if (!session.cwd) return;
+      const leafId = attachChatPaneToTab(tabId, session.cwd);
+      if (leafId === null) return;
+      startChatTerminal(tabId, session.tool, session.id, session.cwd, leafId, false);
     },
-    [attachChatPaneToTab, openChatTab],
+    [attachChatPaneToTab, openChatTab, startChatTerminal],
   );
 
   /**
@@ -1232,13 +1348,13 @@ export default function App() {
         toast.error(t("chat.noCwd"));
         return;
       }
-      const closeOwnProcess = () => {
-        if (tab.tool === "claude") void native.claudeClose(tab.sessionId).catch(() => undefined);
-        if (tab.tool === "pi") void native.piClose(tab.sessionId).catch(() => undefined);
-      };
+      // The pane's own process is left running: claude and pi keep their background work - shells
+      // and subagents - in that process tree, and a view switch is not a reason to end it. The two
+      // views are never open at once, so the terminal resumes the same session beside it.
       if (isPaneBearingTab(tab)) {
-        closeOwnProcess();
+        const started = !chatTerminalStarted.current.has(`${tab.id}:${tab.activeLeafId}`);
         startChatTerminal(tab.id, tab.tool, tab.sessionId, cwd, tab.activeLeafId, false);
+        handOverBox(tab.id, tab.activeLeafId, started);
         updateTab(tabId, { view: "terminal" });
         return;
       }
@@ -1254,24 +1370,44 @@ export default function App() {
         toast.error(t("chat.resumeFailed"));
         return;
       }
-      closeOwnProcess();
       startChatTerminal(tabId, tab.tool, tab.sessionId, cwd, leafId, tab.tool !== "pi");
+      handOverBox(tabId, leafId, true);
       updateTab(tabId, { view: "terminal" });
     },
     [
       attachChatPaneToTab,
+      handOverBox,
       startChatTerminal,
       t,
       updateTab,
     ],
   );
 
+  /**
+   * Start the terminal behind a chat tab before it is asked for.
+   *
+   * The two views share one session, and the terminal is a second process on it: resuming it while
+   * the reader is still reading the transcript is what makes the switch instant. A tab restored at
+   * launch, or one whose pane was never attached, used to get its command only *after* the switch -
+   * so the reader saw a bare shell first and the agent second.
+   */
+  useEffect(() => {
+    const tab = tabsRef.current.find((item) => item.id === activeId);
+    if (tab?.kind !== "chat" || tab.view !== "chat") return;
+    if (!tab.cwd || isPaneBearingTab(tab)) return;
+    const leafId = attachChatPaneToTab(tab.id, tab.cwd);
+    if (leafId === null) return;
+    startChatTerminal(tab.id, tab.tool, tab.sessionId, tab.cwd, leafId, false);
+  }, [activeId, attachChatPaneToTab, startChatTerminal]);
+
   /** Show a terminal-first session's transcript in the same tab. */
   const openTerminalTabAsChat = useCallback(
     (tabId: number) => {
       const tab = tabsRef.current.find((item) => item.id === tabId);
       if (tab?.kind !== "terminal" || !tab.sessionId || !tab.agent || !isChatTool(tab.agent)) return;
-      chatTerminalStarted.current.add(tabId);
+      // That terminal is already running the agent: it was resumed when the tab opened, so this
+      // leaf must never be handed a second command.
+      chatTerminalStarted.current.add(`${tabId}:${tab.activeLeafId}`);
       showTerminalTabAsChat(tabId);
     },
     [showTerminalTabAsChat],
@@ -1338,7 +1474,7 @@ export default function App() {
         await whenSessionReady(leafId);
         const baseBytes = leafOutputBytes(leafId);
         const baseFrame = leafFrameCount(leafId);
-        if (!writeToSession(leafId, `${plan.command}\r`)) {
+        if (!(await typeIntoLeaf(leafId, plan.command))) {
           hideSessionOpening(opening, "write-failed");
           toast.error(
             t("launcher.worktreeCreatedNoTerminal", { path: worktreePath }),
@@ -1449,7 +1585,7 @@ export default function App() {
         await whenSessionReady(leafId);
         const baseBytes = leafOutputBytes(leafId);
         const baseFrame = leafFrameCount(leafId);
-        if (!writeToSession(leafId, `${command}\r`)) {
+        if (!(await typeIntoLeaf(leafId, command))) {
           console.error(
             `[verta] terminal ${leafId} closed before starting ${tool}`,
           );
@@ -1487,7 +1623,7 @@ export default function App() {
         await whenSessionReady(leafId);
         const baseBytes = leafOutputBytes(leafId);
         const baseFrame = leafFrameCount(leafId);
-        if (!writeToSession(leafId, `${command}\r`)) {
+        if (!(await typeIntoLeaf(leafId, command))) {
           console.error(
             `[verta] terminal ${leafId} closed before starting ${tool}`,
           );
@@ -1682,6 +1818,45 @@ export default function App() {
         activePaneTab.cwd ??
         null)
       : null;
+
+  /**
+   * The directory the bottom bar names while a transcript is on screen.
+   *
+   * A chat tab showing its chat owns no terminal, so the leaf above has nothing to say - but the
+   * session still runs in a directory, and that is the one its own CLI prints in its footer. A
+   * chat tab carries it for claude and pi, which are started there; opencode keeps it on the
+   * session, so it is asked for once and remembered for as long as that tab is open.
+   */
+  const chatTab = activeTab?.kind === "chat" ? activeTab : null;
+  const chatTabSession = chatTab?.sessionId ?? null;
+  const chatTabCwd = chatTab?.cwd ?? null;
+  const chatTabTool = chatTab?.tool ?? null;
+  const [chatCwd, setChatCwd] = useState<string | null>(null);
+  useEffect(() => {
+    // Only opencode keeps its directory on the service; a claude or pi tab carries it, and asking
+    // the service about a session id it never issued is a 400 rather than an answer.
+    if (chatTabSession === null || chatTabTool !== "opencode") {
+      setChatCwd(null);
+      return;
+    }
+    if (chatTabCwd !== null) {
+      setChatCwd(chatTabCwd);
+      return;
+    }
+    let cancelled = false;
+    void native
+      .chatDirectory(chatTabSession)
+      .then((found) => {
+        if (!cancelled) setChatCwd(found);
+      })
+      .catch(() => {
+        if (!cancelled) setChatCwd(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [chatTabSession, chatTabCwd, chatTabTool]);
+  const activeCwd = activeTerminalLeafCwd ?? chatCwd;
 
   const activeFilePath = (() => {
     if (activeTab?.kind === "editor") return activeTab.path;
@@ -2157,8 +2332,6 @@ export default function App() {
     gitHistoryHandle,
   ]);
 
-  const activeCwd = activeTerminalLeafCwd;
-
   // biome-ignore lint/correctness/useExhaustiveDependencies: the palette list is rebuilt from its own inputs today; adding the two openers would rebuild it whenever their identity shifts
   const commandPaletteItems = useMemo(
     () =>
@@ -2516,6 +2689,7 @@ export default function App() {
                         onToggleChatView={toggleChatView}
                         onOpenTerminalAsChat={openTerminalTabAsChat}
                         onChatStreaming={setChatStreaming}
+                        onChatStoreMoved={restartChatTerminal}
                         sessionOpening={sessionOpeningOnScreenNow !== null}
                         sessionOpeningTool={
                           sessionOpeningOnScreenNow?.tool ?? null

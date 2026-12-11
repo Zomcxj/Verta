@@ -1,3 +1,4 @@
+import { isClaudePermissionMode } from "@/lib/claudePermissionModes";
 import { IS_WINDOWS } from "@/lib/platform";
 import { quoteShellArg } from "@/lib/shellQuote";
 import type { AgentTool } from "./types";
@@ -11,6 +12,14 @@ type ResumeTarget = {
   /** Which distro the session belongs to; given one, we follow WSL rules (POSIX
    * quoting, the right binary). */
   distro?: string | null;
+  /**
+   * The claude permission mode the pane is showing, when it knows one.
+   *
+   * A claude process reads its mode once, when it comes up, and the terminal is a second process on
+   * the same session: without the flag it starts on the user's own setting while the pane claims
+   * the mode the reader picked. Ignored for the other two tools, which have no such flag.
+   */
+  permission?: string | null;
 };
 
 /**
@@ -46,7 +55,7 @@ export function newSessionCommand(
  * than being escaped and allowed through.
  */
 export function resumeCommand(
-  { tool, id, cwd, distro }: ResumeTarget,
+  { tool, id, cwd, distro, permission }: ResumeTarget,
   windows = IS_WINDOWS,
 ): string {
   if (!SESSION_ID.test(id)) {
@@ -71,7 +80,13 @@ export function resumeCommand(
     // opened *in* the session's cwd (see `planSessionResume`). There is also nothing to prefix for a
     // distro - these sessions live in this machine's home directory and the Rust side answers an
     // empty list for a distro.
-    return `claude --resume ${id}`;
+    //
+    // The one exception is the permission mode: the terminal runs a second process on the same
+    // session, and that process starts on the user's own setting unless it is told otherwise.
+    const mode = isClaudePermissionMode(permission) ? permission : null;
+    return mode === null
+      ? `claude --resume ${id}`
+      : `claude --permission-mode ${mode} --resume ${id}`;
   }
   // pi looks sessions up by id within its own cwd, which the terminal's working
   // directory provides.

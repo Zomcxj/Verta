@@ -66,6 +66,8 @@ type Props = {
   onOpenTerminalAsChat: (tabId: number) => void;
   /** A chat pane reports whether a reply is streaming, so the switch can refuse while it is. */
   onChatStreaming: (tabId: number, streaming: boolean) => void;
+  /** A chat pane changed the session's own store, so its terminal has to read it again. */
+  onChatStoreMoved: (tabId: number) => void;
   /** The session-start transition, drawn over the terminal layer only (see
    * `SessionOpeningOverlay`). */
   sessionOpening: boolean;
@@ -137,6 +139,7 @@ export function WorkspaceSurface({
   onToggleChatView,
   onOpenTerminalAsChat,
   onChatStreaming,
+  onChatStoreMoved,
   sessionOpening,
   sessionOpeningTool,
   sessionOpeningLeaves,
@@ -319,6 +322,7 @@ export function WorkspaceSurface({
           activeId={activeId}
           onToggleView={onToggleChatView}
           onStreamingChange={onChatStreaming}
+          onStoreMoved={onChatStoreMoved}
         />
       </div>
       <div

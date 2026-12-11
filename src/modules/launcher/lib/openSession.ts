@@ -39,6 +39,7 @@ export function planSessionResume(
   sessionId: string,
   cwd: string,
   workspace?: WorkspaceEnv,
+  permission?: string | null,
 ): SessionOpenPlan | null {
   const env = workspace ?? LOCAL_WORKSPACE;
   try {
@@ -51,6 +52,7 @@ export function planSessionResume(
           id: sessionId,
           cwd,
           distro: env.kind === "wsl" ? env.distro : null,
+          permission,
         },
         env.kind === "wsl" ? false : undefined,
       ),

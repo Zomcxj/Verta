@@ -149,7 +149,7 @@ export function TerminalStack({
               node={t.paneTree}
               tabVisible={tabVisible}
               activeLeafId={t.activeLeafId}
-              blocks={t.kind === "terminal" && t.blocks ? true : false}
+              blocks={t.kind === "terminal" && Boolean(t.blocks)}
               coveredLeaves={coveredLeaves}
               onFocusLeaf={(leafId) => onFocusLeaf(t.id, leafId)}
               getBundle={getBundle}

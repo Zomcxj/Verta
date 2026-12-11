@@ -900,11 +900,19 @@ async function initializeSessionGeneration(
       noteLeafCommandState(session.leafId, running);
     },
   });
+  // Start at the size the container already has, not at a nominal 80x24: a pane created at a
+  // fixed grid paints its first frames small in the top-left corner and only then fits, which is
+  // the flash a reader sees when a conversation is switched to the terminal view.
+  const container = session.container;
+  const measuredCols =
+    container === null ? 0 : Math.floor(container.clientWidth / metrics.cellWidth);
+  const measuredRows =
+    container === null ? 0 : Math.floor(container.clientHeight / metrics.cellHeight);
   const model = await coreRuntime.createModel({
     leafId: session.leafId,
     backend: session.backend,
-    cols: DEFAULT_COLS,
-    rows: DEFAULT_ROWS,
+    cols: measuredCols >= 2 ? measuredCols : DEFAULT_COLS,
+    rows: measuredRows >= 2 ? measuredRows : DEFAULT_ROWS,
     config: {
       scrollbackLimit: preferences.terminalScrollback,
       fgColor: rgbToInt(theme.foreground),
