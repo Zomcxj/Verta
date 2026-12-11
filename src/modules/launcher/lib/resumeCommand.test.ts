@@ -91,7 +91,7 @@ describe("resumeCommand (codex)", () => {
         {
           tool: "codex",
           id: "01a26567-973b-7b91-8c89-56e6a63b5bbd",
-          cwd: "F:\VibeCoding_workspace\Verta-zcode",
+          cwd: "F:/VibeCoding_workspace/Verta-zcode",
         },
         true,
       ),
