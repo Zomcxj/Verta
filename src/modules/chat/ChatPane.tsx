@@ -1096,9 +1096,17 @@ export function ChatPane({
     if (tab.tool === "claude") {
       await native.claudeStop(tab.sessionId);
       setStopped(true);
-    } else {
-      await native.chatInterrupt(tab.sessionId);
+      return;
     }
+    // Pi owns its turn in an RPC process, not in the opencode service. Sending its UUID to
+    // `chat_interrupt` is what produced "Expected a string starting with \"ses\"" and left the
+    // turn running; the RPC abort is the only stop that process understands.
+    if (tab.tool === "pi") {
+      await native.piAbort(tab.sessionId);
+      setStopped(true);
+      return;
+    }
+    await native.chatInterrupt(tab.sessionId);
   }, [tab.tool, tab.sessionId]);
 
   /** Stop one of the jobs the panel lists, then read the panel again so the chip goes away. */

@@ -45,4 +45,15 @@ describe("chat pane lifetime", () => {
     expect(pane).not.toContain("const [stoppedTasks, setStoppedTasks]");
     expect(pane).not.toContain("const [jobView, setJobView]");
   });
+
+  it("stops each agent through the process that owns its turn", () => {
+    // A pi session id is a UUID, not opencode's `ses...`. Sending it to `chat_interrupt` answered
+    // 400 and left the turn running; pi's RPC abort is the stop that process understands.
+    const start = pane.indexOf("const stop = useCallback");
+    expect(start).toBeGreaterThan(-1);
+    const stop = pane.slice(start, pane.indexOf("\n  }, [", start));
+    expect(stop).toContain("native.claudeStop");
+    expect(stop).toContain("native.piAbort");
+    expect(stop).toContain("native.chatInterrupt");
+  });
 });
