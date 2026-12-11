@@ -1688,6 +1688,9 @@ fn opencode_child_of(store: &Path, job_id: &str) -> Option<String> {
 pub struct JobView {
     pub title: String,
     pub text: String,
+    /// The runner is still writing: the row has been read, but the conversation is not there yet.
+    /// This is not an error, and the pane must not say it is.
+    pub pending: bool,
 }
 
 /// Whether a value from the pane can be used as a path segment.
@@ -1752,7 +1755,7 @@ pub async fn chat_job_view(
             crate::modules::fs::blocking(move || {
                 let path = claude_subagent_transcript(&root, &session_id, &job_id)
                     .ok_or("claude kept no transcript for this subagent")?;
-                Ok(JobView { title, text: claude_subagent_text(&path)? })
+                Ok(JobView { title, text: claude_subagent_text(&path)?, pending: false })
             })
             .await
         }
@@ -1761,7 +1764,8 @@ pub async fn chat_job_view(
             // the task and the events first, and the conversation as it goes. What it was asked is
             // still worth showing, so the row is not a dead click in the first seconds.
             let Some(path) = pi_subagent_output(&session_id, &job_id) else {
-                return pi_run_task(&job_id).map(|text| JobView { title, text });
+                let text = pi_run_task(&job_id).unwrap_or_default();
+                return Ok(JobView { title, text, pending: true });
             };
             let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
             // pi runs a subagent as a session of its own, so that file is read the way the pane
@@ -1779,7 +1783,8 @@ pub async fn chat_job_view(
                 std::fs::read_to_string(&path)
                     .map_err(|error| format!("cannot read {}: {error}", path.display()))?
             };
-            Ok(JobView { title, text })
+            let pending = text.trim().is_empty();
+            Ok(JobView { title, text, pending })
         })
         .await,
         "opencode" => {
@@ -1813,7 +1818,7 @@ pub async fn chat_job_view(
                         block
                     })
                     .collect();
-                Ok(JobView { title, text: blocks_text(&blocks) })
+                Ok(JobView { title, text: blocks_text(&blocks), pending: false })
             })
             .await
         }
@@ -1861,7 +1866,7 @@ fn shell_job_view(tool: &str, session_id: &str, job_id: &str) -> Result<JobView,
         }
         other => return Err(format!("unsupported tool: {other}")),
     };
-    Ok(JobView { title, text })
+    Ok(JobView { title, text, pending: false })
 }
 
 /// What an opencode background shell has printed so far.
@@ -2123,12 +2128,15 @@ fn without_subagent_preamble(text: &str) -> &str {
 /// Before the conversation exists there is still a task: the runner writes it into `status.json`
 /// as the step's name, prefixed with the agent it runs. That is what a row opened in the first
 /// seconds of a run can honestly show.
-fn pi_run_task(run: &str) -> Result<String, String> {
-    let dir = super::pi::run_dir(run).ok_or("pi kept no output for this subagent")?;
-    let body = std::fs::read_to_string(dir.join("status.json"))
-        .map_err(|error| format!("cannot read the run's status: {error}"))?;
-    let value = serde_json::from_str::<Value>(&body)
-        .map_err(|error| format!("cannot read the run's status: {error}"))?;
+fn pi_run_task(run: &str) -> Option<String> {
+    let dir = super::pi::run_dir(run)?;
+    let body = std::fs::read_to_string(dir.join("status.json")).ok()?;
+    pi_run_task_text(&body)
+}
+
+/// The task named in a runner's `status.json`, or `None` while the runner has not written it.
+fn pi_run_task_text(body: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(body).ok()?;
     let step = value
         .get("steps")
         .and_then(Value::as_array)
@@ -2142,14 +2150,14 @@ fn pi_run_task(run: &str) -> Result<String, String> {
         .unwrap_or("")
         .trim();
     if name.is_empty() {
-        return Err("pi kept no output for this subagent".to_string());
+        return None;
     }
     // `sessionName` is spelled "<agent>: <task>"; the agent is the row's own title already.
     let task = match name.split_once(": ") {
         Some((_, rest)) if !rest.trim().is_empty() => rest.trim(),
         _ => name,
     };
-    Ok(format!("user: {task}\n"))
+    Some(format!("user: {task}\n"))
 }
 
 /// pi's own transcript of one subagent run, as conversation.
@@ -3400,6 +3408,15 @@ mod tests {
         let removed = claude_recall(&root, "ses-abc", &ids).expect("recall");
         assert_eq!(removed, 3);
         assert!(claude_page(&root, "ses-abc", None, 50).expect("page").blocks.is_empty());
+    }
+
+    #[test]
+    fn a_pi_run_that_has_not_named_its_task_is_not_an_error() {
+        assert_eq!(pi_run_task_text("{}"), None);
+        assert_eq!(
+            pi_run_task_text(r#"{"steps":[{"sessionName":"agent: do it"}]}"#).as_deref(),
+            Some("user: do it\n"),
+        );
     }
 
     #[test]

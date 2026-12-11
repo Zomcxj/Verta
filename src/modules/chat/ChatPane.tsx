@@ -925,7 +925,7 @@ export function ChatPane({
       void native
         .chatJobView(tab.tool, tab.sessionId, job.id, job.childSessionId, job.kind)
         .then((view) => {
-          commitSessionJob(key, request, job.id, view.text);
+          commitSessionJob(key, request, job.id, view.text, false, view.pending === true);
         })
         // A store that cannot hand the record over says why in the same window: a click that does
         // nothing at all is the worst answer, and it is what this used to give.
@@ -954,7 +954,7 @@ export function ChatPane({
         .chatJobView(tab.tool, tab.sessionId, job.id, job.childSessionId, job.kind)
         .then((view) => {
           if (cancelled) return;
-          refreshSessionJob(key, job.id, view.text);
+          refreshSessionJob(key, job.id, view.text, view.pending === true);
         })
         .catch(() => undefined);
     }, 1_500);
@@ -1614,7 +1614,7 @@ export function ChatPane({
                 subagent transcript is read here, not scrolled through the transcript underneath. */}
             <pre className="verta-doc-scroll min-h-0 flex-1 overflow-auto overscroll-contain whitespace-pre-wrap px-3 py-2 font-mono text-[11px] leading-relaxed text-foreground/90">
               {jobView.loading
-                ? t("chat.jobLoading")
+                ? [jobView.text.trim(), t("chat.jobLoading")].filter(Boolean).join("\n\n")
                 : jobView.failed
                   ? t("chat.jobFailed", { reason: jobView.text })
                   : jobView.text}

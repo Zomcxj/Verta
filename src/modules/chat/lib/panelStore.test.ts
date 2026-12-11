@@ -43,6 +43,18 @@ describe("the chat panel's shared session state", () => {
     expect(entry(key)?.job?.text).toBe("new answer");
   });
 
+  it("keeps the loading line while the runner has only written the task", () => {
+    const store = useChatPanelStore.getState();
+    const key = panelKey("pi", "ses-a");
+    const request = store.openJob(key, job("job-1"));
+    store.commitJob(key, request, "job-1", "user: do it\n", false, true);
+    expect(entry(key)?.job?.loading).toBe(true);
+    expect(entry(key)?.job?.text).toBe("user: do it\n");
+    store.refreshJob(key, "job-1", "user: do it\nassistant: done\n");
+    expect(entry(key)?.job?.loading).toBe(false);
+    expect(entry(key)?.job?.text).toContain("done");
+  });
+
   it("closes the window only when the last tab showing the session leaves", () => {
     const store = useChatPanelStore.getState();
     const key = panelKey("pi", "ses-a");

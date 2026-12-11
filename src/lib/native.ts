@@ -1367,7 +1367,7 @@ export const native = {
     child: string | null,
     kind: string,
   ) =>
-    invoke<{ title: string; text: string }>("chat_job_view", {
+    invoke<{ title: string; text: string; pending?: boolean }>("chat_job_view", {
       tool,
       sessionId,
       jobId,

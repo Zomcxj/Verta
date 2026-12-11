@@ -44,8 +44,8 @@ type ChatPanelStore = {
   setError: (key: string, error: string) => void;
   stopTask: (key: string, id: string) => void;
   openJob: (key: string, job: SessionPanel["jobs"][number]) => number;
-  commitJob: (key: string, request: number, jobId: string, text: string, failed?: boolean) => void;
-  refreshJob: (key: string, jobId: string, text: string) => void;
+  commitJob: (key: string, request: number, jobId: string, text: string, failed?: boolean, pending?: boolean) => void;
+  refreshJob: (key: string, jobId: string, text: string, pending?: boolean) => void;
   closeJob: (key: string) => void;
   closeJobIfUnseen: (key: string) => void;
   enter: (key: string) => void;
@@ -102,18 +102,19 @@ export const useChatPanelStore = create<ChatPanelStore>((set) => ({
     }));
     return request;
   },
-  commitJob: (key, request, jobId, text, failed = false) =>
+  commitJob: (key, request, jobId, text, failed = false, pending = false) =>
     set((state) =>
       update(state, key, (current) => {
         if (current.jobRequest !== request || current.job?.job.id !== jobId) return current;
-        return { ...current, job: { ...current.job, text, loading: false, failed } };
+        return { ...current, job: { ...current.job, text, loading: pending, failed } };
       }),
     ),
-  refreshJob: (key, jobId, text) =>
+  refreshJob: (key, jobId, text, pending = false) =>
     set((state) =>
       update(state, key, (current) => {
-        if (current.job?.job.id !== jobId || current.job.text === text) return current;
-        return { ...current, job: { ...current.job, text, failed: false } };
+        if (current.job?.job.id !== jobId) return current;
+        if (current.job.text === text && current.job.loading === pending) return current;
+        return { ...current, job: { ...current.job, text, loading: pending, failed: false } };
       }),
     ),
   closeJob: (key) =>
