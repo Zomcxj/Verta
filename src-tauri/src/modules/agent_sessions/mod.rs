@@ -2,6 +2,7 @@ pub mod types;
 
 mod archive;
 mod claude;
+mod codex;
 mod claude_status;
 mod delete;
 mod dsh;
@@ -97,6 +98,19 @@ pub async fn agent_sessions_list(
         // list instead would show every session once per distro.
         (claude::TOOL, Some(distro)) => wsl::claude_list(distro),
         (claude::TOOL, None) => claude::list(),
+        // zcode keeps one database under the local home directory and has no store of its own inside
+        // a distro: the Electron app that writes it is a Windows install, so a distro asks for the
+        // same empty answer `claude` gets there.
+        (zcode::TOOL, Some(_)) => Ok(AgentSessionsPayload::default()),
+        (zcode::TOOL, None) => zcode::list(),
+        // codex keeps its threads in `~/.codex` on Windows and its own per-binary store elsewhere,
+        // and nothing here reads across a distro boundary: a distro gets the honest empty answer.
+        (codex::TOOL, Some(_)) => Ok(AgentSessionsPayload::default()),
+        (codex::TOOL, None) => codex::list(),
+        // dsh's sessions are directories of compressed logs on this side of the boundary too; a
+        // distro is not read here.
+        (dsh::TOOL, Some(_)) => Ok(AgentSessionsPayload::default()),
+        (dsh::TOOL, None) => dsh::list(),
         (other, _) => Err(format!("不支持的会话工具：{other}")),
     })
     .await?;
@@ -164,6 +178,7 @@ pub(crate) fn usage_events(
     let pi_root = pi::default_root();
     let opencode_db = opencode::default_db_path();
     let zcode_db = zcode::default_db_path();
+    let codex_root = codex::usage_root();
     let stores = UsageStores {
         claude: &claude::usage_roots(),
         pi: pi_root.as_deref(),
@@ -171,6 +186,7 @@ pub(crate) fn usage_events(
         zcode: zcode_db.as_deref(),
         workbuddy: &workbuddy::usage_roots(),
         dsh: &dsh::usage_roots(),
+        codex: codex_root.as_deref(),
     };
     UsageRead {
         available: available_tools(&stores),
@@ -212,6 +228,9 @@ pub fn available_tools(stores: &UsageStores<'_>) -> Vec<&'static str> {
     if stores.dsh.iter().any(|root| root.is_dir()) {
         available.push(dsh::TOOL);
     }
+    if stores.codex.is_some_and(|path| path.is_dir()) {
+        available.push(codex::TOOL);
+    }
     available
 }
 
@@ -236,6 +255,8 @@ pub struct UsageStores<'a> {
     pub workbuddy: &'a [std::path::PathBuf],
     /// dsh's session logs: usage only, one zstd-compressed log per session.
     pub dsh: &'a [std::path::PathBuf],
+    /// codex's rollout directory: one JSONL transcript per thread, under `<home>/sessions`.
+    pub codex: Option<&'a std::path::Path>,
 }
 
 /// The same, with the stores handed in.
@@ -281,6 +302,12 @@ pub(crate) fn usage_events_at(
         merge_usage(
             &mut report,
             dsh::usage_events_at(stores.dsh, since_ms, &mut cache.files),
+        );
+    }
+    if let Some(root) = stores.codex {
+        merge_usage(
+            &mut report,
+            codex::usage_events_at(root, since_ms, &mut cache.files),
         );
     }
     // One order for the whole machine: the window's day buckets are built from this, and two readers

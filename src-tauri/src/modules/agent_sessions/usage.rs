@@ -703,7 +703,70 @@ fn reclassify(
     }
 }
 
-fn text_of(value: Option<&serde_json::Value>) -> Option<String> {
+/// The same split for a reader that has the reasoning count as its own column and the tool's total
+/// in hand rather than inside a usage object.
+///
+/// zcode's `model_usage` table is that shape: `input_tokens` already contains the cached part,
+/// `reasoning_tokens` is reported apart from `output_tokens`, and `computed_total_tokens` is the
+/// row's own sum. Measured on a real row: 273,641 input + 99 output + 0 reasoning = 273,740, with
+/// 273,088 of the input from cache - so the cache is moved out of `input` and nothing is double
+/// counted. A total that disagrees with the parts wins, as everywhere else here.
+pub fn reclassify_with_reasoning(
+    raw_input: u64,
+    output: u64,
+    reasoning: u64,
+    cache_read: u64,
+    cache_write: u64,
+    total: Option<u64>,
+) -> UsageTokens {
+    let parts = UsageTokens {
+        input: raw_input.saturating_sub(cache_read),
+        output,
+        reasoning,
+        cache_read,
+        cache_write,
+        unsplit: 0,
+    };
+    match total {
+        Some(total) if parts.total() == total => parts,
+        Some(total) if total > 0 => UsageTokens {
+            unsplit: total,
+            ..UsageTokens::ZERO
+        },
+        _ => parts,
+    }
+}
+
+/// A codex model call's cost, from a rollout's `token_usage_record`.
+///
+/// codex writes one line per model call: `{thread_id, turn_id, response_id, model, usage:{input_tokens,
+/// cached_input_tokens, cache_write_input_tokens, output_tokens, reasoning_output_tokens, total_tokens}}`.
+/// The classes are OpenAI's shape - `input_tokens` already contains the cached part - so the cache is
+/// moved out of `input`. Two measured details decide the rest:
+///
+/// - `total_tokens` is `input_tokens + output_tokens` and leaves `reasoning_output_tokens` out
+///   (measured on a real record: 7,239 + 864 = 8,103 with 423 reasoning tokens reported beside them),
+///   so the total is *not* trusted here: reasoning is real work and is counted as its own class.
+/// - `reasoning_output_tokens` is therefore **not** inside `output_tokens`, which is what
+///   `last_usage_includes_reasoning: false` on the same turn's `token_count` event says too.
+///
+/// A record whose usage has no `input_tokens` at all (a request that never reached the model) is not
+/// an event.
+pub fn codex_usage_of_record(payload: &serde_json::Value) -> Option<UsageTokens> {
+    let usage = payload.get("usage")?;
+    let raw_input = as_u64(usage.get("input_tokens"))?;
+    let cached = as_u64(usage.get("cached_input_tokens")).unwrap_or(0);
+    Some(UsageTokens {
+        input: raw_input.saturating_sub(cached),
+        output: as_u64(usage.get("output_tokens")).unwrap_or(0),
+        reasoning: as_u64(usage.get("reasoning_output_tokens")).unwrap_or(0),
+        cache_read: cached,
+        cache_write: as_u64(usage.get("cache_write_input_tokens")).unwrap_or(0),
+        unsplit: 0,
+    })
+}
+
+pub(crate) fn text_of(value: Option<&serde_json::Value>) -> Option<String> {
     value
         .and_then(serde_json::Value::as_str)
         .map(str::trim)

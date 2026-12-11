@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::modules::agent_sessions::{claude, opencode, pi, wsl};
+use crate::modules::agent_sessions::{
+    claude, codex, dsh, opencode, pi, workbuddy, wsl, zcode,
+};
 
 /// What the frontend may send: a tool name and an id. Paths are resolved on this
 /// side from the tool's own store, never accepted from the caller.
@@ -56,6 +58,15 @@ pub(crate) struct Stores {
     pub(crate) opencode: Option<PathBuf>,
     pub(crate) pi: Option<PathBuf>,
     pub(crate) claude: Option<PathBuf>,
+    pub(crate) zcode: Option<PathBuf>,
+    /// workbuddy is two stores (a database and the transcript pages), so the roots come along with
+    /// it: a delete has to look in both.
+    pub(crate) workbuddy: Option<PathBuf>,
+    pub(crate) workbuddy_roots: Vec<PathBuf>,
+    /// codex's thread database; the delete itself goes through codex's own CLI.
+    pub(crate) codex: Option<PathBuf>,
+    /// dsh's session store: a directory per session, each holding its log.
+    pub(crate) dsh: Option<PathBuf>,
 }
 
 impl Stores {
@@ -64,6 +75,11 @@ impl Stores {
             opencode: opencode::default_db_path(),
             pi: pi::default_root(),
             claude: claude::default_root(),
+            zcode: zcode::default_db_path(),
+            workbuddy: workbuddy::default_db_path(),
+            workbuddy_roots: workbuddy::project_roots(),
+            codex: codex::default_db_path(),
+            dsh: dsh::default_root(),
         }
     }
 
@@ -81,6 +97,18 @@ impl Stores {
                 .claude
                 .as_deref()
                 .ok_or_else(|| "找不到 Claude Code 会话目录的位置".to_string()),
+            zcode::TOOL => self
+                .zcode
+                .as_deref()
+                .ok_or_else(|| "找不到 zcode 数据库的位置".to_string()),
+            codex::TOOL => self
+                .codex
+                .as_deref()
+                .ok_or_else(|| "找不到 codex 会话数据库的位置".to_string()),
+            dsh::TOOL => self
+                .dsh
+                .as_deref()
+                .ok_or_else(|| "找不到 dsh 会话目录的位置".to_string()),
             other => Err(format!("不支持的会话工具：{other}")),
         }
     }
@@ -165,13 +193,49 @@ fn attempt(target: &SessionTarget, stores: &Stores) -> Result<(), String> {
             None => Err(format!("不支持的会话工具：{}", target.tool)),
         };
     }
+    // codex's delete is its own command rather than an edit of the database, so the directory the
+    // command runs in is read here and the id is all it needs.
+    if target.tool == codex::TOOL {
+        let db = stores.path_for(codex::TOOL)?;
+        let directory = codex_directory(db, &target.id)?;
+        return codex::delete_at(&directory, &target.id);
+    }
+    // workbuddy is two stores and neither of them is "the path", so it is answered before the lookup
+    // that assumes one.
+    if target.tool == workbuddy::TOOL {
+        return workbuddy::delete_at(
+            stores.workbuddy.as_deref(),
+            &stores.workbuddy_roots,
+            &target.id,
+        );
+    }
     let path = stores.path_for(&target.tool)?;
     match target.tool.as_str() {
         opencode::TOOL => opencode::delete_at(path, &target.id),
         pi::TOOL => pi::delete_at(path, &target.id),
         claude::TOOL => claude::delete_at(path, &target.id),
+        zcode::TOOL => zcode::delete_at(path, &target.id),
+        dsh::TOOL => dsh::delete_at(path, &target.id),
         other => Err(format!("不支持的会话工具：{other}")),
     }
+}
+
+/// The directory a codex delete runs in: the session's own when it still exists, because that is
+/// where the command was recorded from.
+fn codex_directory(db: &Path, id: &str) -> Result<PathBuf, String> {
+    let directory: Option<String> = rusqlite::Connection::open_with_flags(
+        db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|error| format!("无法只读打开 codex 数据库 {}：{error}", db.display()))?
+    .query_row("select cwd from threads where id = ?1", [id], |row| {
+        row.get::<_, Option<String>>(0)
+    })
+    .unwrap_or(None);
+    Ok(directory
+        .map(|path| path.trim_start_matches(r"\?\").to_string())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir))
 }
 
 fn is_gone(target: &SessionTarget, stores: &Stores) -> bool {
@@ -188,6 +252,30 @@ fn is_gone(target: &SessionTarget, stores: &Stores) -> bool {
             None => false,
         };
     }
+    if target.tool == codex::TOOL {
+        // The command's own word is not enough: only a re-read that no longer sees the thread counts
+        // (the same rule every other tool here follows).
+        return matches!(
+            stores
+                .codex
+                .as_deref()
+                .map(|db| codex::exists_at(db, &target.id))
+                .unwrap_or(Ok(false)),
+            Ok(false)
+        );
+    }
+    if target.tool == workbuddy::TOOL {
+        // Both halves have to be gone: a row that was stamped but whose page is still on disk is a
+        // session the usage window would keep counting.
+        return matches!(
+            workbuddy::exists_at(
+                stores.workbuddy.as_deref(),
+                &stores.workbuddy_roots,
+                &target.id,
+            ),
+            Ok(false)
+        );
+    }
     let Ok(path) = stores.path_for(&target.tool) else {
         return false;
     };
@@ -195,6 +283,8 @@ fn is_gone(target: &SessionTarget, stores: &Stores) -> bool {
         opencode::TOOL => opencode::exists_at(path, &target.id),
         pi::TOOL => pi::exists_at(path, &target.id),
         claude::TOOL => claude::exists_at(path, &target.id),
+        zcode::TOOL => zcode::exists_at(path, &target.id),
+        dsh::TOOL => dsh::exists_at(path, &target.id),
         _ => Ok(true),
     };
     // A store that cannot be read counts as "not gone": never a false success.
@@ -220,6 +310,11 @@ mod tests {
             opencode: None,
             pi: Some(root.to_path_buf()),
             claude: None,
+            zcode: None,
+            workbuddy: None,
+            workbuddy_roots: Vec::new(),
+            codex: None,
+            dsh: None,
         }
     }
 
@@ -380,6 +475,11 @@ mod tests {
             opencode: Some(db),
             pi: None,
             claude: None,
+            zcode: None,
+            workbuddy: None,
+            workbuddy_roots: Vec::new(),
+            codex: None,
+            dsh: None,
         };
         let report = delete_targets(&[target("opencode", "ses_probe")], &stores);
         assert_eq!(report.deleted, 0);
