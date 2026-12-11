@@ -16,6 +16,8 @@ export type Recall = {
   id: string;
   text: string;
   atMs: number;
+  /** When the reader took the turn back, which is the latest a copy of it can have been written. */
+  recalledAt: number;
 };
 
 function storage(): Storage | null {
@@ -38,7 +40,11 @@ function entries(value: unknown): Recall[] {
     if (typeof row.id !== "string" || typeof row.text !== "string" || typeof row.atMs !== "number") {
       return [];
     }
-    return [{ id: row.id, text: row.text, atMs: row.atMs }];
+    // A tombstone written before the recall carried its own time falls back to the message's: it
+    // can then only bridge an exact match, which is the safe direction - showing a stale copy is
+    // better than hiding words the reader has just typed.
+    const recalledAt = typeof row.recalledAt === "number" ? row.recalledAt : row.atMs;
+    return [{ id: row.id, text: row.text, atMs: row.atMs, recalledAt }];
   });
 }
 
@@ -70,15 +76,23 @@ export function turnOf(
   return at < 0 ? [block] : [...blocks.slice(at)];
 }
 
+/**
+ * Whether a block is a copy of something the reader took back.
+ *
+ * Ids are exact. The words are a bridge for a copy the agent settled under another id - an
+ * optimistic follow-up that the store later writes down itself - and that copy is the message as it
+ * was *at the recall*: written no later. Words sent again afterwards are a new act by the reader,
+ * even when they are identical, so they are drawn instead of swallowed.
+ */
 export function isRecalled(recalled: readonly Recall[], block: ConversationBlock): boolean {
   if (recalled.some((entry) => entry.id === block.id)) return true;
   if (block.role !== "user") return false;
   const text = block.text ?? "";
-  return recalled.some(
-    (entry) =>
-      entry.text === text &&
-      Math.abs((block.atMs ?? entry.atMs) - entry.atMs) <= SAME_MESSAGE_MS,
-  );
+  return recalled.some((entry) => {
+    if (entry.text !== text) return false;
+    const atMs = block.atMs ?? entry.atMs;
+    return atMs <= entry.recalledAt && atMs >= entry.atMs - SAME_MESSAGE_MS;
+  });
 }
 
 export function rememberRecalled(
@@ -91,15 +105,19 @@ export function rememberRecalled(
   const key = keyFor(tool, sessionId);
   const incoming = Array.isArray(block) ? block : [block];
   const next = [...recalled];
+  const now = Date.now();
   for (const item of incoming) {
+    const current = next.find((entry) => entry.id === item.id);
     const entry: Recall = {
       id: item.id,
       text: item.text ?? "",
-      atMs: item.atMs ?? Date.now(),
+      atMs: item.atMs ?? now,
+      // A turn taken back twice keeps its first moment: the bridge can only get narrower, so it
+      // never reaches words the reader typed after an earlier recall.
+      recalledAt: current?.recalledAt ?? now,
     };
-    const at = next.findIndex((current) => current.id === entry.id);
-    if (at < 0) next.push(entry);
-    else next[at] = entry;
+    if (current === undefined) next.push(entry);
+    else next[next.indexOf(current)] = entry;
   }
   if (store === null) return next;
   try {

@@ -63,4 +63,15 @@ describe("recalled chat messages", () => {
     expect(isRecalled(recalled, sent("live:pi:user:2:1", 2, "something else"))).toBe(false);
     expect(isRecalled([], sent("live:pi:user:2:0", 2))).toBe(false);
   });
+
+  it("draws the same words again when they are sent after the recall", () => {
+    // Reported as "撤回再次发 我的输入就没了": a recall puts the words back in the box, and sending
+    // them again hid the new message because the tombstone matched on the words alone.
+    vi.stubGlobal("localStorage", memoryStorage());
+    const now = Date.now();
+    const recalled = rememberRecalled("claude", "ses-a", sent("user-7", now - 4000));
+    expect(isRecalled(recalled, sent("user-9", now + 1000))).toBe(false);
+    // A copy the agent wrote before the recall is still the recalled message.
+    expect(isRecalled(recalled, sent("store-7", now - 3500))).toBe(true);
+  });
 });
