@@ -73,6 +73,41 @@ Each module is self-contained, exports a thin barrel via `index.ts`, and owns it
 
 The agent state dots and the notifications are driven by a screen judge, and OpenCode's phase is read from its footer's words alone: `esc interrupt` (including the measured `esc...rupt` abbreviation) means a running turn, a positive shell or subagent tally without that hint means background work, and a footer with neither means rest. Goal labels, spinner icons and transcript words such as `Thinking` are not phase signals. Question panels keep their own detection, and the other agent families are unchanged.
 
+## Chat panel
+
+`src/modules/chat/ChatPane.tsx` draws a session's transcript in the app's own pane instead of a
+terminal. One tab owns one session, and its terminal view resumes the same session beside it.
+
+**Where the words come from.** opencode is read through its service (`chat_send`, `chat_turns`,
+`chat_job_view`) and its store is opened only through `opencode::open_read_only`, which sets a busy
+timeout - opencode writes to that database while the pane reads it. claude and pi keep JSONL
+transcripts, read from their tail: `read_tail` takes the last 2 MB and drops the line the window
+cut in half, because the work being looked for is the newest thing in the file.
+
+**Where the running work comes from.** `agent_panel` answers one `SessionPanel` of `jobs`, and the
+strip above the box draws them. There is no row built from a turn's unanswered tool calls: a call is
+answered at once while the work goes on, and its id is a block id rather than a job. Each store
+records its own work, and the row's `cancel` says whether the pane has a handle to end it:
+
+- opencode: the `job` table (`cancel: "job"`, stopped through its service).
+- claude: `Bash` with `run_in_background` and `Agent` in the transcript (`cancel: "task"`, stopped
+  with the CLI's own `stop_task` control request, which takes a subagent's id as readily as a
+  shell's). A task only counts while this app's own process is up - `own_since` - because the task
+  table lives inside the process that launched it.
+- pi: `Async: <agent> [<id>]` in the session file for subagents (a report: `cancel: null`), and for
+  shells the pid the command printed, shown only while that process is still under the pi child
+  this app spawned (`cancel: "pid"`). That check reads the process table through
+  `CreateToolhelp32Snapshot`, so it exists on Windows only: this project ships Windows, and on
+  another platform pi's shell rows are simply never shown rather than shown on trust.
+
+**Refresh.** Four seconds while the tab is visible and nothing at all while it is hidden; a turn
+ending asks once more. A row's window opens immediately with the record still loading, re-reads
+every 1.5 seconds while it is open, and is a `dialog` with the keyboard going in and back out.
+
+**Failures.** A store that cannot be read is not an empty strip: the failure is shown beside the
+counts and the rows already on screen stay. A stop is sent before its row is hidden, so a request
+the store refused leaves the row in place with the reason.
+
 ## No built-in agent
 
 This fork removed the upstream assistant: `src/modules/ai/**`, `src/modules/agents/**`, `src/components/ai-elements/**`, `src-tauri/src/modules/ai_sessions.rs` and `src-tauri/src/modules/agent.rs` are gone, together with the AI diff tab, inline completion, the notification bell and the model / API-key settings. Do not describe an AI feature in this file and do not rebuild one from a leftover reference.
