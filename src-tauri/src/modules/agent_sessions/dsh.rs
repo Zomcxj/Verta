@@ -370,7 +370,12 @@ fn read_summary(log: &Path) -> Result<Option<Summary>, String> {
     };
 
     let mut header: Option<serde_json::Value> = None;
-    let mut title: Option<String> = None;
+    // Two names, in priority order: what the user called the session, and what dsh's own titler fell
+    // back to (the first user message, cut to fit). Measured on a real log, `source.kind` is
+    // `fallback`, then `provider`, then `user` as the name settles, and a subagent's fallback is its
+    // task brief - accurate, and unreadable in a list.
+    let mut named: Option<String> = None;
+    let mut fallback: Option<String> = None;
     let mut turns: u32 = 0;
     let mut tokens: u64 = 0;
     let mut saw_tokens = false;
@@ -405,14 +410,22 @@ fn read_summary(log: &Path) -> Result<Option<Summary>, String> {
         let kind = value.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
         match kind {
             "session/title" => {
-                if let Some(name) = value
-                    .get("data")
+                let data = value.get("data");
+                if let Some(name) = data
                     .and_then(|data| data.get("title"))
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .filter(|name| !name.is_empty())
                 {
-                    title = Some(name.to_string());
+                    let source = data
+                        .and_then(|data| data.get("source"))
+                        .and_then(|source| source.get("kind"))
+                        .and_then(serde_json::Value::as_str);
+                    if source == Some("fallback") {
+                        fallback = Some(name.to_string());
+                    } else {
+                        named = Some(name.to_string());
+                    }
                 }
             }
             "turn/start" => turns = turns.saturating_add(1),
@@ -466,7 +479,7 @@ fn read_summary(log: &Path) -> Result<Option<Summary>, String> {
             .get("parentSession")
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
-        title,
+        title: named.or(fallback),
         turns: (turns > 0).then_some(turns),
         tokens: saw_tokens.then_some(tokens),
         last_at_ms: updated_at_ms,
@@ -759,8 +772,8 @@ mod tests {
         });
         [
             header.to_string(),
-            r#"{"type":"session/title","seq":2,"time":1791083552843,"data":{"title":"分析pelican"}}"#.to_string(),
-            r#"{"type":"session/title","seq":3,"time":1791083553448,"data":{"title":"分析 Pelican 项目"}}"#.to_string(),
+            r#"{"type":"session/title","seq":2,"time":1791083552843,"data":{"title":"分析pelican","source":{"kind":"fallback"}}}"#.to_string(),
+            r#"{"type":"session/title","seq":3,"time":1791083553448,"data":{"title":"分析 Pelican 项目","source":{"kind":"provider"}}}"#.to_string(),
             r#"{"type":"turn/start","seq":9,"time":1791083552809,"data":{"turn":1}}"#.to_string(),
             answer(10, 1_791_083_553_999, 306, 265, 9_088),
             r#"{"type":"turn/start","seq":11,"time":1791083552999,"data":{"turn":2}}"#.to_string(),
@@ -847,6 +860,40 @@ mod tests {
         assert!(payload.sessions.is_empty(), "{:?}", payload.sessions);
         assert!(payload.warnings.is_empty(), "{:?}", payload.warnings);
         assert_eq!(payload.sessions.len(), 0);
+        drop(dir);
+    }
+
+    /// A subagent's own title is its task brief (`source.kind = fallback`): accurate, and unreadable
+    /// in a list next to four siblings that start the same way. A name the user or dsh's titler gave
+    /// the session wins over it, and the brief is only what is left when nothing else named it.
+    #[test]
+    fn a_name_beats_the_first_message_fallback() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("sessions");
+        let log = root
+            .join("--F-proj--")
+            .join("session-1")
+            .join("session.v4.jsonl.zstd");
+        let body = [
+            serde_json::json!({
+                "type": "session",
+                "version": 4,
+                "id": "session-1",
+                "createdAt": 1_791_083_494_686i64,
+                "cwd": "F:\\proj",
+            })
+            .to_string(),
+            r#"{"type":"session/title","seq":2,"time":1791083552843,"data":{"title":"任务：把 rocket-3d.html 从 18001 推到 22000 行","source":{"kind":"fallback"}}}"#.to_string(),
+            r#"{"type":"session/title","seq":3,"time":1791083553448,"data":{"title":"Pelican Go","source":{"kind":"user"}}}"#.to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        write(
+            &log,
+            &zstd::stream::encode_all(body.as_bytes(), 3).expect("frame"),
+        );
+        let payload = list_at(&root).expect("list");
+        assert_eq!(payload.sessions[0].title, "Pelican Go");
         drop(dir);
     }
 

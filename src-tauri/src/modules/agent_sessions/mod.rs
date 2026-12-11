@@ -763,3 +763,62 @@ mod usage_tests {
         assert_eq!(payload.days[1].label, usage::day_label(1));
     }
 }
+
+
+#[cfg(test)]
+mod real_store_probe {
+    /// Reads this machine's real stores and prints what each reader sees. `ignore`d so the suite never
+    /// depends on what is installed; run with
+    /// `cargo test --no-default-features real_store_probe -- --ignored --nocapture`.
+    ///
+    /// Kept rather than deleted: every reader here makes claims about a store's shape ("the ledger
+    /// starts in October", "a thread's turns are in the history projection"), and this is how those
+    /// claims are re-checked against the machine after an upgrade.
+    #[test]
+    #[ignore]
+    fn print_real_stores() {
+        let listing =
+            |name: &str, payload: crate::modules::agent_sessions::types::AgentSessionsPayload| {
+                println!(
+                    "== {name}: {} rows, {} warnings",
+                    payload.sessions.len(),
+                    payload.warnings.len()
+                );
+                for session in payload.sessions.iter().take(6) {
+                    println!(
+                        "   {} | {} | {} | turns {:?} tokens {:?} last {:?} parent {:?}",
+                        session.id,
+                        session.title.chars().take(28).collect::<String>(),
+                        session.cwd,
+                        session.stats.turns,
+                        session.stats.tokens,
+                        session.stats.last_at_ms,
+                        session.parent_id
+                    );
+                }
+            };
+        listing("zcode", super::zcode::list().expect("zcode"));
+        listing("codex", super::codex::list().expect("codex"));
+        listing("dsh", super::dsh::list().expect("dsh"));
+
+        let mut cache = super::usage_cache::UsageReadCache::default();
+        let read = super::usage_events(None, &mut cache);
+        println!(
+            "== usage available {:?} events {}",
+            read.available,
+            read.report.events.len()
+        );
+        for failure in &read.report.failures {
+            println!("   failure {failure}");
+        }
+        let mut by_tool: std::collections::BTreeMap<&str, (usize, u64)> = Default::default();
+        for event in &read.report.events {
+            let entry = by_tool.entry(event.tool).or_default();
+            entry.0 += 1;
+            entry.1 += event.tokens.total();
+        }
+        for (tool, (count, tokens)) in by_tool {
+            println!("   {tool}: {count} events, {tokens} tokens");
+        }
+    }
+}
