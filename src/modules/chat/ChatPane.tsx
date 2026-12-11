@@ -1069,8 +1069,12 @@ export function ChatPane({
         // its own echo already arrived while this call was in flight, which happens whenever the
         // agent is idle. Appending unconditionally is what drew the message twice.
         setLive((current) => {
+          // A recalled message is no longer on screen, so it cannot be the echo of this send; the
+          // old copy has the same words, and counting it left a recall-and-resend with no bubble
+          // at all until pi got round to recording the message.
           const already = current.blocks.some(
-            (block) => block.role === "user" && block.text === text,
+            (block) =>
+              block.role === "user" && block.text === text && !isRecalled(recalled, block),
           );
           return already
             ? current
@@ -1088,7 +1092,7 @@ export function ChatPane({
         blocks: [...current.blocks, optimisticUser(text, Date.now())],
       }));
     },
-    [tab.cwd, tab.sessionId, tab.tool, t],
+    [recalled, tab.cwd, tab.sessionId, tab.tool, t],
   );
 
   const stop = useCallback(async () => {
