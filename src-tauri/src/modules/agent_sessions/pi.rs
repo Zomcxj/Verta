@@ -25,6 +25,30 @@ const MAX_NAME_LINE_BYTES: usize = 64 * 1024;
 /// Text that always appears in a name line.
 const NAME_NEEDLE: &[u8] = b"\"session_info\"";
 
+/// The temp directory one async subagent run keeps its own files in.
+///
+/// The runner names it after the run id and writes the task, the events and the output there as it
+/// goes; the session file only learns about it when the run is announced, so this is what a row
+/// opened mid-run has to read.
+pub(crate) fn run_dir(run: &str) -> Option<PathBuf> {
+    for temp in super::temp_roots() {
+        let Ok(entries) = std::fs::read_dir(&temp) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("pi-subagents-user-") {
+                continue;
+            }
+            let dir = entry.path().join("async-subagent-runs").join(run);
+            if dir.is_dir() {
+                return Some(dir);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn default_root() -> Option<PathBuf> {
     Some(dirs::home_dir()?.join(".pi/agent/sessions"))
 }

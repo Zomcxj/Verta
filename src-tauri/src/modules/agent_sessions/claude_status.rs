@@ -118,7 +118,7 @@ pub(crate) fn busy_session_ids(config_dir: &Path) -> Option<Vec<String>> {
     Some(busy)
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since| since.as_millis() as i64)

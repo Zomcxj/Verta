@@ -33,13 +33,20 @@ const QUESTION_TOOL: &str = "AskUserQuestion";
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeState {
     pub installed: bool,
-    /// Whether *this app* has a process for the session. A turn started in a terminal is not
-    /// reported here: the pane only ever reflects what it started itself.
+    /// Whether *this app* has a turn in flight for the session.
+    ///
+    /// A turn, not a process: the process outlives the turn it answered (the pane sends into the
+    /// same one), so a pane reopened between turns used to be told "still replying" about a
+    /// conversation that had finished. A turn started in a terminal is not reported here either:
+    /// the pane only ever reflects what it started itself.
     pub running: bool,
     /// Whether another claude process is working on the session, which is a reason not to start
     /// a second one: two processes appending to one transcript overwrite each other's turns.
     pub busy: bool,
     pub pending: Vec<PermissionRequest>,
+    /// The permission mode in force, as this app last set it. The CLI's own `init` line is the
+    /// authority once a process is up; this is what a pane shows before that.
+    pub permission: Option<String>,
 }
 
 /// What the reader picked for one session's process.
@@ -53,6 +60,10 @@ pub struct ClaudeState {
 pub struct ClaudeOptions {
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The CLI's own permission mode: `default`, `plan`, `acceptEdits`, `auto` or
+    /// `bypassPermissions`. Switched in place, like the model - the CLI answers a
+    /// `set_permission_mode` control request - and replayed after a restart.
+    pub permission: Option<String>,
 }
 
 /// The effort levels this CLI accepts, in the order its own help lists them.
@@ -168,8 +179,10 @@ fn read_defaults(config_dir: &Path) -> ClaudeDefaults {
 /// The flags one resumed session runs with.
 ///
 /// `--session-id` is not among them: naming an existing session again exits 1, and every session
-/// this pane opens already exists. `--permission-mode` is not among them either - the user's own
-/// setting decides when a tool has to ask.
+/// this pane opens already exists. `--permission-mode` is, but only when the reader picked a mode:
+/// without it the CLI starts on the user's own setting whatever the pane claims, so a switch made
+/// in the pane was forgotten the moment the process restarted. Verified against the installed CLI:
+/// started with the flag, the process's own `init` line reports that mode.
 pub(crate) fn claude_args(session_id: &str, options: &ClaudeOptions) -> Vec<String> {
     let mut args: Vec<String> = [
         "--print",
@@ -183,6 +196,9 @@ pub(crate) fn claude_args(session_id: &str, options: &ClaudeOptions) -> Vec<Stri
         "host",
         "--permission-prompt-tool",
         "stdio",
+        // Without this the CLI refuses `bypassPermissions` at runtime ("--dangerously-skip-
+        // permissions"), and the reader would have to restart the process to relax permissions.
+        "--allow-dangerously-skip-permissions",
     ]
     .iter()
     .map(|arg| (*arg).to_string())
@@ -197,6 +213,12 @@ pub(crate) fn claude_args(session_id: &str, options: &ClaudeOptions) -> Vec<Stri
         if !model.trim().is_empty() {
             args.push("--model".to_string());
             args.push(model.to_string());
+        }
+    }
+    if let Some(mode) = options.permission.as_deref() {
+        if PERMISSION_MODES.contains(&mode) {
+            args.push("--permission-mode".to_string());
+            args.push(mode.to_string());
         }
     }
     args.push("--resume".to_string());
@@ -217,6 +239,45 @@ pub(crate) fn set_model_request(request_id: &str, model: &str) -> String {
     })
     .to_string()
 }
+
+/// The one stdin line that asks the CLI to change its permission mode.
+///
+/// Like `set_model`, this is a control request rather than a restart: the CLI takes `plan`,
+/// `acceptEdits`, `auto` and `bypassPermissions` mid-session, which is what makes "plan first,
+/// then let it run" a switch instead of two processes.
+pub(crate) fn set_permission_request(request_id: &str, mode: &str) -> String {
+    serde_json::json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "set_permission_mode", "mode": mode },
+    })
+    .to_string()
+}
+
+/// The one stdin line that stops a background task the CLI itself started.
+///
+/// A shell started with `run_in_background` is a child of the CLI's own process, so nothing
+/// outside it can kill that process tree safely; the CLI owns the task table and answers this
+/// request by stopping the task. Verified against the installed CLI: `stop_task` is one of the
+/// control requests it accepts, and an `interrupt` deliberately leaves background tasks alone.
+pub(crate) fn stop_task_request(request_id: &str, task_id: &str) -> String {
+    serde_json::json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "stop_task", "task_id": task_id },
+    })
+    .to_string()
+}
+
+/// The permission modes this CLI takes, in the order its own help lists them.
+pub(crate) const PERMISSION_MODES: [&str; 6] = [
+    "default",
+    "plan",
+    "acceptEdits",
+    "auto",
+    "dontAsk",
+    "bypassPermissions",
+];
 
 /// The one stdin line that is a user message. Exactly one line: the stream is line-delimited.
 ///
@@ -428,6 +489,15 @@ struct Session {
     /// `can_use_tool` requests the CLI is blocked on, kept here so a pane that was closed and
     /// reopened can still be told what is pending.
     pending: Vec<PermissionRequest>,
+    /// The mode this process reports it is in, from its own `init` line and its answers to
+    /// `set_permission_mode`. The pane reads this rather than the stored choice: the CLI can
+    /// refuse a mode (a model that has no `auto`), and a pane that showed the choice anyway would
+    /// claim a mode nothing is running in.
+    mode: Option<String>,
+    /// Whether a message was written and its `result` line has not arrived yet.
+    turn: bool,
+    /// When this process started, so a background task can be told apart by which process began it.
+    started_ms: i64,
 }
 
 fn sessions() -> &'static Mutex<HashMap<String, Session>> {
@@ -535,6 +605,11 @@ fn spawn(
         stdin,
         options: options.clone(),
         pending: Vec::new(),
+        // Started with the flag when the reader picked a mode, otherwise on the user's setting,
+        // which is what the CLI's own `init` line will correct.
+        mode: options.permission.clone(),
+        turn: false,
+        started_ms: super::claude_status::now_ms(),
     });
     let handle = app.clone();
     std::thread::spawn(move || {
@@ -549,6 +624,36 @@ fn spawn(
                 break;
             };
             remember_pending(&mut session.pending, &line);
+            for task in owned_task_ids(&line) {
+                owned()
+                    .lock()
+                    .expect("owned tasks")
+                    .entry(watched.clone())
+                    .or_default()
+                    .insert(task);
+            }
+            if let Some(mode) = reported_mode(&line) {
+                session.mode = Some(mode);
+            }
+            // The `result` line is the CLI saying the turn is over. It stays alive for the next
+            // one, so the process outliving the turn is not the same as a turn still running.
+            if is_result_line(&line) {
+                session.turn = false;
+            }
+            // A process starts in the CLI's default mode, so a remembered choice is replayed as
+            // soon as the CLI says it is up: a restart is not a reason to lose it.
+            if is_init_line(&line) {
+                if let Some(mode) = session.options.permission.clone() {
+                    if mode != "default" {
+                        let request = set_permission_request(
+                            &format!("set_permission_{}", next_request_id()),
+                            &mode,
+                        );
+                        let _ = writeln!(session.stdin, "{request}")
+                            .and_then(|_| session.stdin.flush());
+                    }
+                }
+            }
             let _ = handle.emit(
                 "claude://event",
                 serde_json::json!({ "sessionId": watched, "line": line }),
@@ -569,6 +674,88 @@ fn spawn(
         );
     });
     Ok(())
+}
+
+/// Whether this line is the CLI's end-of-turn record.
+fn is_result_line(line: &str) -> bool {
+    serde_json::from_str::<Value>(line)
+        .is_ok_and(|value| value["type"].as_str() == Some("result"))
+}
+
+/// The background work this process itself was told it started.
+///
+/// A transcript is shared: the pane's process and a terminal's process both append to it, and a
+/// task's only record is the line the CLI wrote when it accepted the call. Time alone cannot tell
+/// them apart - a task started by the terminal *after* this process came up passes every clock
+/// test - and stopping one is a control request to the wrong process, which is how a row could be
+/// ended while the work went on. The CLI answers on this process's own stdout, so what it said
+/// there is the ownership record.
+fn owned_task_ids(line: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for marker in ["agentId:", "background with ID:"] {
+        let mut rest = line;
+        while let Some(at) = rest.find(marker) {
+            let tail = rest[at + marker.len()..].trim_start_matches([' ', '"', '\\']);
+            let id: String = tail
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+                .collect();
+            if !id.is_empty() && !ids.contains(&id) {
+                ids.push(id);
+            }
+            rest = &rest[at + marker.len()..];
+        }
+    }
+    ids
+}
+
+fn owned() -> &'static Mutex<HashMap<String, std::collections::HashSet<String>>> {
+    static OWNED: OnceLock<Mutex<HashMap<String, std::collections::HashSet<String>>>> = OnceLock::new();
+    OWNED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record a task as this session's own, for the tests that build a transcript by hand.
+#[cfg(test)]
+pub(crate) fn remember_owned(session_id: &str, task: &str) {
+    owned()
+        .lock()
+        .expect("owned tasks")
+        .entry(session_id.to_string())
+        .or_default()
+        .insert(task.to_string());
+}
+
+/// Whether this session's own process was the one that started the task.
+pub(crate) fn owns_task(session_id: &str, task: &str) -> bool {
+    owned()
+        .lock()
+        .expect("owned tasks")
+        .get(session_id)
+        .is_some_and(|tasks| tasks.contains(task))
+}
+
+/// The permission mode a line reports, when it reports one.
+///
+/// Two lines carry it: the `init` line a process writes when it comes up, and the answer to a
+/// `set_permission_mode` request. The answer is what the CLI actually switched to, which is not
+/// always what was asked - a model without `auto` answers with the mode it kept instead.
+fn reported_mode(line: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    let kind = value["type"].as_str().unwrap_or_default();
+    if kind == "system" && value["subtype"].as_str() == Some("init") {
+        return value["permissionMode"].as_str().map(str::to_string);
+    }
+    if kind == "control_response" {
+        return value["response"]["response"]["mode"].as_str().map(str::to_string);
+    }
+    None
+}
+
+/// Whether this line is the CLI saying a process is up, and naming what it runs with.
+fn is_init_line(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|value| {
+        value["type"].as_str() == Some("system") && value["subtype"].as_str() == Some("init")
+    })
 }
 
 /// Record a tool request in the registry, so `claude_state` can report it.
@@ -637,6 +824,9 @@ pub async fn claude_send(
         spawn(&app, &session_id, &cwd, &options, &mut registry)?;
     }
     let session = registry.get_mut(&session_id).ok_or("claude is not running for this session")?;
+    // The turn is in flight from the moment the message is written: the CLI queues it behind a
+    // turn it is already running, and answers with one `result` line either way.
+    session.turn = true;
     write_stream_line(&mut session.stdin, &line)
 }
 
@@ -658,6 +848,45 @@ pub async fn claude_stop(session_id: String) -> Result<(), String> {
         // Nothing running is not a failure: the button was pressed on a turn that just ended.
         None => Ok(()),
     }
+}
+
+/// Switch this session's permission mode.
+///
+/// A running process is asked to switch in place, which keeps the conversation and the transcript
+/// where they are; with no process running the choice is remembered and replayed as soon as one
+/// starts. A mode the CLI does not know comes back as an error, and the choice is not recorded.
+#[tauri::command]
+pub async fn claude_set_permission(session_id: String, mode: String) -> Result<(), String> {
+    if !PERMISSION_MODES.contains(&mode.as_str()) {
+        return Err(format!("unknown claude permission mode: {mode}"));
+    }
+    let running = sessions()
+        .lock()
+        .expect("claude sessions")
+        .contains_key(&session_id);
+    if running {
+        let request_id = format!("set_permission_{}", next_request_id());
+        write_line(&session_id, &set_permission_request(&request_id, &mode))?;
+    }
+    let mut options = options_of(&session_id);
+    options.permission = Some(mode);
+    remember_options(&session_id, options);
+    Ok(())
+}
+
+/// Stop one background task this session started, through the CLI that owns it.
+///
+/// The row in the panel names a task id, not a process: the CLI started it and only the CLI can
+/// end it, so this is a control request to the process that is already running. A session whose
+/// process has exited has no tasks left - the CLI stops them with the session - so there is
+/// nothing to write and nothing to report.
+#[tauri::command]
+pub async fn claude_stop_task(session_id: String, task_id: String) -> Result<(), String> {
+    if task_id.trim().is_empty() {
+        return Err("a task id is required".to_string());
+    }
+    let request_id = format!("stop_task_{}", next_request_id());
+    write_line(&session_id, &stop_task_request(&request_id, &task_id))
 }
 
 #[tauri::command]
@@ -788,10 +1017,27 @@ pub async fn claude_state(session_id: String) -> Result<ClaudeState, String> {
     let busy = session.is_none() && !just_closed(&session_id) && is_busy(busy_now().as_deref(), &session_id);
     Ok(ClaudeState {
         installed: claude_program().is_some(),
-        running: session.is_some(),
+        running: session.is_some_and(|session| session.turn),
         busy,
         pending: session.map(|session| session.pending.clone()).unwrap_or_default(),
+        // A running process is the authority; a session with none shows what it will start with.
+        permission: session
+            .and_then(|session| session.mode.clone())
+            .or_else(|| options_of(&session_id).permission),
     })
+}
+
+/// When this app's own process for the session started, if it is running.
+///
+/// A session can have more than one claude process - the pane's, and one in a terminal - and the
+/// background work belongs to whichever of them started it. A task launched before this timestamp
+/// came from a process that has since gone, however alive the current one is.
+pub(crate) fn own_since(session_id: &str) -> Option<i64> {
+    sessions()
+        .lock()
+        .expect("claude sessions")
+        .get(session_id)
+        .map(|session| session.started_ms)
 }
 
 /// Kill every process this app started. Called on the way out: a destructor is not guaranteed.
@@ -807,6 +1053,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_mode_the_cli_reports_is_read_from_the_lines_that_carry_it() {
+        // The `init` line names the mode a process came up in, and the answer to
+        // `set_permission_mode` names what it actually switched to - not always what was asked.
+        assert_eq!(
+            reported_mode(
+                r#"{"type":"system","subtype":"init","permissionMode":"acceptEdits","session_id":"s"}"#
+            )
+            .as_deref(),
+            Some("acceptEdits")
+        );
+        assert_eq!(
+            reported_mode(
+                r#"{"type":"control_response","response":{"subtype":"success","request_id":"r1","response":{"mode":"bypassPermissions"}}}"#
+            )
+            .as_deref(),
+            Some("bypassPermissions")
+        );
+        assert_eq!(
+            reported_mode(r#"{"type":"assistant","message":{"role":"assistant","content":[]}}"#),
+            None
+        );
+        assert_eq!(reported_mode("not json"), None);
+    }
+
+    #[test]
+    fn a_permission_mode_is_a_control_request_and_bypass_is_allowed_up_front() {
+        // The mode is switched in place, so the process has to be started with the flag that
+        // makes `bypassPermissions` an option at all.
+        let args = claude_args(
+            "2f1c0b1e-0000-4000-8000-000000000000",
+            &ClaudeOptions::default(),
+        );
+        assert!(args.contains(&"--allow-dangerously-skip-permissions".to_string()));
+        let line = set_permission_request("r1", "plan");
+        let value: Value = serde_json::from_str(&line).expect("json");
+        assert_eq!(value["type"], "control_request");
+        assert_eq!(value["request"]["subtype"], "set_permission_mode");
+        assert_eq!(value["request"]["mode"], "plan");
+        // The modes the command accepts are the ones the CLI's own help names.
+        assert!(PERMISSION_MODES.contains(&"bypassPermissions"));
+        assert!(PERMISSION_MODES.contains(&"plan"));
+    }
+
+    #[test]
+    fn stopping_a_background_task_names_the_task_the_cli_started() {
+        // A background shell is a child of the CLI, so the pane asks the CLI to end it: `stop_task`
+        // is one of the control requests the installed CLI accepts, and an interrupt deliberately
+        // leaves background tasks running.
+        let line = stop_task_request("r1", "bihlqjpc6");
+        let value: Value = serde_json::from_str(&line).expect("json");
+        assert_eq!(value["type"], "control_request");
+        assert_eq!(value["request_id"], "r1");
+        assert_eq!(value["request"]["subtype"], "stop_task");
+        assert_eq!(value["request"]["task_id"], "bihlqjpc6");
+    }
+
+    #[test]
+    fn only_the_result_line_ends_a_turn() {
+        // The process stays alive between turns, so the end of a turn is the `result` line and
+        // nothing else: a late assistant or stream line must not keep the pane "replying".
+        assert!(is_result_line(r#"{"type":"result","subtype":"success"}"#));
+        assert!(!is_result_line(
+            r#"{"type":"assistant","message":{"role":"assistant","content":[]}}"#
+        ));
+        assert!(!is_result_line(
+            r#"{"type":"stream_event","event":{"type":"message_start"}}"#
+        ));
+        assert!(!is_result_line(""));
+    }
+
+    #[test]
     fn the_flags_resume_an_existing_session_and_ask_the_host() {
         let args = claude_args(
             "2f1c0b1e-0000-4000-8000-000000000000",
@@ -818,12 +1135,47 @@ mod tests {
         assert!(args.contains(&"--include-partial-messages".to_string()));
         assert!(
             !args.contains(&"--permission-mode".to_string()),
-            "the user's own setting decides when a tool asks"
+            "a session nobody switched starts on the user's own setting"
         );
         assert!(
             !args.contains(&"--session-id".to_string()),
             "naming an existing session again exits 1"
         );
+    }
+
+    #[test]
+    fn a_chosen_permission_mode_starts_the_process_in_it() {
+        // The terminal beside the pane reads the mode from the session's own transcript, and the
+        // CLI only writes that record when the process starts in the mode: a switch made in the
+        // pane left the terminal on whatever the process happened to start with, and a restart
+        // forgot the mode altogether.
+        let args = claude_args(
+            "2f1c0b1e-0000-4000-8000-000000000000",
+            &ClaudeOptions {
+                model: None,
+                effort: None,
+                permission: Some("acceptEdits".to_string()),
+            },
+        );
+        let mode = args
+            .iter()
+            .position(|arg| arg == "--permission-mode")
+            .expect("mode flag");
+        assert_eq!(args[mode + 1], "acceptEdits");
+        assert_eq!(args[args.len() - 2], "--resume", "still the argument before the session");
+    }
+
+    #[test]
+    fn a_permission_mode_this_cli_does_not_know_is_not_passed_on() {
+        let args = claude_args(
+            "2f1c0b1e-0000-4000-8000-000000000000",
+            &ClaudeOptions {
+                model: None,
+                effort: None,
+                permission: Some("turbo".to_string()),
+            },
+        );
+        assert!(!args.contains(&"--permission-mode".to_string()));
     }
 
     #[test]
@@ -833,6 +1185,7 @@ mod tests {
             &ClaudeOptions {
                 model: Some("opus".to_string()),
                 effort: Some("high".to_string()),
+                permission: None,
             },
         );
         let effort = args.iter().position(|arg| arg == "--effort").expect("effort");
@@ -851,6 +1204,7 @@ mod tests {
             &ClaudeOptions {
                 model: None,
                 effort: Some("turbo".to_string()),
+                permission: None,
             },
         );
         assert!(!args.contains(&"--effort".to_string()));
@@ -1020,12 +1374,14 @@ mod tests {
                 ClaudeOptions {
                     model: None,
                     effort: Some("max".to_string()),
+                    permission: None,
                 },
             );
         assert!(claude_args(id, &options_of(id)).contains(&"--effort".to_string()));
         let cleared = ClaudeOptions {
             model: None,
             effort: None,
+            permission: None,
         };
         assert!(!claude_args(id, &cleared).contains(&"--effort".to_string()));
         choices().lock().expect("choices").remove(id);
@@ -1043,6 +1399,7 @@ mod tests {
                 ClaudeOptions {
                     model: Some("opus".to_string()),
                     effort: None,
+                    permission: None,
                 }
             ),
             "nothing is running, so nothing has to restart"

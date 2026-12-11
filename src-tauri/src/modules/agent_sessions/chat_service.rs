@@ -229,6 +229,51 @@ pub async fn interrupt(service: &ServiceEndpoint, session_id: &str) -> Result<bo
         .unwrap_or(false))
 }
 
+/// The service's own address, for a caller outside this module.
+pub(crate) fn endpoint_for_recall() -> Result<ServiceEndpoint, String> {
+    endpoint()
+}
+
+/// Take one turn back, through the service that owns the session.
+///
+/// The service keeps the conversation in memory as well as in its store, so deleting rows behind
+/// its back leaves it holding a turn the store no longer has - and the next thing it writes puts
+/// the turn back. `revert/stage` names the boundary, `revert/commit` applies it, and both are the
+/// service's own idea of what a rollback is.
+pub async fn revert_turn(
+    service: &ServiceEndpoint,
+    session_id: &str,
+    message_id: &str,
+) -> Result<(), String> {
+    let client = client(Some(ONESHOT_TIMEOUT))?;
+    let staged = client
+        .post(format!(
+            "{}/api/session/{}/revert/stage",
+            service.url,
+            path_segment(session_id)
+        ))
+        .basic_auth(SERVICE_USER, Some(&service.password))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        // `files: false` keeps the reader's files: taking a message back is not undoing the work
+        // it did, and a rollback that also reverted edits would be a much bigger promise.
+        .body(serde_json::json!({ "messageID": message_id, "files": false }).to_string())
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach the opencode service: {error}"))?;
+    expect_success(staged).await?;
+    let committed = client
+        .post(format!(
+            "{}/api/session/{}/revert/commit",
+            service.url,
+            path_segment(session_id)
+        ))
+        .basic_auth(SERVICE_USER, Some(&service.password))
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach the opencode service: {error}"))?;
+    expect_success(committed).await.map(|_| ())
+}
+
 /// The permission requests this session is waiting on.
 pub async fn permissions(
     service: &ServiceEndpoint,
@@ -664,6 +709,208 @@ pub struct ContextUsage {
     pub model: Option<String>,
 }
 
+/// One entry per turn of an opencode session, oldest first.
+///
+/// The figures are the ones opencode's own CLI prints, computed the way its `SessionTurn` module
+/// computes them: a turn is every assistant message since the prompt that started it, the speed is
+/// the turn's `output + reasoning` tokens over the sum of those messages' own streaming windows
+/// (`firstToken` to `streamed`, which leaves the wait for the first token out of the division), and
+/// the clock is the prompt's `created` to the last message's `completed`.
+pub async fn turns(
+    service: &ServiceEndpoint,
+    session_id: &str,
+) -> Result<Vec<super::conversation::TurnStat>, String> {
+    let client = client(Some(ONESHOT_TIMEOUT))?;
+    let messages = read_json(
+        client
+            .get(format!(
+                "{}/api/session/{}/message?limit=200",
+                service.url,
+                path_segment(session_id)
+            ))
+            .basic_auth(SERVICE_USER, Some(&service.password))
+            .send()
+            .await
+            .map_err(|error| format!("cannot reach the opencode service: {error}"))?,
+    )
+    .await?;
+    let mut items = messages
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    items.sort_by_key(|message| {
+        message
+            .get("time")
+            .and_then(|time| time.get("created"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+    });
+    let mut turns: Vec<super::conversation::TurnStat> = Vec::new();
+    // A turn is one prompt and every assistant message it took to answer it. Reading only the last
+    // message measured one model call of a turn that may have made five, and left the reasoning
+    // tokens out of the numerator; the CLI sums both, so a turn with tool calls read as a third of
+    // what its own footer said.
+    #[derive(Default)]
+    struct TurnAcc {
+        user_ms: Option<i64>,
+        last_created: i64,
+        last_completed: i64,
+        tokens: u64,
+        /// The summed streaming windows, and whether every message had one: the CLI shows no rate
+        /// at all for a turn whose steps are not all measured, rather than a figure over the wrong
+        /// denominator.
+        stream: i64,
+        streamed_all: bool,
+        model: Option<String>,
+    }
+    impl TurnAcc {
+        fn flush(&mut self, turns: &mut Vec<super::conversation::TurnStat>) {
+            let Some(started) = self.user_ms.take() else {
+                return;
+            };
+            if self.last_created == 0 {
+                return;
+            }
+            let end = if self.last_completed > 0 {
+                self.last_completed
+            } else {
+                self.last_created
+            };
+            turns.push(super::conversation::TurnStat {
+                at_ms: self.last_created,
+                ms: (end - started).max(0),
+                active_ms: self.streamed_all.then_some(self.stream).filter(|ms| *ms > 0),
+                tokens: std::mem::take(&mut self.tokens),
+                model: self.model.take(),
+            });
+            self.last_created = 0;
+            self.last_completed = 0;
+            self.stream = 0;
+            self.streamed_all = false;
+        }
+    }
+    let mut acc = TurnAcc::default();
+    for message in &items {
+        let time = message.get("time");
+        let created = time
+            .and_then(|time| time.get("created"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        if created == 0 {
+            continue;
+        }
+        // Only a message the reader typed starts a turn. A `synthetic` one - how opencode
+        // delivers a subagent's or a shell's result - arrives *inside* the turn that is still
+        // being answered, and the pane has no visible turn for it: starting one there produced a
+        // second stat for a turn with no row to sit under, and every line below it then paired
+        // with the wrong answer.
+        if message.get("type").and_then(serde_json::Value::as_str) == Some("user") {
+            acc.flush(&mut turns);
+            acc.user_ms = Some(created);
+            // A turn starts out fully measured; the first message without a window says otherwise.
+            acc.streamed_all = true;
+            continue;
+        }
+        if acc.user_ms.is_none() {
+            continue;
+        }
+        // `idle`, `compaction` and the other bookkeeping rows are not the answer: letting one of
+        // them update the turn would blank the tokens and push its own time into the line.
+        if message.get("type").and_then(serde_json::Value::as_str) != Some("assistant") {
+            continue;
+        }
+        acc.last_created = created;
+        acc.last_completed = time
+            .and_then(|time| time.get("completed"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(created);
+        let tokens = message.get("tokens");
+        for key in ["output", "reasoning"] {
+            acc.tokens += tokens
+                .and_then(|tokens| tokens.get(key))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+        }
+        if let Some(model_id) = message
+            .get("model")
+            .and_then(|model| model.get("id"))
+            .and_then(serde_json::Value::as_str)
+        {
+            acc.model = Some(model_id.to_string());
+        }
+        let first = time
+            .and_then(|time| time.get("firstToken"))
+            .and_then(serde_json::Value::as_i64);
+        let streamed = time
+            .and_then(|time| time.get("streamed"))
+            .and_then(serde_json::Value::as_i64);
+        match streamed {
+            // Steps recorded before `firstToken` existed count from the request instead, which is
+            // what the CLI measured for them before the field existed.
+            Some(streamed) => acc.stream += (streamed - first.unwrap_or(created)).max(0),
+            None => acc.streamed_all = false,
+        }
+    }
+    acc.flush(&mut turns);
+    Ok(turns)
+}
+
+/// The output tokens the assistant wrote after `since_ms`, which is one turn's worth, and the
+/// model behind them.
+///
+/// The store is the only place that counts them: a transcript block carries text, not usage, and
+/// guessing from characters would be a number that looks measured and is not.
+pub async fn turn_output_tokens(
+    service: &ServiceEndpoint,
+    session_id: &str,
+    since_ms: i64,
+) -> Result<super::conversation::TurnUsage, String> {
+    let client = client(Some(ONESHOT_TIMEOUT))?;
+    let messages = read_json(
+        client
+            .get(format!(
+                "{}/api/session/{}/message?limit=50",
+                service.url,
+                path_segment(session_id)
+            ))
+            .basic_auth(SERVICE_USER, Some(&service.password))
+            .send()
+            .await
+            .map_err(|error| format!("cannot reach the opencode service: {error}"))?,
+    )
+    .await?;
+    let items = messages
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut usage = super::conversation::TurnUsage { output: 0, model: None };
+    for message in &items {
+        let created = message
+            .get("time")
+            .and_then(|time| time.get("created"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        if created < since_ms {
+            continue;
+        }
+        usage.output += message
+            .get("tokens")
+            .and_then(|tokens| tokens.get("output"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if let Some(model) = message
+            .get("model")
+            .and_then(|model| model.get("id"))
+            .and_then(serde_json::Value::as_str)
+        {
+            usage.model = Some(model.to_string());
+        }
+    }
+    Ok(usage)
+}
+
 pub async fn context_usage(
     service: &ServiceEndpoint,
     session_id: &str,
@@ -890,6 +1137,146 @@ pub async fn chat_set_model(
         variant.as_deref(),
     )
     .await
+}
+
+/// The agents a session can run as, and the one it runs as now.
+///
+/// Only the primary, visible ones: the service also keeps `compaction`, `title` and `summary`
+/// agents for its own use, and offering them as choices would be offering to break the session.
+pub async fn agents(
+    service: &ServiceEndpoint,
+    session_id: &str,
+) -> Result<(Vec<Value>, Option<String>), String> {
+    let client = client(Some(ONESHOT_TIMEOUT))?;
+    let session = read_json(
+        client
+            .get(format!(
+                "{}/api/session/{}",
+                service.url,
+                path_segment(session_id)
+            ))
+            .basic_auth(SERVICE_USER, Some(&service.password))
+            .send()
+            .await
+            .map_err(|error| format!("cannot reach the opencode service: {error}"))?,
+    )
+    .await?;
+    let current = session
+        .pointer("/data/agent")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let directory = session
+        .pointer("/data/location/directory")
+        .and_then(Value::as_str);
+    let url = match directory {
+        Some(directory) => format!(
+            "{}/api/agent?location[directory]={}",
+            service.url,
+            urlencode(directory)
+        ),
+        None => format!("{}/api/agent", service.url),
+    };
+    let catalogue = read_json(
+        client
+            .get(url)
+            .basic_auth(SERVICE_USER, Some(&service.password))
+            .send()
+            .await
+            .map_err(|error| format!("cannot reach the opencode service: {error}"))?,
+    )
+    .await?;
+    let agents = catalogue
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|agent| {
+                    agent["mode"].as_str() == Some("primary")
+                        && agent["hidden"].as_bool() != Some(true)
+                })
+                .map(|agent| {
+                    serde_json::json!({
+                        "id": agent["id"],
+                        "name": agent["name"],
+                        "description": agent["description"],
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((agents, current))
+}
+
+/// Run the session as another agent from its next model call on.
+pub async fn set_agent(
+    service: &ServiceEndpoint,
+    session_id: &str,
+    agent: &str,
+) -> Result<(), String> {
+    if agent.trim().is_empty() {
+        return Err("an agent name is required".to_string());
+    }
+    let client = client(Some(ONESHOT_TIMEOUT))?;
+    let response = client
+        .post(format!(
+            "{}/api/session/{}/agent",
+            service.url,
+            path_segment(session_id)
+        ))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(serde_json::json!({ "agent": agent }).to_string())
+        .basic_auth(SERVICE_USER, Some(&service.password))
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach the opencode service: {error}"))?;
+    expect_success(response).await.map(|_| ())
+}
+
+/// Stop one of a session's background jobs: a shell it left running, or a subagent.
+///
+/// The job is the service's own unit, so it is the service that stops it; the pane only names the
+/// id it read from the panel. A job that already ended is not an error - the next panel read says
+/// so, which is the same outcome the reader wanted.
+pub async fn cancel_job(service: &ServiceEndpoint, job_id: &str) -> Result<(), String> {
+    if job_id.trim().is_empty() {
+        return Err("a job id is required".to_string());
+    }
+    let client = client(Some(ONESHOT_TIMEOUT))?;
+    let response = client
+        .post(format!(
+            "{}/api/experimental/job/{}/cancel",
+            service.url,
+            path_segment(job_id)
+        ))
+        .basic_auth(SERVICE_USER, Some(&service.password))
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach the opencode service: {error}"))?;
+    expect_success(response).await.map(|_| ())
+}
+
+#[tauri::command]
+pub async fn chat_cancel_job(job_id: String) -> Result<(), String> {
+    cancel_job(&endpoint()?, &job_id).await
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentChoices {
+    pub agents: Vec<Value>,
+    pub agent: Option<String>,
+}
+
+#[tauri::command]
+pub async fn chat_agents(session_id: String) -> Result<AgentChoices, String> {
+    let (agents, agent) = agents(&endpoint()?, &session_id).await?;
+    Ok(AgentChoices { agents, agent })
+}
+
+#[tauri::command]
+pub async fn chat_set_agent(session_id: String, agent: String) -> Result<(), String> {
+    set_agent(&endpoint()?, &session_id, &agent).await
 }
 
 #[tauri::command]
@@ -1221,6 +1608,72 @@ mod tests {
         assert_eq!(body["model"]["id"], "gpt-6.2-sol");
         assert_eq!(body["model"]["providerID"], "workbuddy");
         assert_eq!(body["model"]["variant"], "xhigh");
+    }
+
+    #[tokio::test]
+    async fn a_turn_speed_sums_its_own_steps_the_way_the_cli_does() {
+        // opencode's own `SessionTurn.tokensPerSecond` sums the turn's `output + reasoning` and
+        // divides by the sum of its steps' streaming windows. Reading only the last message of a
+        // turn that made two model calls read as a third of the CLI's figure.
+        let fixture = fixture_service(vec![(
+            200,
+            concat!(
+                r#"{"data":["#,
+                r#"{"type":"user","time":{"created":1000}}"#,
+                r#",{"type":"assistant","time":{"created":2000,"firstToken":2100,"streamed":2600,"completed":3000},"tokens":{"output":100,"reasoning":50},"model":{"id":"glm-5.3-flash"}}"#,
+                r#",{"type":"assistant","time":{"created":4000,"firstToken":4100,"streamed":4600,"completed":5200},"tokens":{"output":20,"reasoning":10}}"#,
+                r#",{"type":"user","time":{"created":9000}}"#,
+                r#"]}"#
+            ),
+        )]);
+        let turns = turns(&fixture.endpoint(), "ses_1").await.expect("turns");
+        assert_eq!(turns.len(), 1, "the second prompt has no answer yet");
+        assert_eq!(turns[0].tokens, 180, "output and reasoning of every step");
+        assert_eq!(turns[0].active_ms, Some(1_000), "the two windows added up");
+        assert_eq!(turns[0].ms, 4_200, "the prompt's created to the last message's completed");
+        assert_eq!(turns[0].at_ms, 4_000);
+        assert_eq!(turns[0].model.as_deref(), Some("glm-5.3-flash"));
+    }
+
+    #[tokio::test]
+    async fn a_turn_with_one_unmeasured_step_shows_no_speed() {
+        // The CLI returns nothing rather than a figure over the wrong denominator, and a rate that
+        // divides a whole turn by one message's window is exactly that.
+        let fixture = fixture_service(vec![(
+            200,
+            concat!(
+                r#"{"data":["#,
+                r#"{"type":"user","time":{"created":1000}}"#,
+                r#",{"type":"assistant","time":{"created":2000,"firstToken":2100,"streamed":2600,"completed":3000},"tokens":{"output":100,"reasoning":0}}"#,
+                r#",{"type":"assistant","time":{"created":4000,"completed":5000},"tokens":{"output":20,"reasoning":0}}"#,
+                r#"]}"#
+            ),
+        )]);
+        let turns = turns(&fixture.endpoint(), "ses_1").await.expect("turns");
+        assert_eq!(turns[0].tokens, 120, "the tokens are still counted");
+        assert_eq!(turns[0].active_ms, None, "a step with no window leaves no honest rate");
+    }
+
+    #[tokio::test]
+    async fn a_subagent_result_stays_inside_the_turn_it_interrupted() {
+        // opencode writes a subagent's result as a `synthetic` message. The pane draws no turn for
+        // one, so a stat started there has no row to sit under and shifts every line below it -
+        // measured here: a subagent finishing replaced the model, clock and rate of the answer the
+        // reader was looking at. Its steps belong to the turn that is still being answered.
+        let fixture = fixture_service(vec![(
+            200,
+            concat!(
+                r#"{"data":["#,
+                r#"{"type":"user","time":{"created":1000}}"#,
+                r#",{"type":"assistant","time":{"created":2000,"firstToken":2100,"streamed":2600,"completed":3000},"tokens":{"output":100,"reasoning":0}}"#,
+                r#",{"type":"synthetic","time":{"created":9000}}"#,
+                r#",{"type":"assistant","time":{"created":9500,"firstToken":9600,"streamed":9900,"completed":10000},"tokens":{"output":40,"reasoning":0}}"#,
+                r#"]}"#
+            ),
+        )]);
+        let turns = turns(&fixture.endpoint(), "ses_1").await.expect("turns");
+        assert_eq!(turns.len(), 1, "one visible turn, one stat");
+        assert_eq!(turns[0].tokens, 140, "the answer after the notice is the same turn");
     }
 
     #[test]

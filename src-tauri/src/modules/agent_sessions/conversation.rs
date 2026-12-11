@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::BufRead;
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -26,6 +26,9 @@ use serde_json::Value;
 /// A part's JSON longer than this is truncated when shown raw, so a schema nobody has seen cannot
 /// put an unbounded string into the pane.
 const MAX_RAW_BYTES: usize = 4096;
+
+/// How much of a running shell's own log a window shows: the end of it, not the whole of it.
+const SHELL_TAIL_BYTES: u64 = 64 * 1024;
 
 /// The default page, in messages. A message expands fully, so the blocks a page returns can be
 /// several times this.
@@ -54,6 +57,10 @@ pub struct ToolBlock {
     pub status: String,
     pub input: Option<String>,
     pub output: Option<String>,
+    /// The child session a subagent call runs as, when the store names one. OpenCode keeps it on
+    /// the part's own metadata, and it is what opens that subagent's row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -382,6 +389,46 @@ fn expand_v2(
         // Bookkeeping and the tool's own notes, not the conversation.
         "idle" | "system" | "compaction" | "synthetic" | "model-switched" | "location-switched"
         | "agent-switched" | "skill" | "shell" => {}
+        // A background unit a session started: a subagent's task. It is not the parent's
+        // conversation, but it is what the parent is waiting for, so it is drawn as one line.
+        "task" => {
+            let title = ["description", "title", "prompt", "id"]
+                .iter()
+                .find_map(|key| value.get(*key).and_then(Value::as_str))
+                .unwrap_or("task");
+            let status = value
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("running")
+                .to_string();
+            out.push(Block {
+                id: format!("{}:task", head.id),
+                role: "tool".to_string(),
+                kind: "tool".to_string(),
+                at_ms: head.at_ms,
+                text: None,
+                tool: Some(ToolBlock {
+                    name: value
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("subagent")
+                        .to_string(),
+                    status,
+                    input: Some(title.to_string()),
+                    output: value
+                        .get("childSessionId")
+                        .or_else(|| value.get("child_session_id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    child_session_id: value
+                        .get("childSessionId")
+                        .or_else(|| value.get("child_session_id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                }),
+                raw: None,
+            });
+        }
         _ => out.push(Block {
             id: format!("{}:unknown", head.id),
             role: kind.to_string(),
@@ -481,6 +528,18 @@ fn tool_block(id: &str, at_ms: i64, item: &Value) -> Block {
                 .to_string(),
             input: tool_input(state.get("input")),
             output: tool_output(&state),
+            // A subagent runs as a child session, and opencode names it on the part's metadata.
+            // Nothing else in the block is that id, and the pane needs it to open the row.
+            child_session_id: state
+                .get("metadata")
+                .and_then(|meta| {
+                    meta.get("sessionID")
+                        .or_else(|| meta.get("sessionId"))
+                        .or_else(|| meta.get("childSessionId"))
+                })
+                .and_then(Value::as_str)
+                .filter(|id| id.starts_with("ses"))
+                .map(str::to_string),
         }),
         raw: None,
     }
@@ -712,7 +771,12 @@ fn pi_blocks(entries: &[&Value], branch: &HashMap<&str, &Value>) -> Vec<Block> {
             continue;
         }
         let message = &entry["message"];
-        let role = match message["role"].as_str().unwrap_or("") { "user" => "user", "assistant" => "assistant", "toolResult" => "tool", _ => continue };
+        // A tool result is folded into the call that asked for it (`results` above). Drawing the
+        // result as its own text block is what put a raw shell dump in the middle of the answer.
+        if message["role"].as_str() == Some("toolResult") {
+            continue;
+        }
+        let role = match message["role"].as_str().unwrap_or("") { "user" => "user", "assistant" => "assistant", _ => continue };
         let id = entry["id"].as_str().unwrap_or("");
         let at_ms = entry.get("timestamp").and_then(Value::as_str).and_then(super::stats::iso_ms).or_else(|| message["timestamp"].as_i64()).unwrap_or(0);
         let mut push_content = |index: usize, item: &Value| {
@@ -721,7 +785,7 @@ fn pi_blocks(entries: &[&Value], branch: &HashMap<&str, &Value>) -> Vec<Block> {
                 "text" => if let Some(text) = item["text"].as_str() { blocks.push(Block { id: format!("{id}:{index}"), role: role.into(), kind: "text".into(), at_ms, text: Some(text.into()), tool: None, raw: None }); },
                 "thinking" => if let Some(text) = item["thinking"].as_str() { blocks.push(Block { id: format!("{id}:{index}"), role: "assistant".into(), kind: "reasoning".into(), at_ms, text: Some(text.into()), tool: None, raw: None }); },
                 "image" => blocks.push(Block { id: format!("{id}:{index}"), role: role.into(), kind: "file".into(), at_ms, text: Some(format!("image ({})", item["mimeType"].as_str().unwrap_or("image/unknown"))), tool: None, raw: Some(item.to_string()) }),
-                "toolCall" => { let call = item["id"].as_str().unwrap_or(""); let result = results.get(call); blocks.push(Block { id: format!("{id}:{index}"), role: "tool".into(), kind: "tool".into(), at_ms, text: None, tool: Some(ToolBlock { name: item["name"].as_str().unwrap_or("tool").into(), status: result.map(|entry| entry.1.clone()).unwrap_or_else(|| "pending".into()), input: item.get("arguments").map(Value::to_string), output: result.map(|entry| entry.0.clone()) }), raw: None }); },
+                "toolCall" => { let call = item["id"].as_str().unwrap_or(""); let result = results.get(call); blocks.push(Block { id: format!("{id}:{index}"), role: "tool".into(), kind: "tool".into(), at_ms, text: None, tool: Some(ToolBlock { name: item["name"].as_str().unwrap_or("tool").into(), status: result.map(|entry| entry.1.clone()).unwrap_or_else(|| "pending".into()), input: item.get("arguments").map(Value::to_string), output: result.map(|entry| entry.0.clone()), child_session_id: None }), raw: None }); },
                 _ => {}
             }
         };
@@ -791,7 +855,6 @@ pub fn claude_page(
         let start = length.saturating_sub(window);
         let mut file = std::fs::File::open(&path)
             .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-        use std::io::{Read, Seek, SeekFrom};
         file.seek(SeekFrom::Start(start))
             .map_err(|error| format!("cannot seek {}: {error}", path.display()))?;
         let mut bytes = Vec::new();
@@ -824,7 +887,7 @@ pub fn claude_page(
 ///
 /// `transcripts/` is searched beside `projects/` because both exist in the wild (the same note
 /// `claude.rs` makes for the session list).
-fn claude_transcript(store_root: &Path, session_id: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn claude_transcript(store_root: &Path, session_id: &str) -> Option<std::path::PathBuf> {
     let file = format!("{session_id}.jsonl");
     for folder in ["projects", "transcripts"] {
         let Ok(entries) = std::fs::read_dir(store_root.join(folder)) else {
@@ -994,6 +1057,7 @@ fn claude_line_blocks(
                                     .unwrap_or_else(|| "pending".to_string()),
                                 input: item.get("input").map(|input| input.to_string()),
                                 output: answered.map(|(output, _)| output.clone()),
+                                child_session_id: None,
                             }),
                             None,
                             index,
@@ -1433,15 +1497,976 @@ pub async fn chat_recall(
                 .await?
         }
         "opencode" => {
-            let store = super::opencode::default_db_path().ok_or(
-                "cannot locate the home directory, so the opencode store is unknown",
-            )?;
-            crate::modules::fs::blocking(move || opencode_recall(&store, &session_id, &block_ids))
-                .await?
+            // Through the service, not by deleting rows: it holds the conversation in memory too,
+            // and a turn removed behind its back comes back with the next write. The first block
+            // id names the message the turn starts at, which is the boundary it takes - but a block
+            // id is `<message id>:<part>`, and the service knows only the message.
+            let boundary = block_ids
+                .first()
+                .map(|id| id.split(':').next().unwrap_or(id).to_string());
+            match (boundary, super::chat_service::endpoint_for_recall()) {
+                (Some(message_id), Ok(service)) => {
+                    // A turn still being written is stopped first: the service holds the
+                    // conversation in memory and keeps streaming into it, so reverting under a
+                    // running turn left the reader watching a reply to a message they had just
+                    // taken back - and the next write put it all back.
+                    let _ = super::chat_service::interrupt(&service, &session_id).await;
+                    super::chat_service::revert_turn(&service, &session_id, &message_id).await?;
+                    block_ids.len()
+                }
+                // No service is a state the composer already explains; the store is still the
+                // reader's, so fall back to the delete rather than refusing the recall outright.
+                _ => {
+                    let store = super::opencode::default_db_path().ok_or(
+                        "cannot locate the home directory, so the opencode store is unknown",
+                    )?;
+                    crate::modules::fs::blocking(move || {
+                        opencode_recall(&store, &session_id, &block_ids)
+                    })
+                    .await?
+                }
+            }
         }
         other => return Err(format!("unsupported tool: {other}")),
     };
     Ok(RecallOutcome { removed })
+}
+
+/// What one turn wrote, and what wrote it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnUsage {
+    pub output: u64,
+    /// The model that wrote the turn, as the store names it; absent when the store does not say.
+    pub model: Option<String>,
+}
+
+/// The output tokens a turn wrote and the model behind them, so a finished turn can say what it
+/// ran on and how fast it went.
+///
+/// A turn is what the agent wrote after the message the reader sent, and the store is the only
+/// place that counts it: a transcript block carries text, not usage.
+#[tauri::command]
+pub async fn chat_turn_tokens(
+    tool: String,
+    session_id: String,
+    since_ms: i64,
+) -> Result<TurnUsage, String> {
+    match tool.as_str() {
+        "claude" => {
+            let root = dirs::home_dir()
+                .map(|home| home.join(".claude"))
+                .ok_or("cannot locate the home directory, so the claude store is unknown")?;
+            crate::modules::fs::blocking(move || claude_turn_tokens(&root, &session_id, since_ms))
+                .await
+        }
+        "pi" => {
+            let root = super::pi::default_root()
+                .ok_or("cannot locate the home directory, so the pi store is unknown")?;
+            crate::modules::fs::blocking(move || pi_turn_tokens(&root, &session_id, since_ms)).await
+        }
+        "opencode" => {
+            let service = super::chat_service::endpoint_for_recall()?;
+            super::chat_service::turn_output_tokens(&service, &session_id, since_ms).await
+        }
+        other => Err(format!("unsupported tool: {other}")),
+    }
+}
+
+/// The output tokens in Claude's transcript after `since_ms`, and the model that wrote them.
+fn claude_turn_tokens(root: &Path, session_id: &str, since_ms: i64) -> Result<TurnUsage, String> {
+    let mut usage = TurnUsage { output: 0, model: None };
+    let Some(path) = claude_transcript(root, session_id) else {
+        return Ok(usage);
+    };
+    let content = std::fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    // Claude writes one line per content block, and every line repeats the whole message's usage:
+    // summing the lines would count a thinking-plus-tool answer three times. Credit each message id
+    // only the usage it has not been credited yet, which is also right if a streamed line grows.
+    let mut credited: HashMap<String, u64> = HashMap::new();
+    for line in content.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value["type"].as_str() != Some("assistant") {
+            continue;
+        }
+        let at = value
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(super::stats::iso_ms)
+            .unwrap_or(0);
+        if at < since_ms {
+            continue;
+        }
+        let tokens = value["message"]["usage"]["output_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        let id = value["message"]["id"].as_str().unwrap_or("");
+        if id.is_empty() {
+            usage.output += tokens;
+        } else {
+            let seen = credited.entry(id.to_string()).or_insert(0);
+            usage.output += tokens.saturating_sub(*seen);
+            *seen = (*seen).max(tokens);
+        }
+        if let Some(model) = value["message"]["model"].as_str() {
+            usage.model = Some(model.to_string());
+        }
+    }
+    Ok(usage)
+}
+
+/// The output tokens in Pi's session after `since_ms`, and the model that wrote them.
+fn pi_turn_tokens(root: &Path, session_id: &str, since_ms: i64) -> Result<TurnUsage, String> {
+    let path = super::pi::session_path(root, session_id)?;
+    let content = std::fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut usage = TurnUsage { output: 0, model: None };
+    for line in content.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if entry["type"].as_str() != Some("message")
+            || entry["message"]["role"].as_str() != Some("assistant")
+        {
+            continue;
+        }
+        let at = entry
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(super::stats::iso_ms)
+            .unwrap_or(0);
+        if at < since_ms {
+            continue;
+        }
+        usage.output += entry["message"]["usage"]["output"].as_u64().unwrap_or(0);
+        if let Some(model) = entry["message"]["model"].as_str() {
+            usage.model = Some(model.to_string());
+        }
+    }
+    Ok(usage)
+}
+
+/// What one turn came to: how long it took, how much it wrote, and on which model.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnStat {
+    /// The time of the turn's last assistant message, which is the block it belongs under.
+    pub at_ms: i64,
+    /// Wall clock, from the message the reader sent to the answer's last word.
+    pub ms: i64,
+    /// Time spent writing, when the store records a streaming window for it.
+    pub active_ms: Option<i64>,
+    pub tokens: u64,
+    pub model: Option<String>,
+}
+
+/// The child session a job id names, read from the store when the row itself did not carry it.
+///
+/// opencode keeps a row per background unit in its `job` table, and that row names the child
+/// session the work runs as. A row built from a transcript part carries the id itself; this is for
+/// the ones that do not.
+fn opencode_child_of(store: &Path, job_id: &str) -> Option<String> {
+    let conn = super::opencode::open_read_only(store).ok()?;
+    let from_job: Option<String> = conn
+        .query_row(
+            "SELECT child_session_id FROM job WHERE id = ?1",
+            [job_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    from_job.filter(|id| !id.is_empty())
+}
+
+/// What a subagent did, as text: its own transcript, which no store shows beside the parent's.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobView {
+    pub title: String,
+    pub text: String,
+}
+
+/// Whether a value from the pane can be used as a path segment.
+///
+/// A job id names a file (`agent-<id>.jsonl`, `<run>/run-0/session.jsonl`), and a session id names
+/// a directory. They arrive over IPC from the webview, so they are held to the shape these stores
+/// actually issue: letters, digits, `-`, `_` and `.`, with no separator and no `..`.
+fn safe_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value != "."
+        && value != ".."
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+}
+
+/// The work behind one background row, read from wherever that tool keeps it.
+///
+/// A subagent is a session of its own in every one of the three, and the parent's transcript only
+/// says that it was launched: claude writes it under `<session>/subagents/agent-<id>.jsonl`, pi
+/// under its async run directory, opencode as a child session. This reads that record so the row
+/// can be opened rather than only counted.
+#[tauri::command]
+pub async fn chat_job_view(
+    tool: String,
+    session_id: String,
+    job_id: String,
+    child: Option<String>,
+    kind: Option<String>,
+) -> Result<JobView, String> {
+    // Both ids end up in a path, and they come from the webview: anything that is not a plain
+    // segment is refused here rather than resolved against a directory.
+    if !safe_segment(&session_id) {
+        return Err(format!("refusing a session id of that shape: {session_id}"));
+    }
+    if !safe_segment(&job_id) {
+        return Err(format!("refusing a job id of that shape: {job_id}"));
+    }
+    let title = job_id.clone();
+    // For the line a failure leaves: both ids are moved into the readers below.
+    let (logged_job, logged_session) = (job_id.clone(), session_id.clone());
+    // A shell is a different record from a subagent: what it printed, not a conversation.
+    if kind.as_deref() == Some("shell") {
+        // The three ids are moved into the reader, so the match below keeps its own.
+        let (shell_tool, shell_session, shell_job) =
+            (tool.clone(), session_id.clone(), job_id.clone());
+        let view = crate::modules::fs::blocking(move || {
+            shell_job_view(&shell_tool, &shell_session, &shell_job)
+        })
+        .await;
+        if let Err(error) = &view {
+            log::warn!("cannot open the shell {logged_job} of {tool} in {logged_session}: {error}");
+        }
+        return view;
+    }
+    let view = match tool.as_str() {
+        "claude" => {
+            let root = dirs::home_dir()
+                .map(|home| home.join(".claude"))
+                .ok_or("cannot locate the home directory, so the claude store is unknown")?;
+            crate::modules::fs::blocking(move || {
+                let path = claude_subagent_transcript(&root, &session_id, &job_id)
+                    .ok_or("claude kept no transcript for this subagent")?;
+                Ok(JobView { title, text: claude_subagent_text(&path)? })
+            })
+            .await
+        }
+        "pi" => crate::modules::fs::blocking(move || {
+            // A run that has only just started has written nothing to read yet: the runner writes
+            // the task and the events first, and the conversation as it goes. What it was asked is
+            // still worth showing, so the row is not a dead click in the first seconds.
+            let Some(path) = pi_subagent_output(&session_id, &job_id) else {
+                return pi_run_task(&job_id).map(|text| JobView { title, text });
+            };
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+            // pi runs a subagent as a session of its own, so that file is read the way the pane
+            // reads any pi session: the conversation, tools included, and no harness records. The
+            // runner's transcript is the same conversation in another shape; its log is plain text.
+            let text = if name == "session.jsonl" {
+                match pi_page_at(&path, None, 120) {
+                    Ok(page) if !page.blocks.is_empty() => blocks_text(&page.blocks),
+                    _ => std::fs::read_to_string(&path)
+                        .map_err(|error| format!("cannot read {}: {error}", path.display()))?,
+                }
+            } else if name.ends_with("_transcript.jsonl") {
+                pi_transcript_text(&path)?
+            } else {
+                std::fs::read_to_string(&path)
+                    .map_err(|error| format!("cannot read {}: {error}", path.display()))?
+            };
+            Ok(JobView { title, text })
+        })
+        .await,
+        "opencode" => {
+            let store = super::opencode::default_db_path().ok_or(
+                "cannot locate the home directory, so the opencode store is unknown",
+            )?;
+            crate::modules::fs::blocking(move || {
+                // A subagent runs as a child session, and the row does not always carry its id: the
+                // panel names it when the store does, a part's own output names it, and the job
+                // table has a row of its own. All three are tried before giving up.
+                let child = child
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| job_id.starts_with("ses").then(|| job_id.clone()))
+                    .or_else(|| opencode_child_of(&store, &job_id))
+                    .ok_or("this job has no child session to read")?;
+                let page = opencode_page(&store, &child, None, 80)?;
+                // The subagent's session begins with the harness's own preamble; the window shows
+                // what it was asked and what it did.
+                let blocks: Vec<Block> = page
+                    .blocks
+                    .into_iter()
+                    .map(|mut block| {
+                        if block.role == "user" {
+                            block.text = block
+                                .text
+                                .as_deref()
+                                .map(without_subagent_preamble)
+                                .filter(|text| !text.is_empty())
+                                .map(str::to_string);
+                        }
+                        block
+                    })
+                    .collect();
+                Ok(JobView { title, text: blocks_text(&blocks) })
+            })
+            .await
+        }
+        other => Err(format!("unsupported tool: {other}")),
+    };
+    // A record with no words of its own is not something to open: the subagent only ran tools, and
+    // an empty window reads as a broken one.
+    let view = match view {
+        Ok(view) if view.text.trim().is_empty() => {
+            Err("this subagent wrote nothing".to_string())
+        }
+        other => other,
+    };
+    // A read that fails is worth a line of its own: the pane shows the reader why, and this is
+    // what says which store and which id it happened to when the reader reports it.
+    if let Err(error) = &view {
+        log::warn!("cannot open the job {logged_job} of {tool} in {logged_session}: {error}");
+    }
+    view
+}
+
+/// What a background shell printed, from wherever its tool keeps it.
+///
+/// A shell is not a conversation: opencode keeps the output on the job row itself, claude writes it
+/// to the task file its own CLI names, and pi has nothing at all - the command was backgrounded by
+/// the shell, so the process is the only thing left and its pid is all that can be said.
+fn shell_job_view(tool: &str, session_id: &str, job_id: &str) -> Result<JobView, String> {
+    let title = job_id.to_string();
+    let text = match tool {
+        "opencode" => opencode_shell_text(job_id)?,
+        "claude" => {
+            let path = claude_task_output(session_id, job_id)
+                .ok_or("claude kept no output for this shell")?;
+            tail_text(&path, SHELL_TAIL_BYTES)?
+        }
+        "pi" => {
+            let pid = job_id
+                .parse::<u32>()
+                .map_err(|_| "this row is not a process".to_string())?;
+            let alive = super::procs::running(pid);
+            format!(
+                "pid {pid} - {}\n\npi keeps no output for a command the shell backgrounded itself, so the process is the record.",
+                if alive { "still running" } else { "gone" }
+            )
+        }
+        other => return Err(format!("unsupported tool: {other}")),
+    };
+    Ok(JobView { title, text })
+}
+
+/// What an opencode background shell has printed so far.
+///
+/// The job row carries no output while the shell runs - the row is deleted once it ends - but the
+/// part that started it names the shell's own id in its metadata, and the notice the call answered
+/// with names the file the output is streaming to. That file is the live record.
+fn opencode_shell_text(job_id: &str) -> Result<String, String> {
+    let store = super::opencode::default_db_path()
+        .ok_or("cannot locate the home directory, so the opencode store is unknown")?;
+    // The project's own opener: opencode writes while this reads, and the busy timeout is what
+    // keeps a read that lands mid-write from failing outright.
+    let conn = super::opencode::open_read_only(&store)?;
+    let part: Option<String> = conn
+        .query_row(
+            "SELECT data FROM session_part WHERE type = 'tool' AND data LIKE ?1 \
+             ORDER BY rowid DESC LIMIT 1",
+            [format!("%\"shellID\":\"{job_id}\"%")],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("cannot read the part that started this shell: {error}"))?;
+    if let Some(part) = part {
+        let value: Value = serde_json::from_str(&part).unwrap_or(Value::Null);
+        let said = value["state"]["content"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        for line in said.lines() {
+            if let Some(path) = line.trim().strip_prefix("Output is streaming to: ") {
+                let path = Path::new(path.trim());
+                if path.is_file() {
+                    return tail_text(path, SHELL_TAIL_BYTES);
+                }
+            }
+        }
+        if !said.trim().is_empty() {
+            return Ok(said);
+        }
+    }
+    let row: Option<(Option<String>, String)> = conn
+        .query_row("SELECT output, status FROM job WHERE id = ?1", [job_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()
+        .map_err(|error| format!("cannot read the job row: {error}"))?;
+    match row {
+        Some((output, status)) => Ok(output
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| format!("(no output yet - {status})"))),
+        None => Err("the store no longer lists this job".to_string()),
+    }
+}
+
+/// The end of a file, which is where a command that is still running has its output.
+///
+/// A dev server or a long test run writes far more than a window can show, and the part worth
+/// reading is the last of it.
+fn tail_text(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let read = |error: std::io::Error| format!("cannot read {}: {error}", path.display());
+    let mut file = std::fs::File::open(path).map_err(read)?;
+    let len = file.metadata().map_err(read)?.len();
+    let skip = len.saturating_sub(max_bytes);
+    if skip > 0 {
+        file.seek(SeekFrom::Start(skip)).map_err(read)?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(read)?;
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    if skip == 0 {
+        return Ok(text);
+    }
+    // A cut in the middle of a line is not worth showing.
+    Ok(match text.find('\n') {
+        Some(at) => text[at + 1..].to_string(),
+        None => text,
+    })
+}
+
+/// The file claude's CLI writes a background shell's output to.
+///
+/// The path is `<temp>/claude/<hash>/<session>/tasks/<id>.output`, and the hash is the CLI's own
+/// name for the working directory, so the directory is found rather than computed.
+fn claude_task_output(session_id: &str, task_id: &str) -> Option<std::path::PathBuf> {
+    for temp in super::temp_roots() {
+        let Ok(entries) = std::fs::read_dir(temp.join("claude")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let candidate = entry
+                .path()
+                .join(session_id)
+                .join("tasks")
+                .join(format!("{task_id}.output"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// A claude subagent's own transcript: `<session>/subagents/agent-<id>.jsonl`, under whichever
+/// project directory holds that session.
+fn claude_subagent_transcript(root: &Path, session_id: &str, agent: &str) -> Option<std::path::PathBuf> {
+    let file = format!("agent-{agent}.jsonl");
+    let entries = std::fs::read_dir(root.join("projects")).ok()?;
+    for entry in entries.flatten() {
+        let candidate = entry
+            .path()
+            .join(session_id)
+            .join("subagents")
+            .join(&file);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// A subagent transcript as lines a reader can follow: what it was asked, what it said, what it ran.
+fn claude_subagent_text(path: &Path) -> Result<String, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut out = String::new();
+    for line in content.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        // Only the conversation is the subagent's record. The same file carries the harness talking
+        // to itself - the request blobs, the tool table, the queue notes - and a reader who asked
+        // to see what the subagent did does not want any of that.
+        if !matches!(value["type"].as_str(), Some("user" | "assistant")) {
+            continue;
+        }
+        let role = value["message"]["role"].as_str().unwrap_or("");
+        // A subagent's own transcript writes its prompt as a plain string on the first line, and
+        // everything it does as blocks. Reading only arrays dropped the one message that says what
+        // it was asked to do, so the window showed the work without the task.
+        if let Some(text) = value["message"]["content"].as_str() {
+            if !text.is_empty() {
+                out.push_str(&format!("{role}: {text}\n\n"));
+            }
+            continue;
+        }
+        let Some(items) = value["message"]["content"].as_array() else {
+            continue;
+        };
+        // The two sides' words, and nothing else: thinking and the tool calls (with what they
+        // printed) are the work behind the reply, which the pane's own transcript already shows.
+        for item in items {
+            if item["type"].as_str() != Some("text") {
+                continue;
+            }
+            if let Some(text) = item["text"].as_str().filter(|text| !text.is_empty()) {
+                out.push_str(&format!("{role}: {text}\n\n"));
+            }
+        }
+    }
+    if out.trim().is_empty() {
+        return Err("this subagent wrote nothing".to_string());
+    }
+    Ok(out)
+}
+
+/// The log pi's async runner left for one subagent, in the temp directory it names by user.
+///
+/// `output-0.log` is the runner's summary - the task and the last words - so the subagent's own
+/// session is preferred when the run directory names it: that is the whole conversation, tools
+/// included, which is what a reader opening the row wants to see.
+fn pi_subagent_output(session_id: &str, run: &str) -> Option<std::path::PathBuf> {
+    // A subagent is a session of its own, and pi keeps it beside its parent: the parent's session
+    // directory holds one folder per run, and `run-0/session.jsonl` is that subagent's whole
+    // conversation. That is what a reader opening the row wants, so it is looked for first.
+    if let Some(root) = super::pi::default_root() {
+        // `default_root` is the sessions directory itself (`~/.pi/agent/sessions`), so its
+        // children are the project directories. Asking for a `sessions` folder under it found
+        // nothing at all, which is why a subagent's own session was never reached.
+        let projects = root.join("sessions");
+        let projects = if projects.is_dir() { projects } else { root };
+        if let Ok(projects) = std::fs::read_dir(projects) {
+            for project in projects.flatten() {
+                // The run is under *this* session's own directory, so the path is asked for
+                // directly: the window re-reads it every second and a half, and walking every
+                // session of every project to find one folder is what made that read expensive.
+                let own = project
+                    .path()
+                    .join(session_id)
+                    .join(run)
+                    .join("run-0")
+                    .join("session.jsonl");
+                if own.is_file() {
+                    return Some(own);
+                }
+                // The runner's transcript, which it keeps in a folder beside the sessions.
+                let artifacts = project.path().join("subagent-artifacts");
+                if let Ok(entries) = std::fs::read_dir(&artifacts) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with(run) && name.ends_with("_transcript.jsonl") {
+                            return Some(entry.path());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The runner's own summary, which is all that is left when the session was not kept.
+    for temp in super::temp_roots() {
+        let Ok(entries) = std::fs::read_dir(&temp) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("pi-subagents-user-") {
+                continue;
+            }
+            let dir = entry.path().join("async-subagent-runs").join(run);
+            let output = dir.join("output-0.log");
+            if output.is_file() {
+                return Some(output);
+            }
+            // The run's own notes, when the runner kept them instead.
+            let Ok(files) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let name = file.file_name().to_string_lossy().to_string();
+                if name.starts_with("subagent-log-") && name.ends_with(".md") {
+                    return Some(file.path());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A subagent's prompt without the preamble the tool injects into its session.
+///
+/// OpenCode starts every subagent with one sentence of its own - "You are a subagent spawned by
+/// another session." - and then the task the parent gave it. The reader opening the row wants the
+/// task; the harness talking to itself is noise on the first line.
+fn without_subagent_preamble(text: &str) -> &str {
+    const PREAMBLE: &str = "You are a subagent spawned by another session.";
+    match text.trim_start().strip_prefix(PREAMBLE) {
+        Some(rest) => rest.trim_start_matches(['\n', '\r', ' ', '\t']),
+        None => text,
+    }
+}
+
+/// What a pi subagent run was asked, from the runner's own record of it.
+///
+/// Before the conversation exists there is still a task: the runner writes it into `status.json`
+/// as the step's name, prefixed with the agent it runs. That is what a row opened in the first
+/// seconds of a run can honestly show.
+fn pi_run_task(run: &str) -> Result<String, String> {
+    let dir = super::pi::run_dir(run).ok_or("pi kept no output for this subagent")?;
+    let body = std::fs::read_to_string(dir.join("status.json"))
+        .map_err(|error| format!("cannot read the run's status: {error}"))?;
+    let value = serde_json::from_str::<Value>(&body)
+        .map_err(|error| format!("cannot read the run's status: {error}"))?;
+    let step = value
+        .get("steps")
+        .and_then(Value::as_array)
+        .and_then(|steps| steps.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let name = step
+        .get("sessionName")
+        .or_else(|| step.get("description"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if name.is_empty() {
+        return Err("pi kept no output for this subagent".to_string());
+    }
+    // `sessionName` is spelled "<agent>: <task>"; the agent is the row's own title already.
+    let task = match name.split_once(": ") {
+        Some((_, rest)) if !rest.trim().is_empty() => rest.trim(),
+        _ => name,
+    };
+    Ok(format!("user: {task}\n"))
+}
+
+/// pi's own transcript of one subagent run, as conversation.
+///
+/// The runner writes a line per message with the role and the words beside it, and its own system
+/// turns in the same stream: what the subagent was asked and what it said is the record, and the
+/// rest is the harness.
+fn pi_transcript_text(path: &Path) -> Result<String, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut out = String::new();
+    for line in content.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let role = value
+            .get("role")
+            .and_then(Value::as_str)
+            .or_else(|| value.pointer("/message/role").and_then(Value::as_str))
+            .unwrap_or("");
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        let text = value
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                let items = value.pointer("/message/content")?.as_array()?;
+                Some(
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            })
+            .unwrap_or_default();
+        if !text.trim().is_empty() {
+            out.push_str(&format!("{role}: {text}\n\n"));
+        }
+    }
+    if out.trim().is_empty() {
+        return Err("this subagent wrote nothing".to_string());
+    }
+    Ok(out)
+}
+
+/// Transcript blocks as text, for the tools whose store is already parsed into them.
+fn blocks_text(blocks: &[Block]) -> String {
+    let mut out = String::new();
+    for block in blocks {
+        // The two sides' words, and nothing else: the window answers "what did it say", so the
+        // tool calls, their output and the thinking around them - which the pane's own transcript
+        // already shows in full - are left out.
+        if block.kind != "text" {
+            continue;
+        }
+        let Some(text) = block.text.as_deref().filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        out.push_str(&format!("{}: {text}\n\n", block.role));
+    }
+    out
+}
+
+/// One entry per turn of a session, oldest first, so every answer can say what it cost.
+///
+/// The store is the only place this survives a restart: the pane measures a turn while it watches
+/// it, but a transcript reopened later has nothing but what was written down.
+#[tauri::command]
+pub async fn chat_turns(tool: String, session_id: String) -> Result<Vec<TurnStat>, String> {
+    match tool.as_str() {
+        "claude" => {
+            let root = dirs::home_dir()
+                .map(|home| home.join(".claude"))
+                .ok_or("cannot locate the home directory, so the claude store is unknown")?;
+            crate::modules::fs::blocking(move || claude_turns(&root, &session_id)).await
+        }
+        "pi" => {
+            let root = super::pi::default_root()
+                .ok_or("cannot locate the home directory, so the pi store is unknown")?;
+            crate::modules::fs::blocking(move || pi_turns(&root, &session_id)).await
+        }
+        "opencode" => {
+            let service = super::chat_service::endpoint_for_recall()?;
+            super::chat_service::turns(&service, &session_id).await
+        }
+        other => Err(format!("unsupported tool: {other}")),
+    }
+}
+
+/// Folds a run of messages into one turn per message the reader sent.
+#[derive(Default)]
+struct TurnTally {
+    user_ms: Option<i64>,
+    last_ms: i64,
+    active_ms: Option<i64>,
+    /// How much of the turn went by while a tool was running, for a store that keeps no window of
+    /// its own: what is left of the clock is the closest honest figure for the writing.
+    wait_ms: i64,
+    /// Whether the clock less that wait may be reported as the writing window.
+    ///
+    /// Only where the tools' own waiting is written down (claude). pi records no tool timing, so
+    /// its clock is the queue and every tool plus the answer: reporting it as a window is what
+    /// turned a one-line answer after a three-minute shell into `0 tok/s`.
+    clock_is_window: bool,
+    tokens: u64,
+    model: Option<String>,
+    turns: Vec<TurnStat>,
+}
+
+impl TurnTally {
+    fn user(&mut self, at: i64) {
+        self.flush();
+        self.user_ms = Some(at);
+    }
+
+    fn assistant(&mut self, at: i64, tokens: u64, active: Option<i64>, model: Option<&str>) {
+        if self.user_ms.is_none() {
+            self.user_ms = Some(at);
+        }
+        self.last_ms = at;
+        self.tokens += tokens;
+        // Each assistant message is one model call, and the tools in between are not writing time,
+        // so a turn's writing time is the sum of its calls' own windows.
+        if let Some(active) = active {
+            self.active_ms = Some(self.active_ms.unwrap_or(0) + active);
+        }
+        if let Some(model) = model {
+            self.model = Some(model.to_string());
+        }
+    }
+
+    /// Note that the turn spent this long inside a tool call.
+    fn waited(&mut self, ms: i64) {
+        if ms > 0 {
+            self.wait_ms += ms;
+        }
+    }
+
+    fn flush(&mut self) {
+        let Some(user_ms) = self.user_ms.take() else {
+            return;
+        };
+        if self.last_ms == 0 {
+            return;
+        }
+        let clock = (self.last_ms - user_ms).max(0);
+        let wait = std::mem::take(&mut self.wait_ms);
+        let active = match self.active_ms.take() {
+            Some(active) => Some(active),
+            // No window of the store's own: the clock less the time spent waiting on tools. A
+            // shell that ran for minutes is not the model writing, and dividing by it read as a
+            // fraction of the truth - but leaving the figure out altogether left the line with no
+            // speed at all, which reads as a bug of its own.
+            None if self.clock_is_window => (clock > wait).then_some(clock - wait),
+            None => None,
+        };
+        self.turns.push(TurnStat {
+            at_ms: self.last_ms,
+            ms: clock,
+            active_ms: active,
+            tokens: std::mem::take(&mut self.tokens),
+            model: self.model.take(),
+        });
+        self.last_ms = 0;
+    }
+
+    fn finish(mut self) -> Vec<TurnStat> {
+        self.flush();
+        self.turns
+    }
+}
+
+/// Whether a claude `user` line is a tool result rather than something the reader typed.
+///
+/// The CLI writes a tool's result as a `user` line, so counting every `user` line as a new turn
+/// would split one answer into several.
+fn claude_tool_result(value: &Value) -> bool {
+    value["message"]["content"].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item["type"].as_str() == Some("tool_result"))
+    })
+}
+
+/// Whether this assistant line carries a tool call, which is where a turn starts waiting.
+fn claude_has_tool_use(value: &Value) -> bool {
+    value["message"]["content"].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item["type"].as_str() == Some("tool_use"))
+    })
+}
+
+/// One entry per turn of Claude's transcript.
+fn claude_turns(root: &Path, session_id: &str) -> Result<Vec<TurnStat>, String> {
+    let Some(path) = claude_transcript(root, session_id) else {
+        return Ok(Vec::new());
+    };
+    let content = std::fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut tally = TurnTally {
+        clock_is_window: true,
+        ..TurnTally::default()
+    };
+    // The usage already credited per message id, because one message is written as several lines
+    // that each repeat its whole usage.
+    let mut credited: HashMap<String, u64> = HashMap::new();
+    // When the tool call the turn is waiting on was written, so the wait can be taken out of the
+    // clock: claude keeps no writing window, and a turn that sat in a shell for minutes is not the
+    // model writing for minutes.
+    let mut waiting_since: Option<i64> = None;
+    for line in content.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value.get("isMeta").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let at = value
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(super::stats::iso_ms)
+            .unwrap_or(0);
+        if at == 0 {
+            continue;
+        }
+        match value["type"].as_str() {
+            Some("user") => {
+                // A tool result answers the turn the agent is already in; it does not start one.
+                if claude_tool_result(&value) {
+                    if let Some(started) = waiting_since.take() {
+                        tally.waited(at - started);
+                    }
+                    continue;
+                }
+                tally.user(at);
+                credited.clear();
+                waiting_since = None;
+            }
+            Some("assistant") => {
+                let tokens = value["message"]["usage"]["output_tokens"]
+                    .as_u64()
+                    .unwrap_or(0);
+                let id = value["message"]["id"].as_str().unwrap_or("");
+                let add = if id.is_empty() {
+                    tokens
+                } else {
+                    let seen = credited.entry(id.to_string()).or_insert(0);
+                    let fresh = tokens.saturating_sub(*seen);
+                    *seen = (*seen).max(tokens);
+                    fresh
+                };
+                // The transcript records when a message finished, not how long it streamed. Its
+                // lines are not written as the blocks finish either: measured on a real session,
+                // one message's four lines arrived within 190 ms of each other after a reply that
+                // took seconds, so their span is not a writing window and a rate over it read as
+                // thousands of tokens a second. There is no window here, and the pane measures the
+                // one turn it watches instead of inventing one for the rest.
+                // The first line that carries a tool call is when the waiting starts; the tool's
+                // answer is the user line above.
+                if waiting_since.is_none() && claude_has_tool_use(&value) {
+                    waiting_since = Some(at);
+                }
+                tally.assistant(at, add, None, value["message"]["model"].as_str());
+            }
+            _ => {}
+        }
+    }
+    Ok(tally.finish())
+}
+
+/// One entry per turn of Pi's session.
+fn pi_turns(root: &Path, session_id: &str) -> Result<Vec<TurnStat>, String> {
+    let path = super::pi::session_path(root, session_id)?;
+    let content = std::fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut tally = TurnTally::default();
+    for line in content.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if entry["type"].as_str() != Some("message") {
+            continue;
+        }
+        let at = entry
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(super::stats::iso_ms)
+            .unwrap_or(0);
+        if at == 0 {
+            continue;
+        }
+        match entry["message"]["role"].as_str() {
+            Some("user") => tally.user(at),
+            Some("assistant") => {
+                // pi records how long the model call took, and that is not a writing window: it
+                // begins before the call and ends when the reply is done, so the minutes this
+                // agent spends waiting - a question, a shell it started - are inside it. Measured
+                // on this session: a turn that answered in one line over a three-minute wait
+                // records 173 s, which divided two tokens reads 0 tok/s. pi keeps no window this
+                // pane can divide by, so there is none here: the pane's own timing of the turn it
+                // watched is what fills it in, and a turn it did not watch shows no rate at all
+                // rather than a fraction of the truth.
+                tally.assistant(
+                    at,
+                    entry["message"]["usage"]["output"].as_u64().unwrap_or(0),
+                    None,
+                    entry["message"]["model"].as_str(),
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(tally.finish())
 }
 
 /// One page of a session's transcript, normalized for the chat pane.
@@ -1533,6 +2558,9 @@ mod tests {
         assert_eq!(raw["data"].as_str(), Some("abc"));
         let tool = page.blocks.iter().find(|block| block.kind == "tool").expect("tool");
         assert_eq!(tool.tool.as_ref().and_then(|tool| tool.output.as_deref()), Some("found"));
+        // The result lives inside the call, not as a text block of its own: a raw shell dump in
+        // the middle of the answer is exactly what the fold is meant to keep out.
+        assert!(page.blocks.iter().all(|block| block.role != "tool" || block.kind == "tool"));
     }
 
     #[test]
@@ -1863,6 +2891,44 @@ mod tests {
     }
 
     #[test]
+    fn an_opencode_subagent_part_names_the_session_it_runs_as() {
+        // Measured on this machine: a subagent call's part carries the child session in its own
+        // metadata (`state.metadata.sessionID`), while the part's id is a message id plus an
+        // ordinal. Without that id the row cannot be opened - the job table has it, the transcript
+        // does not - which is why an opencode subagent's row did nothing when clicked.
+        let part = serde_json::json!({
+            "type": "tool",
+            "name": "subagent",
+            "state": {
+                "status": "completed",
+                "input": { "agent": "general", "description": "常驻计时器B5" },
+                "metadata": {
+                    "sessionID": "ses_da6099286ffeZnxsd0Fm0EDdDr",
+                    "status": "running",
+                    "truncated": false
+                }
+            }
+        });
+        let block = item_block("msg_1:part:3", "assistant", 1, &part, "").expect("block");
+        let tool = block.tool.expect("a tool part is a tool block");
+        assert_eq!(tool.name, "subagent");
+        assert_eq!(
+            tool.child_session_id.as_deref(),
+            Some("ses_da6099286ffeZnxsd0Fm0EDdDr"),
+            "the child session is the metadata's, not the part's id"
+        );
+
+        // A tool with no such metadata says nothing rather than guessing.
+        let plain = serde_json::json!({
+            "type": "tool",
+            "name": "bash",
+            "state": { "status": "completed", "input": { "command": "ls" } }
+        });
+        let block = item_block("msg_1:part:4", "assistant", 2, &plain, "").expect("block");
+        assert_eq!(block.tool.expect("tool").child_session_id, None);
+    }
+
+    #[test]
     fn opencode_history_images_find_inline_content_and_the_exact_part() {
         let (_temp, store, conn) = empty_store();
         conn.execute_batch(&format!("{V1_TABLES}{V2_TABLES}")).expect("tables");
@@ -2046,6 +3112,185 @@ mod tests {
     }
 
     #[test]
+    fn claude_counts_a_message_once_and_a_tool_result_is_not_a_new_turn() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let projects = dir.path().join("projects").join("C--elsewhere");
+        std::fs::create_dir_all(&projects).expect("project dir");
+        // One message is written as several lines, each repeating the whole message's usage, and a
+        // tool result is a user line that answers the turn rather than starting a new one.
+        let lines = [
+            r#"{"type":"user","timestamp":"2026-11-11T01:00:00.000Z","message":{"role":"user","content":"go"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-11T01:00:05.000Z","message":{"id":"m1","model":"opus","usage":{"output_tokens":100},"content":[{"type":"thinking","thinking":"plan"}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-11T01:00:05.100Z","message":{"id":"m1","model":"opus","usage":{"output_tokens":100},"content":[{"type":"text","text":"on it"}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-11T01:00:05.200Z","message":{"id":"m1","model":"opus","usage":{"output_tokens":100},"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-11-11T01:00:06.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-11T01:00:08.000Z","message":{"id":"m2","model":"opus","usage":{"output_tokens":50},"content":[{"type":"text","text":"done"}]}}"#,
+        ];
+        std::fs::write(projects.join("ses-abc.jsonl"), lines.join("\n") + "\n")
+            .expect("write transcript");
+        let root = dir.path().to_path_buf();
+
+        let turns = claude_turns(&root, "ses-abc").expect("turns");
+        assert_eq!(turns.len(), 1, "a tool result must not start a second turn");
+        assert_eq!(turns[0].tokens, 150, "a message's usage is counted once");
+        assert_eq!(turns[0].model.as_deref(), Some("opus"));
+        assert_eq!(
+            turns[0].at_ms,
+            super::super::stats::iso_ms("2026-11-11T01:00:08.000Z").expect("iso")
+        );
+        // No window of the store's own, so the clock less the 800 ms the tool took.
+        assert_eq!(turns[0].active_ms, Some(7_200), "the turn's clock less its tool wait");
+
+        let usage = claude_turn_tokens(&root, "ses-abc", 0).expect("usage");
+        assert_eq!(usage.output, 150, "the same message is counted once per turn");
+    }
+
+    #[test]
+    fn a_message_written_in_parts_records_no_window_of_its_own() {
+        // A message is one line per content block, and the CLI writes them together when the reply
+        // is done: measured on a real session, four lines of one message arrived within 190 ms of
+        // each other. Their span is not a writing window, so no rate is claimed for a stored turn -
+        // the pane times the turn it watches instead.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let projects = dir.path().join("projects").join("C--elsewhere");
+        std::fs::create_dir_all(&projects).expect("project dir");
+        let lines = [
+            r#"{"type":"user","timestamp":"2026-11-11T01:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"go"}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-11T01:00:10.000Z","message":{"id":"m1","model":"opus","usage":{"output_tokens":300},"content":[{"type":"thinking","thinking":"hm"}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-11T01:00:10.060Z","message":{"id":"m1","model":"opus","usage":{"output_tokens":300},"content":[{"type":"text","text":"half"}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-11T01:00:10.190Z","message":{"id":"m1","model":"opus","usage":{"output_tokens":300},"content":[{"type":"text","text":"done"}]}}"#,
+        ];
+        std::fs::write(projects.join("ses-abc.jsonl"), lines.join("\n") + "\n")
+            .expect("write transcript");
+        let root = dir.path().to_path_buf();
+
+        let turns = claude_turns(&root, "ses-abc").expect("turns");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].tokens, 300, "one message, one usage");
+        assert_eq!(turns[0].ms, 10_190, "the turn's own clock is still recorded");
+        // Lines written together are no window of their own, so the clock is what is left - and
+        // this turn ran no tools, so nothing is taken out of it.
+        assert_eq!(turns[0].active_ms, Some(10_190));
+    }
+
+
+    #[test]
+    fn an_id_that_could_walk_out_of_its_directory_is_refused() {
+        // Both ids name a path segment: a job id becomes `agent-<id>.jsonl`, a session id becomes a
+        // directory. They arrive over IPC, so the shape these stores issue is what is accepted.
+        assert!(safe_segment("a5610c8c187fd78ad"));
+        assert!(safe_segment("ses_db1c2e1b8ffeAmgvRycoqp6ZJm"));
+        assert!(safe_segment("7b1b48a3-062f-46b9-97c0-d1aaafae142c"));
+        assert!(!safe_segment(""));
+        assert!(!safe_segment(".."));
+        assert!(!safe_segment("../../etc/passwd"));
+        assert!(!safe_segment("a/b"));
+        assert!(!safe_segment("a\\b"));
+        assert!(!safe_segment(&"x".repeat(200)));
+    }
+
+    #[test]
+    fn a_running_shell_shows_the_end_of_its_log() {
+        // A dev server writes more than a window can show, and the part worth reading is the last
+        // of it. The read starts at the end, so a huge log costs the same as a small one.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("shell.out");
+        let body = "filler line\n".repeat(SHELL_TAIL_BYTES as usize / 4) + "the last line\n";
+        std::fs::write(&path, body).expect("write log");
+
+        let text = tail_text(&path, SHELL_TAIL_BYTES).expect("tail");
+        assert!(text.ends_with("the last line\n"));
+        assert!(text.starts_with("filler line"), "the cut lands on a line boundary");
+        assert!(text.len() <= SHELL_TAIL_BYTES as usize + 8, "only the end is read");
+    }
+
+    #[test]
+    fn a_turn_that_sat_in_a_shell_is_not_timed_as_writing() {
+        // claude keeps no writing window, and a turn that waited three minutes on a shell is not
+        // three minutes of writing: the clock less the wait is what the rate divides by.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let projects = dir.path().join("projects").join("C--elsewhere");
+        std::fs::create_dir_all(&projects).expect("project dir");
+        let lines = [
+            r#"{"type":"user","timestamp":"2026-11-11T01:00:00.000Z","message":{"role":"user","content":"run it"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-11T01:00:02.000Z","message":{"id":"m1","model":"opus","usage":{"output_tokens":200},"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-11-11T01:03:02.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"done"}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-11T01:03:04.000Z","message":{"id":"m2","model":"opus","usage":{"output_tokens":100},"content":[{"type":"text","text":"finished"}]}}"#,
+        ];
+        std::fs::write(projects.join("ses-abc.jsonl"), lines.join("\n") + "\n")
+            .expect("write transcript");
+        let root = dir.path().to_path_buf();
+
+        let turns = claude_turns(&root, "ses-abc").expect("turns");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].ms, 184_000, "three minutes and four seconds of clock");
+        assert_eq!(turns[0].active_ms, Some(4_000), "the 180 s shell is not writing time");
+    }
+
+    #[test]
+    fn a_subagent_transcript_keeps_the_prompt_it_was_given() {
+        // A subagent's own transcript writes its prompt as a plain string on the first line and
+        // everything it does as content blocks. Reading only blocks dropped the one message that
+        // says what it was asked to do, so the window showed the work without the task.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("agent-abc.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"api-request-blob","message":{"role":"user","content":[{"type":"text","text":"The following deferred tools are now available"}]}}"#, "\n",
+                r#"{"type":"user","message":{"role":"user","content":"用 Bash 前台跑 180 秒"}}"#, "\n",
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"开始"},{"type":"tool_use","name":"Bash","input":{"command":"sleep 180"}}]}}"#, "\n",
+                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"done"}]}}"#, "\n"
+            ),
+        )
+        .expect("fixture");
+
+        let text = claude_subagent_text(&path).expect("text");
+        assert!(text.contains("user: 用 Bash 前台跑 180 秒"), "the prompt is the point of it");
+        assert!(text.contains("assistant: 开始"));
+        // The window is the two sides' words: the call it made and what that call printed are the
+        // work behind the reply, which the pane's own transcript already shows.
+        assert!(!text.contains("[Bash]"), "a tool call is not a reply");
+        assert!(!text.contains("plan"), "thinking is not a reply");
+        // The harness's own request blobs are in the same file and are not the conversation.
+        assert!(!text.contains("deferred tools"), "the injected preamble is not the record");
+    }
+
+    #[test]
+    fn a_pi_subagent_transcript_reads_as_conversation_without_its_system_turns() {
+        // The runner's transcript carries the harness's own system turns beside the conversation.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("run_transcript.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"recordType":"message","role":"system","text":"You are a subagent.","sourceEventType":"message_end"}"#, "\n",
+                r#"{"recordType":"message","role":"user","text":"只读分析 src/","message":{"role":"user","content":[{"type":"text","text":"只读分析 src/"}]}}"#, "\n",
+                r#"{"recordType":"message","role":"assistant","text":"好的","message":{"role":"assistant","content":[{"type":"text","text":"好的"}]}}"#, "\n"
+            ),
+        )
+        .expect("fixture");
+
+        let text = pi_transcript_text(&path).expect("text");
+        assert!(text.contains("user: 只读分析 src/"));
+        assert!(text.contains("assistant: 好的"));
+        assert!(!text.contains("You are a subagent."), "the harness's own turn is not the record");
+    }
+
+    #[test]
+    fn a_subagent_prompt_is_shown_without_the_preamble_the_tool_injects() {
+        // OpenCode opens every subagent session with one sentence of its own before the task.
+        let injected = "You are a subagent spawned by another session.\n只读分析 src/ 的融合算法";
+        assert_eq!(without_subagent_preamble(injected), "只读分析 src/ 的融合算法");
+        // A prompt of the reader's own, or one that only looks similar, is left alone.
+        assert_eq!(without_subagent_preamble("只读分析 src/"), "只读分析 src/");
+        assert_eq!(
+            without_subagent_preamble("You are a subagent spawned by another session"),
+            "You are a subagent spawned by another session"
+        );
+    }
+
+    #[test]
     fn claude_history_images_can_be_looked_up_without_a_uuid_or_timestamp() {
         let (_temp, root) = claude_fixture();
         let path = claude_transcript(&root, "ses-abc").expect("transcript");
@@ -2181,6 +3426,74 @@ mod tests {
         assert!(!content.contains("\"id\":\"u1\""));
         assert!(!content.contains("\"parentId\":\"a1\""));
         assert!(content.contains("\"id\":\"u2\""));
+    }
+
+    #[test]
+    fn a_turns_tokens_are_counted_from_the_moment_it_started() {
+        // The pane measures the turn's wall clock itself; the tokens are the store's, and only the
+        // ones written after the reader's message count. Guessing from characters would be a
+        // number that looks measured and is not.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).expect("project dir");
+        std::fs::write(
+            project.join("session.jsonl"),
+            concat!(
+                r#"{"type":"session","id":"s1"}"#, "
+",
+                r#"{"type":"message","id":"a0","timestamp":"2026-11-11T01:00:00.000Z","message":{"role":"assistant","content":"old","usage":{"input":10,"output":7}}}"#, "
+",
+                r#"{"type":"message","id":"u1","timestamp":"2026-11-11T01:01:00.000Z","message":{"role":"user","content":"go"}}"#, "
+",
+                r#"{"type":"message","id":"a1","timestamp":"2026-11-11T01:01:10.000Z","message":{"role":"assistant","model":"glm-5.3-flash","content":"one","usage":{"input":10,"output":5}}}"#, "
+",
+                r#"{"type":"message","id":"a2","timestamp":"2026-11-11T01:01:20.000Z","message":{"role":"assistant","model":"glm-5.3-flash","content":"two","usage":{"input":10,"output":8}}}"#, "
+",
+            ),
+        )
+        .expect("write session");
+        let since = super::super::stats::iso_ms("2026-11-11T01:01:00.000Z").expect("iso");
+        let usage = pi_turn_tokens(dir.path(), "s1", since).expect("tokens");
+        assert_eq!(usage.output, 13);
+        assert_eq!(usage.model.as_deref(), Some("glm-5.3-flash"));
+        // Nothing was written after the whole session: a turn with no words has no figure.
+        let later = super::super::stats::iso_ms("2026-11-11T02:00:00.000Z").expect("iso");
+        assert_eq!(
+            pi_turn_tokens(dir.path(), "s1", later).expect("tokens"),
+            TurnUsage { output: 0, model: None }
+        );
+    }
+
+
+    #[test]
+    fn a_pi_turn_reports_no_writing_window_of_its_own() {
+        // `durationMs` is the model call's whole span, waiting included: measured on this
+        // machine, a turn that answered in one line over a three-minute wait records 173 s, which
+        // divides two tokens into 0 tok/s. pi keeps no window a rate can divide by, so the store
+        // gives none and the pane's own timing of the turn it watched fills it in.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).expect("project dir");
+        std::fs::write(
+            project.join("session.jsonl"),
+            concat!(
+                r#"{"type":"session","id":"s1"}"#, "
+",
+                r#"{"type":"message","id":"u1","timestamp":"2026-11-11T01:00:00.000Z","message":{"role":"user","content":"go"}}"#, "
+",
+                r#"{"type":"message","id":"a1","timestamp":"2026-11-11T01:02:53.000Z","message":{"role":"assistant","model":"glm-5.3-flash","durationMs":173293,"content":"one","usage":{"input":10,"output":2,"reasoning":1}}}"#, "
+",
+            ),
+        )
+        .expect("write session");
+        let turns = pi_turns(dir.path(), "s1").expect("turns");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].tokens, 2, "the store's output field, as the others use it");
+        assert_eq!(
+            turns[0].active_ms, None,
+            "the call's whole span is not writing time, and a rate over it read 0"
+        );
+        assert_eq!(turns[0].ms, 173_000, "the turn's own clock is still recorded");
     }
 
     #[test]

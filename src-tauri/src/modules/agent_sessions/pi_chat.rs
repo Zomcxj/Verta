@@ -14,6 +14,8 @@ use tauri::{AppHandle, Emitter};
 const PROGRAM: &str = "pi";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long a prompt waits for an acknowledgement it may never get (see `takes_silence`).
+const PROMPT_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,10 +38,35 @@ struct Session {
     next_id: u64,
     pending: HashMap<String, Pending>,
     ui_requests: HashMap<String, Value>,
+    /**
+     * A `ask_user` call the extension is about to turn into one dialog per question.
+     *
+     * Pi asks several questions in one tool call, then opens a dialog for each. The pane draws
+     * them as one card instead, the way claude does, so the call's questions are held here while
+     * the dialogs that follow are withheld from the pane. Answering the card replays the answers
+     * into those dialogs in order, and the tool sees one result as it always expected.
+     */
+    held: Option<HeldAsk>,
     streaming: bool,
     cwd: String,
     app: AppHandle,
     session_id: String,
+}
+
+/// An `ask_user` call whose dialogs are being answered by one card in the pane.
+struct HeldAsk {
+    /// The call's questions, in the order the extension will open dialogs for them.
+    questions: Vec<Value>,
+    /// The dialog the extension is blocked on right now, withheld from the pane.
+    open: Option<(String, Value)>,
+    /**
+     * Answers still to hand to dialogs that have not opened yet.
+     *
+     * Pi opens one dialog and waits for its answer before opening the next, so they cannot all be
+     * answered at once. Submitting the card answers the open dialog and queues the rest; each
+     * dialog that arrives afterwards takes the next answer and never reaches the pane.
+     */
+    pending: Vec<String>,
 }
 
 fn sessions() -> &'static Mutex<HashMap<String, Session>> {
@@ -104,7 +131,8 @@ fn start(app: &AppHandle, session_id: &str, cwd: &str) -> Result<(), String> {
     let stdout = child.stdout.take().ok_or("pi started without stdout")?;
     let pid = child.id();
     sessions().lock().expect("pi sessions").insert(session_id.into(), Session {
-        child, stdin, next_id: 1, pending: HashMap::new(), ui_requests: HashMap::new(), streaming: false, cwd: cwd.to_string(),
+        child, stdin, next_id: 1, pending: HashMap::new(), ui_requests: HashMap::new(),
+        held: None, streaming: false, cwd: cwd.to_string(),
         app: app.clone(), session_id: session_id.into(),
     });
     let watched = session_id.to_string();
@@ -150,17 +178,69 @@ fn process_record(session: &mut Session, record: &Value) {
             }
         }
         Some("extension_ui_request") => {
-            if let Some(id) = record["id"].as_str() {
-                let method = record["method"].as_str().unwrap_or_default();
-                if matches!(method, "select" | "confirm" | "input" | "editor") {
-                    session.ui_requests.insert(id.to_string(), record.clone());
+            let method = record["method"].as_str().unwrap_or_default();
+            let id = record["id"].as_str().unwrap_or_default();
+            // A dialog belonging to a held `ask_user` call is answered by the pane's one card. The
+            // first one is held back (the card stands for it); the rest are answered from the queue
+            // the card filled, so the extension only ever sees the dialogs it opened.
+            if matches!(method, "select" | "confirm" | "input" | "editor") {
+                if let Some(held) = session.held.as_mut() {
+                    if let Some(value) = held.pending.first().cloned() {
+                        held.pending.remove(0);
+                        let response = answer_dialog(id, method, &value);
+                        let _ = writeln!(session.stdin, "{response}")
+                            .and_then(|_| session.stdin.flush());
+                        if held.pending.is_empty() {
+                            session.held = None;
+                        }
+                        return;
+                    }
+                    if held.open.is_none() {
+                        // Nothing to answer with yet: this is the dialog the card is standing in
+                        // for, so it waits here instead of being drawn a second time.
+                        held.open = Some((id.to_string(), record.clone()));
+                        session.ui_requests.insert(id.to_string(), record.clone());
+                        return;
+                    }
                 }
+                session.ui_requests.insert(id.to_string(), record.clone());
             }
             let _ = session.app.emit("pi://event", json!({ "sessionId": session.session_id, "record": record }));
         }
         Some("extension_ui_response") => {
             let id = record["id"].as_str().unwrap_or_default();
             session.ui_requests.remove(id);
+            let _ = session.app.emit("pi://event", json!({ "sessionId": session.session_id, "record": record }));
+        }
+        Some("tool_execution_start") => {
+            // Pi announces the whole `ask_user` call before it opens any dialog, so the questions
+            // are known up front. Holding them here is what lets the pane draw one card for all of
+            // them instead of one dialog per question.
+            if record["toolName"].as_str() == Some("ask_user") {
+                let questions = record
+                    .pointer("/args/questions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                // One card for the whole call, drawn from the announcement rather than from the
+                // first dialog: the dialogs arrive one at a time, and waiting for one is waiting
+                // for the extension to start running what it has already told us about.
+                if !questions.is_empty() {
+                    let card = questions_for_card(&questions);
+                    session.held = Some(HeldAsk { questions, open: None, pending: Vec::new() });
+                    // The card the pane draws is announced as one request, under the tool call's id.
+                    let _ = session.app.emit("pi://event", json!({
+                        "sessionId": session.session_id,
+                        "record": {
+                            "type": "extension_ui_request",
+                            "id": format!("ask:{}", record["toolCallId"].as_str().unwrap_or_default()),
+                            "method": "select",
+                            "questions": card,
+                        },
+                    }));
+                    return;
+                }
+            }
             let _ = session.app.emit("pi://event", json!({ "sessionId": session.session_id, "record": record }));
         }
         Some("agent_start") => {
@@ -179,12 +259,31 @@ fn process_record(session: &mut Session, record: &Value) {
     }
 }
 
+/// Whether this command can be taken without being answered.
+///
+/// `prompt` is the one. A prompt that arrives while Pi is announcing `agent_settled` is deferred
+/// and replayed when that announcement is over, and the replay never answers the command it came
+/// from. Waiting on that answer turned a message Pi had already taken into "send failed" half a
+/// minute later, while the agent was answering it - and the message was never lost, so retrying
+/// would have delivered it twice. The stream says how the turn went, so silence is acceptance.
+fn takes_silence(command_name: &str) -> bool {
+    command_name == "prompt"
+}
+
 fn request(session_id: &str, command: Value) -> Result<Value, String> {
     let command_name = command["type"].as_str().unwrap_or("unknown").to_owned();
     let (receiver, id, pid, timeout) = {
         let mut registry = sessions().lock().expect("pi sessions");
         let session = registry.get_mut(session_id).ok_or("pi is not running for this session")?;
-        let timeout = if session.next_id == 1 { STARTUP_TIMEOUT } else { COMMAND_TIMEOUT };
+        let timeout = if session.next_id == 1 {
+            STARTUP_TIMEOUT
+        } else if takes_silence(&command_name) {
+            // A prompt Pi takes is answered in milliseconds; one it defers is never answered at
+            // all, so a short wait is all this is worth.
+            PROMPT_ACK_TIMEOUT
+        } else {
+            COMMAND_TIMEOUT
+        };
         let id = format!("verta-{}", session.next_id);
         session.next_id += 1;
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -204,6 +303,9 @@ fn request(session_id: &str, command: Value) -> Result<Value, String> {
                 .filter(|session| session.child.id() == pid)
             {
                 session.pending.remove(&id);
+            }
+            if takes_silence(&command_name) {
+                return Ok(Value::Null);
             }
             Err(format!("Pi command {command_name} ({id}) did not complete: {error}"))
         }
@@ -268,9 +370,31 @@ pub async fn pi_send(app: AppHandle, session_id: String, cwd: String, text: Stri
         }
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let mut command = json!({ "type": "prompt", "message": prompt, "streamingBehavior": "followUp" });
+        // A message written while the agent is mid-run must not wait for the whole run to stop:
+        // pi's `followUp` holds it until the agent settles, which is exactly what made a reply
+        // look minutes late. `steer` delivers it after the current turn's tool calls, before the
+        // next model call, and an idle agent takes a plain prompt and starts at once.
+        let streaming = sessions()
+            .lock()
+            .expect("pi sessions")
+            .get(&session_id)
+            .is_some_and(|session| session.streaming);
+        let mut command = json!({ "type": "prompt", "message": prompt });
+        if streaming {
+            command["streamingBehavior"] = json!("steer");
+        }
         if !images.is_empty() { command["images"] = Value::Array(images); }
-        request(&session_id, command).map(|_| ())
+        match request(&session_id, command.clone()) {
+            Ok(_) => Ok(()),
+            // The run may have started between the check and the write. pi refuses a prompt with
+            // no streaming behaviour then, and the reader's message is sent again as a steer
+            // rather than dropped.
+            Err(error) if error.contains("stream") => {
+                command["streamingBehavior"] = json!("steer");
+                request(&session_id, command).map(|_| ())
+            }
+            Err(error) => Err(error),
+        }
     }).await.map_err(|error| error.to_string())?
 }
 
@@ -278,6 +402,109 @@ pub async fn pi_send(app: AppHandle, session_id: String, cwd: String, text: Stri
 pub async fn pi_abort(session_id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || write_only(&session_id, json!({ "type": "abort", "id": "verta-abort" })))
         .await.map_err(|error| error.to_string())?
+}
+
+/// The pid of the pi process this session runs, when it is running.
+pub(crate) fn child_pid(session_id: &str) -> Option<u32> {
+    sessions()
+        .lock()
+        .expect("pi sessions")
+        .get(session_id)
+        .map(|session| session.child.id())
+}
+
+/// Stop a shell the agent left running in this session.
+///
+/// pi has no handle for it: the command was backgrounded by the shell itself, so the process is
+/// what is left. Only a process running under this session's own pi child can be stopped, which is
+/// what keeps a pid read out of a transcript from naming something else.
+#[tauri::command]
+pub async fn pi_kill_process(session_id: String, pid: u32) -> Result<(), String> {
+    let root = child_pid(&session_id).ok_or("pi is not running for this session")?;
+    tauri::async_runtime::spawn_blocking(move || super::procs::kill_tree(pid, root))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// The held `ask_user` call's questions, shaped for the pane's one card.
+///
+/// The card takes a list of `{ title, method, options }` records - the same shape the extension
+/// sends one dialog at a time - so the pane needs no second way to read a question.
+fn questions_for_card(questions: &[Value]) -> Vec<Value> {
+    questions
+        .iter()
+        .map(|question| {
+            let header = question["header"].as_str().unwrap_or_default();
+            let text = question["question"].as_str().unwrap_or_default();
+            // The card's own title is `header`, and its field title is the question itself; keeping
+            // both is what the extension's `title` field does, joined by a blank line.
+            let title = if header.is_empty() {
+                text.to_string()
+            } else {
+                format!("{header}\n\n{text}")
+            };
+            let options: Vec<Value> = question["options"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|item| {
+                            let label = item["label"].as_str().unwrap_or_default();
+                            let description = item["description"].as_str().unwrap_or_default();
+                            if description.is_empty() {
+                                Value::String(label.to_string())
+                            } else {
+                                Value::String(format!("{label} — {description}"))
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({ "title": title, "method": "select", "options": options })
+        })
+        .collect()
+}
+
+/// One dialog's answer, in the shape the extension reads back.
+fn answer_dialog(id: &str, method: &str, value: &str) -> Value {
+    match method {
+        "confirm" => json!({
+            "type": "extension_ui_response",
+            "id": id,
+            "confirmed": value == "true" || value == "yes",
+        }),
+        _ => json!({ "type": "extension_ui_response", "id": id, "value": value }),
+    }
+}
+
+/// Answer the held `ask_user` call: one answer per question, handed to the dialogs in order.
+///
+/// The dialog the extension is blocked on now takes the first answer; the rest are queued for the
+/// dialogs it has not opened yet, which take them as they arrive.
+#[tauri::command]
+pub async fn pi_answer_ask(session_id: String, answers: Vec<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut registry = sessions().lock().expect("pi sessions");
+        let session = registry.get_mut(&session_id).ok_or("pi is not running for this session")?;
+        let held = session.held.as_mut().ok_or("there is no held question for this session")?;
+        // Every dialog the call opens has to be answered, or the extension stays blocked: a skip
+        // (no answers) still answers each one, with an empty value.
+        let mut rest = answers;
+        rest.resize(held.questions.len(), String::new());
+        if let Some((id, dialog)) = held.open.take() {
+            let value = if rest.is_empty() { String::new() } else { rest.remove(0) };
+            let method = dialog["method"].as_str().unwrap_or_default();
+            session.ui_requests.remove(&id);
+            writeln!(session.stdin, "{}", answer_dialog(&id, method, &value))
+                .and_then(|_| session.stdin.flush())
+                .map_err(|error| format!("cannot write to pi: {error}"))?;
+        }
+        held.pending = rest;
+        if held.pending.is_empty() {
+            session.held = None;
+        }
+        Ok(())
+    }).await.map_err(|error| error.to_string())?
 }
 
 fn write_only(session_id: &str, command: Value) -> Result<(), String> {
@@ -347,5 +574,20 @@ pub fn kill_all() {
     for (_, session) in registry.drain() {
         drop(session.stdin);
         super::claude_chat::kill_tree(session.child.id());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_prompt_may_go_unanswered() {
+        // Pi defers a prompt that lands while it announces `agent_settled`, and the replay never
+        // answers the command. Every other command has to answer, or a broken one reads as success.
+        assert!(takes_silence("prompt"));
+        assert!(!takes_silence("set_model"));
+        assert!(!takes_silence("get_state"));
+        assert!(!takes_silence("abort"));
     }
 }

@@ -13,6 +13,7 @@ mod opencode;
 pub mod panel;
 mod pi;
 pub mod pi_chat;
+mod procs;
 mod workbuddy;
 mod zcode;
 mod service_turns;
@@ -23,9 +24,26 @@ pub mod usage_refresh;
 pub mod watch;
 mod wsl;
 
+use std::path::PathBuf;
+
 use delete::{DeleteReport, SessionTarget};
 use tauri::Manager;
 use types::AgentSessionsPayload;
+
+/// The directories a tool's own files may be under.
+///
+/// `temp_dir()` reads `TMP`/`TEMP`, and this app inherits whatever the shell that started it had:
+/// measured here, a dev run started from a git-bash had `TMP=/tmp`, so the runner's directory was
+/// looked for somewhere it has never been. The user's real temp directory is tried as well, which
+/// is where every one of these tools writes.
+pub(crate) fn temp_roots() -> Vec<PathBuf> {
+    let mut roots = vec![std::env::temp_dir()];
+    if let Some(local) = dirs::data_local_dir() {
+        roots.push(local.join("Temp"));
+    }
+    roots.dedup();
+    roots
+}
 
 /// What each tool's own runtime says it is running right now.
 ///
