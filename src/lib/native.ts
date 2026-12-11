@@ -932,6 +932,13 @@ export type ConversationToolBlock = {
   /** The call's arguments as JSON text; the pane pretty-prints it. */
   input: string | null;
   output: string | null;
+  /**
+   * The child session a subagent call runs as, when the store names one.
+   *
+   * OpenCode keeps it on the part's own metadata, and it is the only thing that opens that
+   * subagent's row: the part's id is not a session id.
+   */
+  childSessionId?: string | null;
 };
 
 /**
@@ -953,6 +960,18 @@ export type ConversationBlock = {
   tool: ConversationToolBlock | null;
   /** The original JSON, for a kind this build does not know. */
   raw: string | null;
+};
+
+/** One turn's cost: how long it took, how much it wrote, and on which model. */
+export type TurnStat = {
+  /** When the turn's last answer was written, which is the block the line belongs under. */
+  atMs: number;
+  /** Wall clock, from the message the reader sent to the answer's last word. */
+  ms: number;
+  /** Time spent writing, when the store records a streaming window; `null` if it does not. */
+  activeMs: number | null;
+  tokens: number;
+  model: string | null;
 };
 
 /** One page of a transcript, oldest first. */
@@ -1059,6 +1078,12 @@ export type PanelJob = {
   sinceMs: number;
   /** The child session a subagent runs as, when the store names one. */
   childSessionId: string | null;
+  /**
+   * How the pane can stop it: `job` (opencode's own job table), `task` (claude's `stop_task`
+   * control request) or `turn` (stopping the turn, which takes the tool with it). `null` when the
+   * pane has no way to stop this one on its own.
+   */
+  cancel: string | null;
 };
 
 /**
@@ -1068,10 +1093,7 @@ export type PanelJob = {
  * cannot show them: its last block already says `completed`. This is where they stay visible.
  */
 export type SessionPanel = {
-  model: string | null;
-  provider: string | null;
-  /** How much thinking the model is asked for; opencode calls it `variant`. */
-  effort: string | null;
+  /** What the session left running. The model beside the box comes from its own control. */
   jobs: PanelJob[];
 };
 
@@ -1115,6 +1137,15 @@ export type Effort = (typeof EFFORT_LEVELS)[number];
 export type ClaudeOptions = {
   model: string | null;
   effort: string | null;
+  /** The CLI's own permission mode; `null` until this app has set one. */
+  permission: string | null;
+};
+
+/** One agent opencode can run a session as. */
+export type OpencodeAgent = {
+  id: string;
+  name: string | null;
+  description: string | null;
 };
 
 /** What a claude pane knows before it offers to send. */
@@ -1127,6 +1158,8 @@ export type ClaudeState = {
   busy: boolean;
   /** Tool requests the CLI is blocked on, if a pane was reopened mid-turn. */
   pending: PermissionRequest[];
+  /** The mode the running process reports it is in; the stored choice when nothing runs. */
+  permission: string | null;
 };
 
 export const native = {
@@ -1172,6 +1205,25 @@ export const native = {
    */
   chatRecall: (tool: ChatTool, sessionId: string, blockIds: string[]) =>
     invoke<RecallOutcome>("chat_recall", { tool, sessionId, blockIds }),
+  /**
+   * Output tokens the agent wrote after `sinceMs`: one turn's worth, for the speed it ran at.
+   *
+   * Read from the store rather than counted here: a transcript block carries text, not usage.
+   */
+  chatTurnTokens: (tool: ChatTool, sessionId: string, sinceMs: number) =>
+    invoke<{ output: number; model: string | null }>("chat_turn_tokens", {
+      tool,
+      sessionId,
+      sinceMs,
+    }),
+  /**
+   * Every turn of a session and what it cost, oldest first, read from the store.
+   *
+   * The pane measures a turn while it watches it, but a transcript reopened later has only what
+   * was written down; this is that record, so each answer can say what it came to.
+   */
+  chatTurns: (tool: ChatTool, sessionId: string) =>
+    invoke<TurnStat[]>("chat_turns", { tool, sessionId }),
   /**
    * Send one message into an opencode session, through the service that owns it.
    *
@@ -1285,6 +1337,43 @@ export const native = {
   /** What this session will run with next, whether or not a process is up. */
   claudeOptions: (sessionId: string) =>
     invoke<ClaudeOptions>("claude_options", { sessionId }),
+  /**
+   * Switch the session's permission mode.
+   *
+   * A running process takes the change in place - the CLI answers a `set_permission_mode`
+   * control request - so "plan first, then let it run" is a switch rather than a restart.
+   */
+  claudeSetPermission: (sessionId: string, mode: string) =>
+    invoke<void>("claude_set_permission", { sessionId, mode }),
+  /** The agents this session can run as, and the one it runs as now. */
+  chatAgents: (sessionId: string) =>
+    invoke<{ agents: OpencodeAgent[]; agent: string | null }>("chat_agents", { sessionId }),
+  chatSetAgent: (sessionId: string, agent: string) =>
+    invoke<void>("chat_set_agent", { sessionId, agent }),
+  /** Stop one of the session's background jobs (a shell it left running, a subagent). */
+  chatCancelJob: (jobId: string) =>
+    invoke<void>("chat_cancel_job", { jobId }),
+  /** Stop one background task a claude session started, through the CLI that owns it. */
+  claudeStopTask: (sessionId: string, taskId: string) =>
+    invoke<void>("claude_stop_task", { sessionId, taskId }),
+  /** Stop a shell pi left running: the pid must be under this session's own pi process. */
+  piKillProcess: (sessionId: string, pid: number) =>
+    invoke<void>("pi_kill_process", { sessionId, pid }),
+  /** What a background subagent did, from its own transcript. */
+  chatJobView: (
+    tool: string,
+    sessionId: string,
+    jobId: string,
+    child: string | null,
+    kind: string,
+  ) =>
+    invoke<{ title: string; text: string }>("chat_job_view", {
+      tool,
+      sessionId,
+      jobId,
+      child,
+      kind,
+    }),
   /** What the reader's own claude settings say, read once per pane. */
   claudeSettings: () => invoke<ClaudeSettings>("claude_settings"),
   /** What the pane asks before offering a send button. */
@@ -1507,6 +1596,9 @@ export const native = {
     requestId: string,
     response: { value?: string; confirmed?: boolean; cancelled?: boolean },
   ) => invoke<void>("pi_extension_reply", { sessionId, requestId, cancelled: false, ...response }),
+  /** Answer a held `ask_user` call: one answer per question, in the order it asked them. */
+  piAnswerAsk: (sessionId: string, answers: string[]) =>
+    invoke<void>("pi_answer_ask", { sessionId, answers }),
   piClose: (sessionId: string) => invoke<void>("pi_close", { sessionId }),
   /** Find git repos up to `depth` levels below root (default 2). */
   projectsScan: (root: string, depth?: number) =>
