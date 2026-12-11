@@ -28,6 +28,7 @@ import { PermissionCards } from "./PermissionCards";
 import { SessionSettings } from "./SessionSettings";
 import { applyClaudeLine, applyEvent, applyPiRecord, emptyLive, type LiveState, readChatEvent } from "./lib/live";
 import { useChatActivityStore } from "./lib/activity";
+import { panelKey, useChatPanelSession, useChatPanelStore } from "./lib/panelStore";
 import { loadDensity, nextDensity, questionText, saveDensity, transcriptItems, userQuestions, type Density } from "./lib/density";
 import { optimisticUser } from "./lib/optimistic";
 import { mergeOlder, readRecentHistory, shouldStickToBottom } from "./lib/paging";
@@ -168,7 +169,35 @@ export function ChatPane({
    * Read from the tool's own store, so it is right with the service stopped as well; refreshed on a
    * timer because a background shell finishes without saying anything on the transcript's stream.
    */
-  const [panel, setPanel] = useState<SessionPanel | null>(null);
+  const key = panelKey(tab.tool, tab.sessionId);
+  const {
+    panel,
+    error: panelError,
+    stopped: stoppedTasks,
+    job: jobView,
+  } = useChatPanelSession(tab.tool, tab.sessionId);
+  const setSessionPanel = useChatPanelStore((state) => state.setPanel);
+  const setSessionError = useChatPanelStore((state) => state.setError);
+  const stopSessionTask = useChatPanelStore((state) => state.stopTask);
+  const openSessionJob = useChatPanelStore((state) => state.openJob);
+  const commitSessionJob = useChatPanelStore((state) => state.commitJob);
+  const refreshSessionJob = useChatPanelStore((state) => state.refreshJob);
+  const closeSessionJob = useChatPanelStore((state) => state.closeJob);
+  const closeUnseenSessionJob = useChatPanelStore((state) => state.closeJobIfUnseen);
+  const enterSession = useChatPanelStore((state) => state.enter);
+  const leaveSession = useChatPanelStore((state) => state.leave);
+  useEffect(() => {
+    if (!visible) return;
+    enterSession(key);
+    return () => leaveSession(key);
+  }, [enterSession, key, leaveSession, visible]);
+  useEffect(() => {
+    if (visible) return;
+    // A tab switching to another tab of the same session hides this pane and shows the next one.
+    // Wait a turn before closing, so that hand-off is not mistaken for "the session left".
+    const timer = window.setTimeout(() => closeUnseenSessionJob(key), 0);
+    return () => window.clearTimeout(timer);
+  }, [closeUnseenSessionJob, key, visible]);
   /**
    * Tell the tab strip whether this session is working.
    *
@@ -873,68 +902,38 @@ export function ChatPane({
     void native
       .agentPanel(tab.tool, tab.sessionId)
       .then((next) => {
-        setPanel(next);
-        setPanelError(null);
+        setSessionPanel(key, next);
       })
       // A store that cannot be read is a fact about the strip, not something to swallow: the
       // reader is told, because an empty strip and an unreadable one look exactly alike.
-      .catch((failure: unknown) => setPanelError(String(failure)));
-  }, [tab.tool, tab.sessionId]);
-  /**
-   * Tasks stopped from this pane.
-   *
-   * Stopping a background task is a control request, not a tool call, so the agent writes nothing
-   * about it into the transcript; without this the row would wait for a record that never comes.
-   * The ids are the CLI's own and are never reused, so the list is only trimmed to stay small.
-   */
-  const [stoppedTasks, setStoppedTasks] = useState<string[]>([]);
-  /**
-   * Why the strip could not be read, when it could not be.
-   *
-   * The three stores are read by three different mechanisms and any of them can fail - a service
-   * that is down, a transcript mid-write, a database locked by its own writer. Showing an empty
-   * strip then says "nothing is running", which is a different and untrue statement.
-   */
-  const [panelError, setPanelError] = useState<string | null>(null);
+      .catch((failure: unknown) => setSessionError(key, String(failure)));
+  }, [key, setSessionError, setSessionPanel, tab.tool, tab.sessionId]);
   /**
    * The window a background subagent opens into.
    *
    * A subagent is a session of its own in all three tools, so its work is nowhere in this
-   * transcript; the row opens the record that does exist.
+   * transcript; the row opens the record that does exist. The window belongs to the session, so
+   * two tabs showing the same session cannot open two copies of it.
    */
-  const [jobView, setJobView] = useState<{
-    title: string;
-    text: string;
-    job: SessionPanel["jobs"][number];
-    loading: boolean;
-    failed?: boolean;
-  } | null>(null);
-  /** The newest job-window read, so an older one cannot overwrite it. */
-  const jobRequest = useRef(0);
   const openJob = useCallback(
     (job: SessionPanel["jobs"][number]) => {
       // The window opens at once, with the row's own words as its title and the record still on
       // its way: a slow read (a store being scanned, a subagent's file being written) otherwise
       // looked like a click that did nothing. `request` is what keeps a slow answer from an
       // earlier row from landing in this one.
-      const request = jobRequest.current + 1;
-      jobRequest.current = request;
-      const title = job.title || job.id;
-      setJobView({ title, text: "", job, loading: true });
+      const request = openSessionJob(key, job);
       void native
         .chatJobView(tab.tool, tab.sessionId, job.id, job.childSessionId, job.kind)
         .then((view) => {
-          if (jobRequest.current !== request) return;
-          setJobView({ title, text: view.text, job, loading: false });
+          commitSessionJob(key, request, job.id, view.text);
         })
         // A store that cannot hand the record over says why in the same window: a click that does
         // nothing at all is the worst answer, and it is what this used to give.
         .catch((failure: unknown) => {
-          if (jobRequest.current !== request) return;
-          setJobView({ title, text: String(failure), job, loading: false, failed: true });
+          commitSessionJob(key, request, job.id, String(failure), true);
         });
     },
-    [tab.sessionId, tab.tool],
+    [commitSessionJob, key, openSessionJob, tab.sessionId, tab.tool],
   );
   /**
    * Read the open window's record again while it is open.
@@ -955,11 +954,7 @@ export function ChatPane({
         .chatJobView(tab.tool, tab.sessionId, job.id, job.childSessionId, job.kind)
         .then((view) => {
           if (cancelled) return;
-          setJobView((current) =>
-            current === null || current.job.id !== job.id || current.text === view.text
-              ? current
-              : { ...current, text: view.text, failed: false },
-          );
+          refreshSessionJob(key, job.id, view.text);
         })
         .catch(() => undefined);
     }, 1_500);
@@ -970,7 +965,7 @@ export function ChatPane({
     // The window is re-read for as long as it shows this job. The job itself is the dependency,
     // not the whole view: the text changes on every read, and depending on it would restart the
     // timer each time.
-  }, [openJobRef, visible, tab.sessionId, tab.tool]);
+  }, [key, openJobRef, refreshSessionJob, visible, tab.sessionId, tab.tool]);
   const jobCloseRef = useRef<HTMLButtonElement | null>(null);
   const jobOpenId = jobView === null ? null : jobView.job.id;
   useEffect(() => {
@@ -980,14 +975,14 @@ export function ChatPane({
     const before = document.activeElement as HTMLElement | null;
     jobCloseRef.current?.focus();
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setJobView(null);
+      if (event.key === "Escape") closeSessionJob(key);
     };
     window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("keydown", onKey);
       before?.focus?.();
     };
-  }, [jobOpenId]);
+  }, [closeSessionJob, jobOpenId, key]);
   /**
    * Words a recall put back in the box.
    *
@@ -1017,13 +1012,12 @@ export function ChatPane({
         .agentPanel(tab.tool, tab.sessionId)
         .then((next) => {
           if (cancelled) return;
-          setPanel(next);
-          setPanelError(null);
+          setSessionPanel(key, next);
         })
         // The rows on screen stay: a read that failed says nothing about the work it could not
         // see. What it does say is put beside them.
         .catch((failure: unknown) => {
-          if (!cancelled) setPanelError(String(failure));
+          if (!cancelled) setSessionError(key, String(failure));
         });
     };
     load();
@@ -1032,7 +1026,7 @@ export function ChatPane({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [visible, tab.tool, tab.sessionId]);
+  }, [key, setSessionError, setSessionPanel, visible, tab.tool, tab.sessionId]);
 
   // A turn that just ended may have started or finished work: ask once more, without waiting. A
   // hidden pane asks nothing - the four-second poll covers it when the reader comes back.
@@ -1041,11 +1035,10 @@ export function ChatPane({
     void native
       .agentPanel(tab.tool, tab.sessionId)
       .then((next) => {
-        setPanel(next);
-        setPanelError(null);
+        setSessionPanel(key, next);
       })
-      .catch((failure: unknown) => setPanelError(String(failure)));
-  }, [live.running, visible, tab.tool, tab.sessionId]);
+      .catch((failure: unknown) => setSessionError(key, String(failure)));
+  }, [key, live.running, setSessionError, setSessionPanel, visible, tab.tool, tab.sessionId]);
 
   /**
    * Send one message into the session.
@@ -1115,7 +1108,7 @@ export function ChatPane({
         void native
           .chatCancelJob(job.id)
           .then(() => reloadPanel())
-          .catch((failure: unknown) => setPanelError(String(failure)));
+          .catch((failure: unknown) => setSessionError(key, String(failure)));
         return;
       }
       if (job.cancel === "task") {
@@ -1126,27 +1119,27 @@ export function ChatPane({
         void native
           .claudeStopTask(tab.sessionId, job.id)
           .then(() => {
-            setStoppedTasks((current) => [...current, job.id].slice(-20));
+            stopSessionTask(key, job.id);
             reloadPanel();
           })
-          .catch((failure: unknown) => setPanelError(String(failure)));
+          .catch((failure: unknown) => setSessionError(key, String(failure)));
         return;
       }
       if (job.cancel === "pid") {
         void native
           .piKillProcess(tab.sessionId, Number(job.id))
           .then(() => {
-            setStoppedTasks((current) => [...current, job.id].slice(-20));
+            stopSessionTask(key, job.id);
             reloadPanel();
           })
-          .catch((failure: unknown) => setPanelError(String(failure)));
+          .catch((failure: unknown) => setSessionError(key, String(failure)));
         return;
       }
       // A tool call the session is still in has no handle of its own, so stopping the turn is
       // what ends it; the transcript then says what happened to it.
       void stop();
     },
-    [reloadPanel, stop, tab.sessionId],
+    [key, reloadPanel, setSessionError, stop, stopSessionTask, tab.sessionId],
   );
 
   const replyClaude = useCallback(async (requestId: string, decision: "allow" | "deny", answers?: string[][]) => {
@@ -1598,7 +1591,7 @@ export function ChatPane({
             type="button"
             title={t("chat.jobClose")}
             aria-label={t("chat.jobClose")}
-            onClick={() => setJobView(null)}
+            onClick={() => closeSessionJob(key)}
             className="absolute inset-0 cursor-default bg-black/40"
           />
           {/* No wider than the transcript's own column: the window explains a row of it, and one
@@ -1611,7 +1604,7 @@ export function ChatPane({
                 type="button"
                 title={t("chat.jobClose")}
                 aria-label={t("chat.jobClose")}
-                onClick={() => setJobView(null)}
+                onClick={() => closeSessionJob(key)}
                 className="shrink-0 rounded px-1.5 text-muted-foreground hover:bg-accent hover:text-foreground"
               >
                 ×

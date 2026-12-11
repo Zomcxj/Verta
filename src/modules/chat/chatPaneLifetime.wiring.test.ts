@@ -35,4 +35,14 @@ describe("chat pane lifetime", () => {
     );
     expect(dependencies).not.toContain("visible");
   });
+
+  it("keeps a session's stopped jobs and floating window outside the tab", () => {
+    // Two tabs can show the same pi session. Each one used to own its stopped ids and its window,
+    // so stopping a row in one left it running in the other.
+    expect(pane).toContain("useChatPanelSession");
+    expect(pane).toContain("stopSessionTask");
+    expect(pane).toContain("openSessionJob");
+    expect(pane).not.toContain("const [stoppedTasks, setStoppedTasks]");
+    expect(pane).not.toContain("const [jobView, setJobView]");
+  });
 });
