@@ -7,6 +7,7 @@ import { WindowControls } from "@/components/WindowControls";
 import { AgentIcon, agentColor } from "@/modules/launcher/lib/agentIcon";
 import { IS_MAC } from "@/lib/platform";
 import { cn } from "@/lib/utils";
+import { useZoom } from "@/lib/useZoom";
 import { useLanguage, useT } from "@/modules/i18n";
 import { WindowActivityBridge, WindowVibrancyBridge } from "@/modules/theme";
 import { invoke } from "@tauri-apps/api/core";
@@ -69,8 +70,9 @@ const HEATMAP_WEEKS = 53;
 /**
  * The agents this window reads. A store that is absent simply has no rows.
  *
- * The three terminal agents keep sessions as well (opencode, pi, Claude Code); the three IDE agents
- * (zcode, workbuddy, dsh) are usage only, which is all they record.
+ * The terminal agents keep sessions as well (opencode, pi, Claude Code, codex, zcode, dsh); the IDE
+ * agent (workbuddy) is usage only, which is all it records here - its sessions are not listed but
+ * their usage is.
  */
 /**
  * The shares the model table can fold at, in percent.
@@ -97,6 +99,7 @@ const TOOLS = [
   // Terminal agents first, then the IDE ones, each group by its first letter: the row reads as the
   // same two families the product talks about, and the order does not move when one is uninstalled.
   "claude",
+  "codex",
   "opencode",
   "pi",
   "dsh",
@@ -107,6 +110,10 @@ const TOOLS = [
 export function UsageApp(): JSX.Element {
   const t = useT();
   const language = useLanguage();
+  // Applies the interface scale to this window's root. The preference is this webview's own copy -
+  // `main.tsx` hydrates it - and `writePref` pushes changes to every window, so moving the slider
+  // while this window is open takes effect here without a reopen.
+  useZoom();
   // Opens on 今日: the window is opened to answer "what has this cost me right now", and a month of
   // history paints a number that is not the one being asked for. The wider windows are one click away.
   const [range, setRange] = useState<UsageRange>("today");
@@ -447,7 +454,16 @@ export function UsageApp(): JSX.Element {
   );
 
   return (
-    <div className="usage-shell flex h-screen flex-col overflow-hidden bg-background text-foreground select-none">
+    <div className="usage-shell h-screen overflow-hidden bg-background text-foreground select-none">
+      {/* The window's contents follow the interface scale from the settings, fonts and marks
+          included. The height is the viewport divided by that scale, because CSS `zoom` grows the
+          box as well as what is inside it: measured at 1.25, an `h-screen` here drew 25% taller than
+          the window and the last row of every table sat under the frame. The window is a webview of
+          its own, so it hydrates the preference itself - see `main.tsx`. */}
+      <div
+        className="zoom-content flex flex-col"
+        style={{ height: "calc(100vh / var(--app-zoom, 1))" }}
+      >
       <WindowVibrancyBridge />
       <header
         data-tauri-drag-region
@@ -776,6 +792,7 @@ export function UsageApp(): JSX.Element {
           </div>
         )}
       </main>
+      </div>
     </div>
   );
 }

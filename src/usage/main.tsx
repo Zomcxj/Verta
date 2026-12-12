@@ -2,6 +2,7 @@ import "../styles/globals.css";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { USE_CUSTOM_WINDOW_CONTROLS } from "@/lib/platform";
+import { usePreferencesStore } from "@/modules/settings/preferences";
 import { ThemeProvider } from "@/modules/theme";
 import { emitTo } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -11,6 +12,11 @@ import { UsageApp } from "./UsageApp";
 if (USE_CUSTOM_WINDOW_CONTROLS) {
   document.documentElement.dataset.chrome = "borderless";
 }
+
+// This window reads preferences too, and the store is per webview: without this it kept the defaults
+// it was created with, which is why the contents ignored the interface scale the settings window was
+// writing. The panel window hydrates in `useTabRestore`; this one has no tabs to restore.
+void usePreferencesStore.getState().init();
 
 ReactDOM.createRoot(
   document.getElementById("usage-root") as HTMLElement,

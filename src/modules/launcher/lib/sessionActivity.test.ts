@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import type { AgentStateDot } from "@/modules/terminal/AgentStateDot";
+import type { AgentTool } from "@/modules/launcher/lib/types";
 import type { Tab } from "@/modules/tabs/lib/useTabs";
 import {
   ACTIVE_WINDOW_BY_TOOL,
@@ -247,7 +248,16 @@ describe("backgroundStateById", () => {
 describe("activeByWindow", () => {
   const MINUTE = 60_000;
   /** One window for both tools, so the arithmetic below is about the boundary and not the table. */
-  const SAME = { opencode: MINUTE, pi: MINUTE, claude: MINUTE } as const;
+  // The windows this table starts from: three measured, one window each. The walk below is about the
+  // rule, not the numbers, so every tool gets the same one.
+  const SAME: Readonly<Record<AgentTool, number>> = {
+    opencode: MINUTE,
+    pi: MINUTE,
+    claude: MINUTE,
+    zcode: MINUTE,
+    codex: MINUTE,
+    dsh: MINUTE,
+  };
   const row = (
     id: string,
     lastAtMs: number | null,

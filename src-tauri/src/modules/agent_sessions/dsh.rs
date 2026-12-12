@@ -15,9 +15,11 @@
 //! open (on this machine: one entry, 243K tokens, against 35 logs on disk), so it is a view of the
 //! editor's state rather than a record of what was spent.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
+use super::stats::SessionStats;
+use super::types::{AgentSession, AgentSessionsPayload};
 use super::usage::{OwnedUsageEvent, UsageReadReport};
 use super::usage_cache::FileEvent;
 
@@ -70,8 +72,19 @@ pub(crate) fn usage_events_at(
 /// One log per session: the newest one the session directory holds.
 fn session_logs(root: &Path) -> Vec<PathBuf> {
     let mut logs = Vec::new();
+    for (_, directory) in session_directories(root) {
+        if let Some(path) = newest_log(&directory) {
+            logs.push(path);
+        }
+    }
+    logs
+}
+
+/// Every `<project>/<session>` directory under the store, with the project it belongs to.
+fn session_directories(root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut found = Vec::new();
     let Ok(projects) = std::fs::read_dir(root) else {
-        return logs;
+        return found;
     };
     for project in projects.filter_map(Result::ok) {
         let project = project.path();
@@ -83,43 +96,39 @@ fn session_logs(root: &Path) -> Vec<PathBuf> {
         };
         for session in sessions.filter_map(Result::ok) {
             let session = session.path();
-            if !session.is_dir() {
-                continue;
-            }
-            let Ok(files) = std::fs::read_dir(&session) else {
-                continue;
-            };
-            let mut best: Option<(u32, u128, PathBuf)> = None;
-            for file in files.filter_map(Result::ok) {
-                let path = file.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let Some(version) = log_version(&path) else {
-                    continue;
-                };
-                let modified = file
-                    .metadata()
-                    .and_then(|metadata| metadata.modified())
-                    .ok()
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |since| since.as_millis());
-                let newer = match best.as_ref() {
-                    None => true,
-                    Some((best_version, best_modified, _)) => {
-                        (version, modified) > (*best_version, *best_modified)
-                    }
-                };
-                if newer {
-                    best = Some((version, modified, path));
-                }
-            }
-            if let Some((_, _, path)) = best {
-                logs.push(path);
+            if session.is_dir() {
+                found.push((project.clone(), session));
             }
         }
     }
-    logs
+    found
+}
+
+/// The log a session directory's newest record is in: the highest version, then the newest write.
+fn newest_log(directory: &Path) -> Option<PathBuf> {
+    let files = std::fs::read_dir(directory).ok()?;
+    let mut best: Option<(u32, u128, PathBuf)> = None;
+    for file in files.filter_map(Result::ok) {
+        let path = file.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(version) = log_version(&path) else {
+            continue;
+        };
+        let modified = file
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_millis());
+        if best.as_ref().is_none_or(|(seen_version, seen_modified, _)| {
+            (version, modified) > (*seen_version, *seen_modified)
+        }) {
+            best = Some((version, modified, path));
+        }
+    }
+    best.map(|(_, _, path)| path)
 }
 
 /// The version on a session log's name, when the name is one at all.
@@ -268,6 +277,295 @@ fn parse_log(log: &Path) -> (Vec<FileEvent>, Option<String>) {
             .collect(),
         failure,
     )
+}
+
+/// The store's directory (`~/.dsh/sessions`), or `None` when dsh is not installed.
+pub(crate) fn default_root() -> Option<PathBuf> {
+    usage_roots().into_iter().next()
+}
+
+pub(crate) fn list() -> Result<AgentSessionsPayload, String> {
+    let Some(root) = default_root() else {
+        return Ok(AgentSessionsPayload::default());
+    };
+    list_at(&root)
+}
+
+/// Every session dsh has a log for, newest first.
+///
+/// dsh keeps no index at all: the log *is* the record, so a session's id, cwd, parent, title, turns
+/// and tokens are all read from it. There is no cheaper way to date a row than its own records, and
+/// the log is compressed, so each one is decoded whole (measured 2026-12-11: 36 logs, 42 MB
+/// compressed, 150 MB of text, 0.4 s in Python - the Rust reader parses only the records it needs).
+///
+/// A session the log cannot be read for is a warning, not a missing row: the list is the only place
+/// dsh's sessions are visible from, and saying nothing about a broken log would hide a session that
+/// is still there.
+pub(crate) fn list_at(root: &Path) -> Result<AgentSessionsPayload, String> {
+    if !root.is_dir() {
+        return Ok(AgentSessionsPayload::default());
+    }
+    let mut sessions = Vec::new();
+    let mut warnings = Vec::new();
+    for (_, directory) in session_directories(root) {
+        let Some(log) = newest_log(&directory) else {
+            continue;
+        };
+        match read_summary(&log) {
+            Ok(Some(summary)) => {
+                let fallback = directory_name(&summary.cwd).unwrap_or_else(|| summary.id.clone());
+                sessions.push(AgentSession {
+                    tool: TOOL.to_string(),
+                    id: summary.id,
+                    title: summary.title.unwrap_or(fallback),
+                    cwd: summary.cwd,
+                    updated_at_ms: summary.updated_at_ms,
+                    parent_id: summary.parent_id,
+                    stats: SessionStats {
+                        turns: summary.turns,
+                        tokens: summary.tokens,
+                        last_at_ms: Some(summary.last_at_ms),
+                    },
+                });
+            }
+            Ok(None) => {}
+            Err(error) => warnings.push(error),
+        }
+    }
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at_ms));
+    Ok(AgentSessionsPayload { sessions, warnings })
+}
+
+/// What one session's log says about itself.
+struct Summary {
+    id: String,
+    cwd: String,
+    parent_id: Option<String>,
+    title: Option<String>,
+    turns: Option<u32>,
+    tokens: Option<u64>,
+    last_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+/// Read one log and answer what the list needs from it.
+///
+/// `Ok(None)` is a file that is not a dsh session (a meta file, an empty log). Everything the list
+/// shows is taken from the records that carry it: the header has the id, cwd and parent; the last
+/// `session/title` is the name (dsh writes one whenever the title changes, and the last one is the
+/// current name); a `turn/start` is one turn the user began; and the usage records are the same ones
+/// the usage reader sums, so a row's token count and the window's total agree.
+fn read_summary(log: &Path) -> Result<Option<Summary>, String> {
+    let file = std::fs::File::open(log)
+        .map_err(|error| format!("无法打开 dsh 会话 {}：{error}", log.display()))?;
+    let mut reader: Box<dyn BufRead> = if log.extension().and_then(|ext| ext.to_str()) == Some("zstd") {
+        match zstd::stream::read::Decoder::new(file) {
+            Ok(decoder) => Box::new(BufReader::new(decoder)),
+            Err(error) => {
+                return Err(format!("无法解开 dsh 会话 {}：{error}", log.display()));
+            }
+        }
+    } else {
+        Box::new(BufReader::new(file))
+    };
+
+    let mut header: Option<serde_json::Value> = None;
+    // Two names, in priority order: what the user called the session, and what dsh's own titler fell
+    // back to (the first user message, cut to fit). Measured on a real log, `source.kind` is
+    // `fallback`, then `provider`, then `user` as the name settles, and a subagent's fallback is its
+    // task brief - accurate, and unreadable in a list.
+    let mut named: Option<String> = None;
+    let mut fallback: Option<String> = None;
+    let mut turns: u32 = 0;
+    let mut tokens: u64 = 0;
+    let mut saw_tokens = false;
+    let mut last_at: Option<i64> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                return Err(format!("读取 dsh 会话 {} 中断：{error}", log.display()));
+            }
+        }
+        // Bookkeeping is the bulk of a log (2,000+ records in one real session), so the cheap check
+        // runs first and only the five kinds the list needs are parsed.
+        if header.is_none() {
+            // The header is the first line of every log.
+            header = serde_json::from_str::<serde_json::Value>(line.trim_end()).ok();
+            continue;
+        }
+        if !line.contains("\"session/title\"")
+            && !line.contains("\"turn/start\"")
+            && !line.contains("\"usage\"")
+            && !line.contains("\"user/message\"")
+        {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim_end()) else {
+            continue;
+        };
+        let kind = value.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+        match kind {
+            "session/title" => {
+                let data = value.get("data");
+                if let Some(name) = data
+                    .and_then(|data| data.get("title"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                {
+                    let source = data
+                        .and_then(|data| data.get("source"))
+                        .and_then(|source| source.get("kind"))
+                        .and_then(serde_json::Value::as_str);
+                    if source == Some("fallback") {
+                        fallback = Some(name.to_string());
+                    } else {
+                        named = Some(name.to_string());
+                    }
+                }
+            }
+            "turn/start" => turns = turns.saturating_add(1),
+            _ => {
+                // A usage record (an answer or a compaction) is one model call's tokens; the same
+                // extractor the usage reader uses, so a row and the window cannot disagree.
+                if let Some(usage) = super::usage::dsh_usage_of_line(&value) {
+                    tokens = tokens.saturating_add(usage.tokens.total());
+                    saw_tokens = true;
+                }
+            }
+        }
+        if let Some(at) = value.get("time").and_then(serde_json::Value::as_i64) {
+            if at > 0 {
+                last_at = Some(last_at.map_or(at, |kept: i64| kept.max(at)));
+            }
+        }
+    }
+
+    let Some(header) = header else {
+        return Ok(None);
+    };
+    if header.get("type").and_then(serde_json::Value::as_str) != Some("session") {
+        return Ok(None);
+    }
+    let Some(id) = header
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+    else {
+        return Ok(None);
+    };
+    let Some(cwd) = header
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+    else {
+        return Err(format!("dsh 会话 {} 的头里没有 cwd", log.display()));
+    };
+    let created_at = header
+        .get("createdAt")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    // `updated_at` is when the session last did anything, and `last_at` is the same question asked of
+    // its conversation records: a title the model rewrote is bookkeeping, a message is not.
+    let updated_at_ms = last_at.unwrap_or(created_at).max(created_at);
+    Ok(Some(Summary {
+        id,
+        cwd,
+        parent_id: header
+            .get("parentSession")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        title: named.or(fallback),
+        turns: (turns > 0).then_some(turns),
+        tokens: saw_tokens.then_some(tokens),
+        last_at_ms: updated_at_ms,
+        updated_at_ms,
+    }))
+}
+
+fn directory_name(directory: &str) -> Option<String> {
+    let trimmed = directory.trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+/// Removes one session: the directory that holds its log and its metadata.
+///
+/// A dsh session has no row anywhere - the directory is the session - so removing it is the whole
+/// record. Every path is proved to sit inside the store before anything is removed, and the store is
+/// resolved through `canonicalize` because the caller only ever supplies an id.
+pub(crate) fn delete_at(root: &Path, id: &str) -> Result<(), String> {
+    if !root.is_dir() {
+        return Err(format!(
+            "这台机器上没有 dsh 的会话目录：{}。",
+            root.display()
+        ));
+    }
+    let canonical_root = std::fs::canonicalize(root)
+        .map_err(|error| format!("无法解析 dsh 会话目录 {}：{error}", root.display()))?;
+    let mut doomed: Option<PathBuf> = None;
+    for (_, directory) in session_directories(root) {
+        let Some(summary) = read_summary_quiet(&directory) else {
+            continue;
+        };
+        if summary == id {
+            doomed = Some(directory);
+            break;
+        }
+    }
+    let Some(directory) = doomed else {
+        return Err(format!("dsh 里找不到会话 {id}"));
+    };
+    let canonical = std::fs::canonicalize(&directory)
+        .map_err(|error| format!("无法解析待删除路径 {}：{error}", directory.display()))?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(format!(
+            "拒绝删除 dsh 会话目录之外的路径：{}",
+            canonical.display()
+        ));
+    }
+    std::fs::remove_dir_all(&canonical)
+        .map_err(|error| format!("删除 {} 失败：{error}", canonical.display()))
+}
+
+/// The id a session directory's own header declares, without reading the rest of the log.
+fn read_summary_quiet(directory: &Path) -> Option<String> {
+    let log = newest_log(directory)?;
+    let header = read_header(&log)?;
+    if header.get("type").and_then(serde_json::Value::as_str) != Some("session") {
+        return None;
+    }
+    header.get("id").and_then(serde_json::Value::as_str).map(str::to_string)
+}
+
+/// The first line of a log, decompressed just far enough to read it.
+///
+/// A streaming decoder stops when the reader stops, so a session whose log is 28 MB costs its header
+/// and nothing else.
+fn read_header(log: &Path) -> Option<serde_json::Value> {
+    let file = std::fs::File::open(log).ok()?;
+    let decoder = zstd::stream::read::Decoder::new(file).ok()?;
+    let mut reader = BufReader::new(decoder.take(16 * 1024));
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    serde_json::from_str::<serde_json::Value>(line.trim_end()).ok()
+}
+
+/// Whether a session with this id is still on disk, proved by the same scan the delete uses.
+pub(crate) fn exists_at(root: &Path, id: &str) -> Result<bool, String> {
+    if !root.is_dir() {
+        return Ok(false);
+    }
+    Ok(session_directories(root)
+        .iter()
+        .any(|(_, directory)| read_summary_quiet(directory).as_deref() == Some(id)))
 }
 
 #[cfg(test)]
@@ -458,5 +756,175 @@ mod tests {
         assert_eq!(log_version(Path::new("/a/session.meta.json")), None);
         assert_eq!(log_version(Path::new("/a/session.v.jsonl")), None);
         assert_eq!(log_version(Path::new("/a/other.v4.jsonl.zstd")), None);
+    }
+
+    /// One log's worth of a real session: the header, two turns, two answers and a title dsh rewrote.
+    fn session_body(id: &str, cwd: &str, parent: Option<&str>) -> String {
+        let header = serde_json::json!({
+            "type": "session",
+            "version": 4,
+            "id": id,
+            "createdAt": 1_791_083_494_686i64,
+            "cwd": cwd,
+            "isSeeded": false,
+            "delegationDepth": 0,
+            "parentSession": parent,
+        });
+        [
+            header.to_string(),
+            r#"{"type":"session/title","seq":2,"time":1791083552843,"data":{"title":"分析pelican","source":{"kind":"fallback"}}}"#.to_string(),
+            r#"{"type":"session/title","seq":3,"time":1791083553448,"data":{"title":"分析 Pelican 项目","source":{"kind":"provider"}}}"#.to_string(),
+            r#"{"type":"turn/start","seq":9,"time":1791083552809,"data":{"turn":1}}"#.to_string(),
+            answer(10, 1_791_083_553_999, 306, 265, 9_088),
+            r#"{"type":"turn/start","seq":11,"time":1791083552999,"data":{"turn":2}}"#.to_string(),
+            answer(12, 1_791_083_559_303, 16_605, 234, 9_600),
+        ]
+        .join("\n")
+            + "\n"
+    }
+
+    #[test]
+    fn a_session_row_carries_its_name_turns_and_tokens_from_its_own_log() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("sessions");
+        let log = root
+            .join("--F-proj--")
+            .join("session-1")
+            .join("session.v4.jsonl.zstd");
+        write(
+            &log,
+            &zstd::stream::encode_all(
+                session_body("session-1", "F:\\proj", None).as_bytes(),
+                3,
+            )
+            .expect("frame"),
+        );
+
+        let payload = list_at(&root).expect("list");
+        assert!(payload.warnings.is_empty(), "{:?}", payload.warnings);
+        assert_eq!(payload.sessions.len(), 1, "{:?}", payload.sessions);
+        let session = &payload.sessions[0];
+        assert_eq!(session.tool, "dsh");
+        assert_eq!(session.id, "session-1");
+        // The last title dsh wrote is the current name.
+        assert_eq!(session.title, "分析 Pelican 项目");
+        assert_eq!(session.cwd, "F:\\proj");
+        assert_eq!(session.stats.turns, Some(2));
+        // The same two answers the usage reader counts.
+        assert_eq!(session.stats.tokens, Some(9_659 + 26_439));
+        assert_eq!(session.stats.last_at_ms, Some(1_791_083_559_303));
+        assert!(session.parent_id.is_none());
+        drop(dir);
+    }
+
+    #[test]
+    fn a_subagent_names_the_session_it_was_spawned_from() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("sessions");
+        let log = root
+            .join("--F-proj--")
+            .join("child")
+            .join("session.v4.jsonl.zstd");
+        write(
+            &log,
+            &zstd::stream::encode_all(
+                session_body("child", "F:\\proj", Some("session-parent")).as_bytes(),
+                3,
+            )
+            .expect("frame"),
+        );
+        let payload = list_at(&root).expect("list");
+        assert_eq!(
+            payload.sessions[0].parent_id.as_deref(),
+            Some("session-parent"),
+            "{:?}",
+            payload.sessions
+        );
+        drop(dir);
+    }
+
+    /// A directory with no log of its own (an interrupted session, a stray folder) is not a row and
+    /// must not be a failure either: dsh creates the directory before it writes the header.
+    #[test]
+    fn a_directory_without_a_session_log_is_not_a_row() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("sessions");
+        std::fs::create_dir_all(root.join("--F-proj--").join("empty")).expect("dir");
+        std::fs::create_dir_all(root.join("--F-proj--").join("onlymeta")).expect("dir");
+        std::fs::write(
+            root.join("--F-proj--").join("onlymeta").join("session.meta.json"),
+            b"{}",
+        )
+        .expect("write");
+        let payload = list_at(&root).expect("list");
+        assert!(payload.sessions.is_empty(), "{:?}", payload.sessions);
+        assert!(payload.warnings.is_empty(), "{:?}", payload.warnings);
+        assert_eq!(payload.sessions.len(), 0);
+        drop(dir);
+    }
+
+    /// A subagent's own title is its task brief (`source.kind = fallback`): accurate, and unreadable
+    /// in a list next to four siblings that start the same way. A name the user or dsh's titler gave
+    /// the session wins over it, and the brief is only what is left when nothing else named it.
+    #[test]
+    fn a_name_beats_the_first_message_fallback() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("sessions");
+        let log = root
+            .join("--F-proj--")
+            .join("session-1")
+            .join("session.v4.jsonl.zstd");
+        let body = [
+            serde_json::json!({
+                "type": "session",
+                "version": 4,
+                "id": "session-1",
+                "createdAt": 1_791_083_494_686i64,
+                "cwd": "F:\\proj",
+            })
+            .to_string(),
+            r#"{"type":"session/title","seq":2,"time":1791083552843,"data":{"title":"任务：把 rocket-3d.html 从 18001 推到 22000 行","source":{"kind":"fallback"}}}"#.to_string(),
+            r#"{"type":"session/title","seq":3,"time":1791083553448,"data":{"title":"Pelican Go","source":{"kind":"user"}}}"#.to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        write(
+            &log,
+            &zstd::stream::encode_all(body.as_bytes(), 3).expect("frame"),
+        );
+        let payload = list_at(&root).expect("list");
+        assert_eq!(payload.sessions[0].title, "Pelican Go");
+        drop(dir);
+    }
+
+    #[test]
+    fn deleting_a_session_removes_the_directory_that_is_the_session() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("sessions");
+        let doomed = root.join("--F-proj--").join("doomed");
+        let kept = root.join("--F-proj--").join("kept");
+        for (name, id) in [(&doomed, "doomed"), (&kept, "kept")] {
+            write(
+                &name.join("session.v4.jsonl.zstd"),
+                &zstd::stream::encode_all(session_body(id, "F:\\proj", None).as_bytes(), 3)
+                    .expect("frame"),
+            );
+        }
+        assert!(exists_at(&root, "doomed").expect("exists"));
+        delete_at(&root, "doomed").expect("delete");
+        assert!(!doomed.exists());
+        assert!(kept.exists());
+        assert!(!exists_at(&root, "doomed").expect("exists"));
+        drop(dir);
+    }
+
+    #[test]
+    fn deleting_an_unknown_id_says_so() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("sessions");
+        std::fs::create_dir_all(&root).expect("dir");
+        let error = delete_at(&root, "nope").expect_err("unknown id");
+        assert!(error.contains("找不到"), "{error}");
+        drop(dir);
     }
 }
