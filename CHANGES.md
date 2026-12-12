@@ -13,6 +13,16 @@ fine as plain text. **The newest day is `open` by default**; when a new day star
 swap in the new date, and drop the `open` from the day before.
 
 <details open>
+<summary><strong>2026-12-12</strong></summary>
+
+- The composer uses icon-only stash and copy actions, an on-demand effort slider with four preferred levels and live drag preview, and a context ring whose hover text keeps the exact usage. `src/modules/chat/Composer.tsx`, `src/modules/chat/SessionSettings.tsx`, `src/styles/globals.css`, `src/modules/i18n/messages.ts`
+- Session tabs share the CLI/panel switch and close-group order without shell-only rename and close-tab entries; transcript density moves into the tab menu and its label follows changes. The retired overlay toggle and labels are removed, and the transcript paints over the shared terminal canvas. `src/app/App.tsx`, `src/app/components/WorkspaceSurface.tsx`, `src/modules/header/Header.tsx`, `src/modules/tabs/TabBar.tsx`, `src/modules/tabs/TabChip.tsx`, `src/modules/chat/ChatPane.tsx`, `src/modules/chat/ChatStack.tsx`, `src/modules/chat/components/ChatViewToggle.tsx` (removed), `src/modules/chat/lib/density.ts`
+- Drafts from the previous app run are cleared before the first composer renders, while a reload preserves the current run; the shared select trigger uses one downward arrow. `src/main.tsx`, `src/modules/chat/lib/drafts.ts`, `src/components/ui/select.tsx`
+- `VERTA.md` describes the current tab-menu and composer controls so the architecture notes match the UI.
+
+</details>
+
+<details>
 <summary><strong>2026-12-09</strong></summary>
 
 - Every answer carries a line saying what wrote it, how long the turn took and how fast it wrote, matched to its own turn by the timestamp the store keeps; the copy button sits at the left of that line instead of on the bubble. `src/modules/chat/ChatPane.tsx`, `src/modules/chat/lib/turnLog.ts`, `src/modules/chat/lib/turnTime.ts`, `src-tauri/src/modules/agent_sessions/conversation.rs`, `src-tauri/src/modules/agent_sessions/chat_service.rs`, `src/lib/native.ts`

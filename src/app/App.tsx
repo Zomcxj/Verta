@@ -1427,6 +1427,26 @@ export default function App() {
     [showTerminalTabAsChat],
   );
 
+  /**
+   * The tab menu's one view item.
+   *
+   * A chat tab switches between its transcript and its terminal; a terminal session opens as a
+   * panel. Both are "show me the other surface of this session", which is why they share a menu
+   * entry - and why the chip that used to sit over the CLI view is gone.
+   */
+  const switchTabView = useCallback(
+    (tabId: number) => {
+      const tab = tabsRef.current.find((item) => item.id === tabId);
+      if (tab === undefined) return;
+      if (tab.kind === "chat") {
+        toggleChatView(tabId);
+        return;
+      }
+      openTerminalTabAsChat(tabId);
+    },
+    [toggleChatView, openTerminalTabAsChat],
+  );
+
   /** The chat pane reports its streaming turn, so the switch can refuse while one is in flight. */
   const setChatStreaming = useCallback(
     (tabId: number, streaming: boolean) => {
@@ -2553,6 +2573,7 @@ export default function App() {
               onPin={pinTab}
               onRename={handleRenameTab}
               onReorder={reorderTabByGap}
+              onToggleChatView={switchTabView}
               onToggleSidebar={toggleSidebar}
               onToggleGitPanel={toggleRightPanel}
               onScreenshot={startScreenshot}
@@ -2700,8 +2721,6 @@ export default function App() {
                         onNewProjectSession={handleNewProjectSession}
                         onProjectsSubChange={renameProjectsPanel}
                         onNotesUpdate={updateTab}
-                        onToggleChatView={toggleChatView}
-                        onOpenTerminalAsChat={openTerminalTabAsChat}
                         onChatStreaming={setChatStreaming}
                         onChatStoreMoved={restartChatTerminal}
                         sessionOpening={sessionOpeningOnScreenNow !== null}

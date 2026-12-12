@@ -37,6 +37,8 @@ type Props = {
   /** Move a dragged tab to a new position (insertion gap index 0..tabs.length). */
   onReorder: (fromId: number, toGapIndex: number) => void;
   onOverrideLanguage?: (id: number, lang: string | null) => void;
+  /** Switch a chat tab between its transcript and its terminal. */
+  onToggleChatView?: (id: number) => void;
   compact?: boolean;
 };
 
@@ -58,6 +60,7 @@ export function TabBar({
   onRename,
   onReorder,
   onOverrideLanguage,
+  onToggleChatView,
   compact,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -284,6 +287,7 @@ export function TabBar({
                   onPin={onPin}
                   onRename={onRename}
                   onOverrideLanguage={onOverrideLanguage}
+                  onToggleView={onToggleChatView}
                   onRenameStart={startRename}
                   onRenameEnd={endRename}
                   drag={chipDrag}

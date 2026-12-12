@@ -20,14 +20,16 @@ import {
 } from "@/modules/editor/lib/languageDefinitions";
 import { resolveDisplayName } from "@/modules/editor/lib/languageResolver";
 import { FileIcon } from "@/modules/explorer/FileIcon";
-import { useT } from "@/modules/i18n";
+import { type MessageKey, useT } from "@/modules/i18n";
 import { AgentIcon } from "@/modules/launcher";
 import {
   ArrowRight01Icon,
   Cancel01Icon,
   CancelCircleIcon,
+  Chat01Icon,
   Clock01Icon,
   ComputerTerminal02Icon,
+  EyeIcon,
   Folder01Icon,
   GitCompareIcon,
   Globe02Icon,
@@ -48,6 +50,8 @@ import {
 } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { leafIds, useAgentActivityStore } from "@/modules/terminal";
+import { isChatTool } from "@/modules/chat";
+import { cycleDensity, useDensity } from "@/modules/chat/lib/density";
 import { useChatActivityStore } from "@/modules/chat/lib/activity";
 import { AgentStateDot } from "@/modules/terminal/AgentStateDot";
 import { labelFor } from "./lib/tabLabel";
@@ -95,6 +99,16 @@ type Props = {
   onPin: (id: number) => void;
   onRename: (id: number, title: string) => void;
   onOverrideLanguage?: (id: number, lang: string | null) => void;
+  /**
+   * Switch a chat tab between its transcript and its terminal - or open a terminal session as a
+   * panel, which is the same move from the other side.
+   *
+   * It lives here rather than in a chip over the pane: the reader asked for the switch to move to
+   * this menu ("panel模型切换放到标签右击中选择切换") and for the chip in the CLI view to go
+   * ("cli下右上角的cli模式删除"). The item names the surface it moves to, not the one on screen -
+   * a menu is a list of things to do.
+   */
+  onToggleView?: (id: number) => void;
   /** Open / close in-place rename. */
   onRenameStart: (id: number) => void;
   onRenameEnd: () => void;
@@ -132,11 +146,16 @@ export const TabChip = memo(function TabChip({
   onPin,
   onRename,
   onOverrideLanguage,
+  onToggleView,
   onRenameStart,
   onRenameEnd,
   drag,
 }: Props) {
   const tr = useT();
+  // Followed as state, not read once: the menu's label has to change with it.
+  const density = useDensity();
+  /** A shell the reader opened, rather than a tab standing for a session. */
+  const shellTab = tab.kind === "terminal" && tab.sessionId === undefined;
   const [showAllLanguages, setShowAllLanguages] = useState(false);
 
   // A terminal tab's state comes from the live activity store: the leaves are this
@@ -402,7 +421,8 @@ export const TabChip = memo(function TabChip({
           className="min-w-32 p-1"
           onCloseAutoFocus={(e) => e.preventDefault()}
         >
-          {tab.kind === "terminal" && (
+          {/* Session tabs share the switch and close group. Only a plain shell can be renamed. */}
+          {shellTab ? (
             <>
               <ContextMenuItem
                 className="gap-2 rounded-xl px-2.5 py-1.5 text-[13px]"
@@ -415,24 +435,64 @@ export const TabChip = memo(function TabChip({
                 />
                 <span className="flex-1">{tr("tabs.rename")}</span>
               </ContextMenuItem>
-              {closable && (
-                <>
-                  <ContextMenuSeparator />
-                  <ContextMenuItem
-                    className="gap-2 rounded-xl px-2.5 py-1.5 text-[13px]"
-                    onSelect={() => onClose(tab.id)}
-                  >
-                    <HugeiconsIcon
-                      icon={Cancel01Icon}
-                      size={13}
-                      strokeWidth={1.75}
-                    />
-                    <span className="flex-1">{tr("tabs.close")}</span>
-                  </ContextMenuItem>
-                </>
-              )}
+              {closable ? (
+                <ContextMenuItem
+                  className="gap-2 rounded-xl px-2.5 py-1.5 text-[13px]"
+                  onSelect={() => onClose(tab.id)}
+                >
+                  <HugeiconsIcon
+                    icon={Cancel01Icon}
+                    size={13}
+                    strokeWidth={1.75}
+                  />
+                  <span className="flex-1">{tr("tabs.close")}</span>
+                </ContextMenuItem>
+              ) : null}
             </>
-          )}
+          ) : null}
+          {tab.kind === "chat" ? (
+            <ContextMenuItem
+              className="gap-2 rounded-xl px-2.5 py-1.5 text-[13px]"
+              onSelect={() => cycleDensity()}
+            >
+              <HugeiconsIcon icon={EyeIcon} size={13} strokeWidth={1.75} />
+              <span className="flex-1">
+                {tr(`chat.density.${density}` as MessageKey)}
+              </span>
+            </ContextMenuItem>
+          ) : null}
+          {shellTab || tab.kind === "chat" ? <ContextMenuSeparator /> : null}
+          {onToggleView !== undefined &&
+          (tab.kind === "chat" ||
+            (tab.kind === "terminal" &&
+              tab.sessionId !== undefined &&
+              (() => {
+                const agent = tabAgentIcon(tab);
+                return agent !== null && isChatTool(agent);
+              })())) ? (
+            <>
+              <ContextMenuItem
+                className="gap-2 rounded-xl px-2.5 py-1.5 text-[13px]"
+                onSelect={() => onToggleView(tab.id)}
+              >
+                <HugeiconsIcon
+                  icon={
+                    tab.kind === "chat" && tab.view !== "terminal"
+                      ? ComputerTerminal02Icon
+                      : Chat01Icon
+                  }
+                  size={13}
+                  strokeWidth={1.75}
+                />
+                <span className="flex-1">
+                  {tab.kind === "chat" && tab.view !== "terminal"
+                    ? tr("tabs.switchToTerminal")
+                    : tr("tabs.switchToChat")}
+                </span>
+              </ContextMenuItem>
+              <ContextMenuSeparator />
+            </>
+          ) : null}
           <ContextMenuItem
             className="gap-2 rounded-xl px-2.5 py-1.5 text-[13px]"
             disabled={!hasTabsToRight}

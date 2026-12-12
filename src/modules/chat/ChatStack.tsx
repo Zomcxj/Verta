@@ -5,8 +5,6 @@ import { ChatPane } from "./ChatPane";
 type Props = {
   tabs: Tab[];
   activeId: number;
-  /** Switch one chat tab between its transcript and its terminal. */
-  onToggleView: (tabId: number) => void;
   /** A pane reports whether a reply is streaming, so the switch can refuse while it is. */
   onStreamingChange: (tabId: number, streaming: boolean) => void;
   /** A pane changed the session's own store, so the terminal behind it has to read it again. */
@@ -21,7 +19,6 @@ type Props = {
 export function ChatStack({
   tabs,
   activeId,
-  onToggleView,
   onStreamingChange,
   onStoreMoved,
 }: Props) {
@@ -45,7 +42,6 @@ export function ChatStack({
               tab={tab}
               visible={visible}
               streaming={tab.streaming === true}
-              onToggleView={() => onToggleView(tab.id)}
               onStreamingChange={(streaming) =>
                 onStreamingChange(tab.id, streaming)
               }

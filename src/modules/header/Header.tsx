@@ -42,6 +42,8 @@ type Props = {
   /** Move a dragged tab to a new position (insertion gap index). */
   onReorder: (fromId: number, toGapIndex: number) => void;
   onOverrideLanguage?: (id: number, lang: string | null) => void;
+  /** Switch a chat tab between its transcript and its terminal. */
+  onToggleChatView?: (id: number) => void;
   onToggleSidebar: () => void;
   /** Right-side Git panel: the same button as the top-left one, mirrored in position. */
   onToggleGitPanel: () => void;
@@ -78,6 +80,7 @@ export function Header({
   onRename,
   onReorder,
   onOverrideLanguage,
+  onToggleChatView,
   onToggleSidebar,
   onToggleGitPanel,
   onOpenProjectsPanel,
@@ -205,6 +208,7 @@ export function Header({
           onRename={onRename}
           onReorder={onReorder}
           onOverrideLanguage={onOverrideLanguage}
+          onToggleChatView={onToggleChatView}
           compact={compact}
         />
         <div data-tauri-drag-region className="h-full min-w-2 flex-1" />

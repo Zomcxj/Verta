@@ -1,7 +1,5 @@
 import { cn } from "@/lib/utils";
 import { ChatStack } from "@/modules/chat";
-import { ChatViewToggle } from "@/modules/chat/components/ChatViewToggle";
-import { isChatTool } from "@/modules/chat";
 import { EditorStack, GitDiffStack } from "@/modules/editor";
 import { GitHistoryStack } from "@/modules/git-history";
 import { ProjectsView } from "@/modules/projects";
@@ -60,10 +58,6 @@ type Props = {
   onProjectsSubChange: (sub: ProjectsSub) => void;
   /** Patch a notes tab (its selected note, its dirty flag, its folder). */
   onNotesUpdate: (id: number, patch: TabPatch) => void;
-  /** Switch a chat tab between its transcript and its own terminal. */
-  onToggleChatView: (tabId: number) => void;
-  /** Show a terminal-first session's transcript in the same tab. */
-  onOpenTerminalAsChat: (tabId: number) => void;
   /** A chat pane reports whether a reply is streaming, so the switch can refuse while it is. */
   onChatStreaming: (tabId: number, streaming: boolean) => void;
   /** A chat pane changed the session's own store, so its terminal has to read it again. */
@@ -136,8 +130,6 @@ export function WorkspaceSurface({
   onNewProjectSession,
   onProjectsSubChange,
   onNotesUpdate,
-  onToggleChatView,
-  onOpenTerminalAsChat,
   onChatStreaming,
   onChatStoreMoved,
   sessionOpening,
@@ -257,21 +249,6 @@ export function WorkspaceSurface({
           onFocusLeaf={onFocusLeaf}
         />
         <SessionOpeningOverlay open={sessionOpening} tool={sessionOpeningTool} />
-        {/* The way back. The chat pane's own toggle is inside the surface this one replaced,
-            so without this the terminal view would be a one-way door. */}
-        {activeTab?.kind === "chat" && activeTab.view === "terminal" ? (
-          <div className="absolute right-2 top-1.5 z-10 flex">
-            <ChatViewToggle
-              view="terminal"
-              onToggle={() => onToggleChatView(activeTab.id)}
-            />
-          </div>
-        ) : null}
-        {activeTab?.kind === "terminal" && activeTab.sessionId && activeTab.agent && isChatTool(activeTab.agent) ? (
-          <div className="absolute right-2 top-1.5 z-10 flex">
-            <ChatViewToggle view="terminal" onToggle={() => onOpenTerminalAsChat(activeTab.id)} />
-          </div>
-        ) : null}
       </div>
       <div
         className={cn(LAYER, !isEditorTab && "invisible pointer-events-none")}
@@ -320,7 +297,6 @@ export function WorkspaceSurface({
         <ChatStack
           tabs={tabs}
           activeId={activeId}
-          onToggleView={onToggleChatView}
           onStreamingChange={onChatStreaming}
           onStoreMoved={onChatStoreMoved}
         />

@@ -5,7 +5,9 @@ import { type Attachment, native, type SessionPanel } from "@/lib/native";
 import { useT } from "@/modules/i18n";
 import type { ChatTool } from "@/modules/chat/lib/tools";
 import {
+  Archive01Icon,
   ArrowUp01Icon,
+  Copy01Icon,
   PlusSignIcon,
   StopIcon,
 } from "@hugeicons/core-free-icons";
@@ -101,7 +103,7 @@ export function Composer({
   /** What the reader set aside: messages that were in the box and are waiting for their turn. */
   const [stash, setStash] = useState<StashedDraft[]>(() => loadStash(kept));
   const [stashOpen, setStashOpen] = useState(false);
-  const [hint, setHint] = useState<"none" | "saved">("none");
+  const [hint, setHint] = useState<"none" | "saved" | "copied">("none");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** What is going with the next message. Rust decides whether each can travel at all. */
@@ -143,7 +145,7 @@ export function Composer({
   const stashRef = useRef(stash);
   stashRef.current = stash;
 
-  const showHint = useCallback((next: "saved") => {
+  const showHint = useCallback((next: "saved" | "copied") => {
     setHint(next);
     if (timer.current !== null) window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
@@ -580,7 +582,11 @@ export function Composer({
           {settings}
           <span className="flex-1" />
           <span className="shrink-0 text-[10px] text-muted-foreground">
-            {hint === "saved" ? t("chat.draftSaved") : null}
+            {hint === "saved"
+              ? t("chat.draftSaved")
+              : hint === "copied"
+                ? t("chat.copied")
+                : null}
           </span>
           <button
             type="button"
@@ -588,9 +594,25 @@ export function Composer({
             title={t("chat.stash")}
             aria-label={t("chat.stash")}
             onClick={stashCurrent}
-            className="shrink-0 rounded px-1 text-[10px] text-muted-foreground hover:bg-accent/60 hover:text-foreground disabled:opacity-40"
+            className="grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent/60 hover:text-foreground disabled:opacity-40"
           >
-            {t("chat.stash")}
+            <HugeiconsIcon icon={Archive01Icon} size={14} strokeWidth={2} />
+          </button>
+          <button
+            type="button"
+            disabled={text.trim() === ""}
+            title={t("chat.copy")}
+            aria-label={t("chat.copy")}
+            onClick={() => {
+              // Copy the composer, not the transcript; the hint confirms the otherwise invisible action.
+              void navigator.clipboard
+                ?.writeText(text)
+                .then(() => showHint("copied"))
+                .catch(() => undefined);
+            }}
+            className="grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent/60 hover:text-foreground disabled:opacity-40"
+          >
+            <HugeiconsIcon icon={Copy01Icon} size={14} strokeWidth={2} />
           </button>
           {running ? (
             <button

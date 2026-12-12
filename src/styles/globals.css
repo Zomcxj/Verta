@@ -1283,11 +1283,30 @@ html[data-window-inactive]:not([data-window-hidden]) .verta-state-indicator * {
   animation-play-state: running !important;
 }
 
+/* The top effort level, drawn as a moving gradient rather than a colour.
+ *
+ * Asked for as "max最炫": every level below it has one flat tint, and the one that spends the most is
+ * the one that should be unmistakable at a glance. The glow is a shadow, not a blur filter, so this
+ * stays inside the layer budget the compositing test watches. */
+@keyframes verta-effort-shift {
+  from { background-position: 0% 50%; }
+  to { background-position: 200% 50%; }
+}
+.verta-effort-max {
+  background-image: linear-gradient(90deg, #4D9ABF, #34D399, #F1BE58, #F0916A, #4D9ABF);
+  background-size: 200% 100%;
+  animation: verta-effort-shift 2.4s steps(24, end) infinite;
+  box-shadow: 0 0 6px rgba(241, 190, 88, 0.55), 0 0 12px rgba(240, 144, 130, 0.35);
+}
+
 @media (prefers-reduced-motion: reduce) {
   :root {
     --dur-fast: 0.01ms;
     --dur-base: 0.01ms;
     --dur-slow: 0.01ms;
+  }
+  .verta-effort-max {
+    animation: none;
   }
   .verta-session-opening-ripple,
   .verta-session-opening-pulse,

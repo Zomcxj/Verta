@@ -7,11 +7,15 @@ import App from "./app/App";
 import { AppErrorBoundary } from "./app/components/AppErrorBoundary";
 import { initLaunchDir } from "./lib/launchDir";
 import { USE_CUSTOM_WINDOW_CONTROLS } from "./lib/platform";
+import { clearDraftsFromLastRun } from "@/modules/chat/lib/drafts";
 import { terminalDiagnosticsEnabled } from "@/modules/terminal/lib/terminalDiagnosticsEnabled";
 
 if (USE_CUSTOM_WINDOW_CONTROLS) {
   document.documentElement.dataset.chrome = "borderless";
 }
+
+// Clear the previous run before restored composers read storage. Reloads keep the current run's text.
+clearDraftsFromLastRun();
 
 // Render-instrumentation overlay, opt-in: `VITE_REACT_SCAN=true pnpm dev`.
 // Dev-only dynamic import so it never reaches the production bundle.

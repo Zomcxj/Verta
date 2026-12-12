@@ -77,6 +77,11 @@ Pi selection, confirmation, input, and editor prompts use the shared question ca
 Claude, OpenCode, and Pi can all switch their transcript tab to a terminal; the in-app process is released first and the resume command waits for the shell prompt. The launcher's session hover card and the transcript's question directory also close from a global pointer hit-test. Opening a transcript pre-attaches its terminal pane, and terminal-first session tabs expose the view toggle; every chat tab keeps the way back from its terminal. The chat pane follows the configured terminal font, and its folded machinery line, shell/subagent chips and composer model row use the larger sizes.
 The composer lists stashed drafts beside background tasks. Sending a stashed draft leaves the
 current composer text and attachments in place.
+CLI/panel switching and transcript density live in the tab context menu, not a pane header or CLI
+overlay. Session tabs omit the plain shell's rename and close-tab items. The composer has stash and
+copy icons, an effort slider mounted only while open, and a context ring with exact usage on hover.
+Drafts are cleared at the start of a new app run, before restored composers read them; reloading the
+same window preserves the text written during that run.
 
 - [docs/architecture.md](docs/architecture.md) - the two-process model, the command surface per
   module, PTY shell integration, the frontend layout and the module map, and the known gotchas.

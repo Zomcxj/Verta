@@ -1,4 +1,5 @@
 import type { ConversationBlock } from "@/lib/native";
+import { useEffect, useState } from "react";
 
 /**
  * How much of a turn's machinery is on screen.
@@ -41,6 +42,41 @@ export function saveDensity(density: Density): void {
 export function nextDensity(current: Density): Density {
   const index = ORDER.indexOf(current);
   return ORDER[(index + 1) % ORDER.length] ?? "collapsed";
+}
+
+/** Share changes across panes without a module-local store that HMR can duplicate. */
+const DENSITY_EVENT = "verta:chat-density";
+
+/** Store `density` and tell every pane. */
+export function setDensity(density: Density): void {
+  saveDensity(density);
+  try {
+    window.dispatchEvent(new Event(DENSITY_EVENT));
+  } catch {
+    // No window: the value is stored, and the next pane to mount reads it.
+  }
+}
+
+/** Follow the density while this pane is open; returns the unsubscribe. */
+export function onDensityChange(listener: () => void): () => void {
+  try {
+    window.addEventListener(DENSITY_EVENT, listener);
+    return () => window.removeEventListener(DENSITY_EVENT, listener);
+  } catch {
+    return () => {};
+  }
+}
+
+/** The next mode, announced: what the tab menu's one item does. */
+export function cycleDensity(): void {
+  setDensity(nextDensity(loadDensity()));
+}
+
+/** Subscribe the menu label as well as the transcript; opening a menu does not re-render its owner. */
+export function useDensity(): Density {
+  const [density, setDensityState] = useState(loadDensity);
+  useEffect(() => onDensityChange(() => setDensityState(loadDensity())), []);
+  return density;
 }
 
 /**

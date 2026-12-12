@@ -8,8 +8,14 @@ import type { AgentTool } from "@/modules/launcher/lib/types";
  * session id is only unique inside its own store.
  */
 export function draftKey(tool: AgentTool, sessionId: string): string {
-  return `chat-draft:${tool}:${sessionId}`;
+  return `${DRAFT_PREFIX}${tool}:${sessionId}`;
 }
+
+/** Every draft shares this prefix, which is what lets the app drop all of them on the way out. */
+const DRAFT_PREFIX = "chat-draft:";
+
+/** Marks this window as the same run across a reload; a new process has no such mark. */
+const RUN_KEY = "chat-draft-run";
 
 /**
  * The webview's storage, or `null` where there is none.
@@ -43,6 +49,49 @@ export function saveDraft(key: string, text: string): void {
     else store.setItem(key, text);
   } catch {
     // A full or disabled store loses the draft, not the pane.
+  }
+}
+
+/**
+ * Drop the drafts the *previous* run left behind, once per run.
+ *
+ * A draft is what is still in the box when a window ends, and the words in it are usually half a
+ * thought about a session that is over. Clearing on quit only covered the quit the guard saw:
+ * reported as "草稿怎么还没删" after the app was restarted the ordinary way (a dev rebuild replaces
+ * the process) and "介绍DBCSAN" was back in the box. Dropping them at the start of a run covers
+ * every way a run ends, and a reload of the same window is the same run - `sessionStorage` survives
+ * it - so a hot reload does not eat what the reader is typing.
+ */
+export function clearDraftsFromLastRun(): void {
+  let freshRun = true;
+  try {
+    freshRun = sessionStorage.getItem(RUN_KEY) === null;
+    sessionStorage.setItem(RUN_KEY, "1");
+  } catch {
+    // No session storage: every load has to be treated as a new run.
+  }
+  if (freshRun) clearAllDrafts();
+}
+
+/**
+ * Drop every draft this reader left behind.
+ *
+ * A draft is what is still in the box when the app closes, and the words in it are usually half a
+ * thought about a session that is now over. Reported as "退出后不保留草稿": what is restored on the
+ * next launch has to be what the reader writes then, not what they abandoned yesterday.
+ */
+export function clearAllDrafts(): void {
+  try {
+    const store = storage();
+    if (!store) return;
+    const keys: string[] = [];
+    for (let index = 0; index < store.length; index += 1) {
+      const key = store.key(index);
+      if (key?.startsWith(DRAFT_PREFIX)) keys.push(key);
+    }
+    for (const key of keys) store.removeItem(key);
+  } catch {
+    // A store that cannot be read has nothing to drop.
   }
 }
 

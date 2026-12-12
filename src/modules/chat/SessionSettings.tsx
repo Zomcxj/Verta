@@ -10,9 +10,10 @@ import {
   type PiState,
   native,
 } from "@/lib/native";
+import { cn } from "@/lib/utils";
 import { useT, type MessageKey } from "@/modules/i18n";
 import { usePreferencesStore } from "@/modules/settings/preferences";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Select,
   SelectContent,
@@ -22,10 +23,18 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { contextLabel } from "./lib/context";
+import { contextLabel, contextPercent } from "./lib/context";
 import { readContextUsage, writeContextUsage } from "./lib/settingsCache";
 
-const PI_EFFORT_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+/**
+ * The levels the effort bar offers.
+ *
+ * Asked for as "不要off low 就四档": the ladder pi accepts is longer (off, minimal, low, medium,
+ * high, xhigh, max), and four stops is what the reader wants to move between. A session that is
+ * already sitting on one of the dropped levels keeps it as a stop of its own - the bar has to show
+ * the truth about the session it belongs to, and a level that cannot be shown reads as the wrong one.
+ */
+const PI_EFFORT_LEVELS = ["medium", "high", "xhigh", "max"] as const;
 
 type Props = {
   /** Which backend supplies and updates the session settings. */
@@ -127,6 +136,38 @@ function ModelPicker({ model, provider, models, disabled, onPick, label }: {
 
 const effortTriggerClass = "h-6 w-20 gap-1 rounded-md border-0 bg-transparent px-1 font-mono text-[12px] text-muted-foreground hover:bg-accent/60";
 
+/**
+ * One tint per level, cool to hot.
+ *
+ * Asked for as "不同等级色彩不同": the level is an axis, so its position has to be readable from
+ * the bar itself. The palette runs from grey (off) through blue and green to amber and salmon, and
+ * the top level is not in it - that one is drawn as a shifting gradient.
+ */
+const EFFORT_TINTS = [
+  "#6B7280",
+  "#4D9ABF",
+  "#38BDF8",
+  "#34D399",
+  "#F1BE58",
+  "#F0916A",
+  "#F0637A",
+] as const;
+
+function effortTint(index: number): string {
+  return EFFORT_TINTS[Math.min(Math.max(index, 0), EFFORT_TINTS.length - 1)] ?? "#6B7280";
+}
+
+/**
+ * The effort level: a word until it is opened, then a bar to drag.
+ *
+ * Asked for as "effort改成点击后有一个拖动条 不要常驻减少渲染": the axis is worth showing while it is
+ * being set, and worth nothing the rest of the time - a bar in the control strip redraws its fill on
+ * every re-render of a pane that re-renders on every streamed token. So the trigger is the level
+ * itself, and the track is mounted only while the panel is open.
+ *
+ * Nothing is sent until the pointer is released: claude restarts its process to change effort,
+ * which ends the turn it was running, so a drag across five levels must not fire five of those.
+ */
 function EffortPicker({ value, levels, disabled, hint, onPick }: {
   value: string;
   levels: readonly string[];
@@ -135,19 +176,143 @@ function EffortPicker({ value, levels, disabled, hint, onPick }: {
   onPick: (level: string) => void;
 }) {
   const t = useT();
+  const [open, setOpen] = useState(false);
+  const [dragging, setDragging] = useState<number | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  // A level the list does not offer still has to be visible: it is where the session actually is.
+  const stops = value !== "" && !levels.includes(value) ? [value, ...levels] : levels;
+  const last = Math.max(0, stops.length - 1);
+  const committed = Math.max(0, stops.indexOf(value));
+  const shown = dragging ?? committed;
+  const atTop = last > 0 && shown === last;
+  const fill = stops.length === 0 ? 0 : ((shown + 1) / stops.length) * 100;
+
+  // The panel is not a modal: a press anywhere else, or Escape, puts it away.
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: PointerEvent) => {
+      if (rootRef.current?.contains(event.target as Node)) return;
+      setOpen(false);
+      setDragging(null);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setOpen(false);
+      setDragging(null);
+    };
+    document.addEventListener("pointerdown", onDown, true);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown, true);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  /** Which level the pointer is over, as an index. */
+  const levelAt = (clientX: number): number => {
+    const rect = trackRef.current?.getBoundingClientRect();
+    if (rect === undefined || rect.width === 0 || stops.length < 2) return 0;
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    return Math.round(ratio * last);
+  };
+
+  const pick = (index: number) => {
+    const next = stops[index];
+    setOpen(false);
+    setDragging(null);
+    if (next !== undefined && next !== value) onPick(next);
+  };
+
   return (
-    <Select value={value} disabled={disabled || levels.length === 0} onValueChange={onPick}>
-      <SelectTrigger className={effortTriggerClass} aria-label={t("chat.effort")} title={hint}>
-        <SelectValue placeholder={t("chat.effort")}>{value ? value.toLowerCase() : undefined}</SelectValue>
-      </SelectTrigger>
-      <SelectContent side="top" align="start">
-        {levels.map((level) => (
-          <SelectItem key={level} value={level} className="text-xs">
-            {level.toLowerCase()}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
+    <div ref={rootRef} className="relative flex h-6 shrink-0 items-center">
+      <button
+        type="button"
+        disabled={disabled || stops.length === 0}
+        aria-label={t("chat.effort")}
+        aria-expanded={open}
+        title={hint ?? t("chat.effort")}
+        onClick={() => {
+          setDragging(null);
+          setOpen((current) => !current);
+        }}
+        // Centred, and as wide as "medium" whatever it currently says: the strip is a row of
+        // controls beside a model name that must not shift every time the level changes
+        // ("effort居中显示 以medium宽度占位").
+        className="inline-flex h-6 w-14 shrink-0 items-center justify-center rounded-md border-0 bg-transparent px-1 text-center font-mono text-[12px] text-muted-foreground hover:bg-accent/60 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {stops[shown]?.toLowerCase() ?? t("chat.effort")}
+      </button>
+      {open ? (
+        <div className="absolute bottom-full left-0 z-30 mb-1 rounded-md border border-border bg-popover p-2 shadow-lg">
+          <div
+            ref={trackRef}
+            role="slider"
+            tabIndex={0}
+            aria-label={t("chat.effort")}
+            aria-valuemin={0}
+            aria-valuemax={last}
+            aria-valuenow={shown}
+            aria-valuetext={stops[shown]?.toLowerCase()}
+            onPointerDown={(event) => {
+              event.preventDefault();
+              event.currentTarget.focus();
+              event.currentTarget.setPointerCapture(event.pointerId);
+              setDragging(levelAt(event.clientX));
+            }}
+            onPointerMove={(event) => {
+              if (dragging === null) return;
+              setDragging(levelAt(event.clientX));
+            }}
+            onPointerUp={(event) => {
+              if (dragging === null) return;
+              pick(levelAt(event.clientX));
+            }}
+            onPointerCancel={() => setDragging(null)}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
+                event.preventDefault();
+                pick(Math.max(0, committed - 1));
+              } else if (event.key === "ArrowRight" || event.key === "ArrowUp") {
+                event.preventDefault();
+                pick(Math.min(last, committed + 1));
+              } else if (event.key === "Home") {
+                event.preventDefault();
+                pick(0);
+              } else if (event.key === "End") {
+                event.preventDefault();
+                pick(last);
+              }
+            }}
+            className="relative h-5 w-48 cursor-pointer touch-none rounded-full outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+          >
+            <span className="absolute inset-x-0 top-1/2 h-1.5 -translate-y-1/2 rounded-full bg-foreground/10" />
+            <span
+              className={cn(
+                "absolute top-1/2 left-0 h-1.5 -translate-y-1/2 rounded-full transition-[width,background-color] duration-150",
+                atTop && "verta-effort-max",
+              )}
+              style={{
+                width: `${fill}%`,
+                backgroundColor: atTop ? undefined : effortTint(shown),
+              }}
+            />
+            <span
+              className="absolute top-1/2 size-2 -translate-x-1/2 -translate-y-1/2 rounded-full ring-2 ring-background transition-[left,background-color,box-shadow] duration-150"
+              style={{
+                left: `${fill}%`,
+                backgroundColor: effortTint(shown),
+                boxShadow: atTop ? "0 0 6px rgba(240,145,106,0.85)" : undefined,
+              }}
+            />
+          </div>
+          <div className="mt-1 flex justify-between font-mono text-[10px] text-muted-foreground">
+            <span>{stops[0]?.toLowerCase()}</span>
+            <span>{stops[last]?.toLowerCase()}</span>
+          </div>
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -656,16 +821,56 @@ function ContextUsageChip({
   return usage === null ? null : <ContextUsageLabel usage={usage} />;
 }
 
+/**
+ * How full the window is, as a ring.
+ *
+ * Asked for as "上下文改成圆环 鼠标放上去显示具体的占用": the number was the widest thing in a row of
+ * small controls, and it is read at a glance only for "how close to the limit" - which is a length
+ * of arc, not a figure. The figure is one hover away, in the ring's title.
+ */
 function ContextUsageLabel({ usage }: { usage: ContextUsage }) {
-  const t = useT();
   const label = contextLabel(usage);
+  const percent = contextPercent(usage) ?? 0;
+  const radius = 5.5;
+  const circumference = 2 * Math.PI * radius;
+  const arc = (Math.min(100, percent) / 100) * circumference;
+  // Three bands, not a gradient: near the limit is the one thing the ring has to shout.
+  const tone =
+    percent >= 80
+      ? "text-destructive"
+      : percent >= 50
+        ? "text-amber-400"
+        : "text-muted-foreground";
   return (
     <span
       data-chat-context={label}
-      title={t("chat.contextHint")}
-      className="shrink-0 font-mono text-[12px] text-muted-foreground"
+      data-chat-context-percent={percent}
+      title={label}
+      aria-label={label}
+      role="img"
+      className={cn("grid size-4 shrink-0 place-items-center", tone)}
     >
-      {label}
+      <svg viewBox="0 0 14 14" className="size-4 -rotate-90" aria-hidden="true">
+        <circle
+          cx="7"
+          cy="7"
+          r={radius}
+          fill="none"
+          stroke="currentColor"
+          strokeOpacity="0.18"
+          strokeWidth="1.6"
+        />
+        <circle
+          cx="7"
+          cy="7"
+          r={radius}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeDasharray={`${arc} ${circumference}`}
+        />
+      </svg>
     </span>
   );
 }

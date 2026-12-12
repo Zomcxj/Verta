@@ -20,7 +20,6 @@ import {
 } from "react";
 import { Spinner } from "@/components/ui/spinner";
 import { BlockView, MachinerySummary } from "./BlockView";
-import { ChatViewToggle } from "./components/ChatViewToggle";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
 import { QuestionRail } from "./QuestionRail";
@@ -29,7 +28,7 @@ import { SessionSettings } from "./SessionSettings";
 import { applyClaudeLine, applyEvent, applyPiRecord, emptyLive, type LiveState, readChatEvent } from "./lib/live";
 import { useChatActivityStore } from "./lib/activity";
 import { panelKey, useChatPanelSession, useChatPanelStore } from "./lib/panelStore";
-import { loadDensity, nextDensity, questionText, saveDensity, transcriptItems, userQuestions, type Density } from "./lib/density";
+import { questionText, transcriptItems, useDensity, userQuestions } from "./lib/density";
 import { optimisticUser } from "./lib/optimistic";
 import { mergeOlder, readRecentHistory, shouldStickToBottom } from "./lib/paging";
 import { resolveActiveQuestionLine } from "./lib/questionRail";
@@ -74,8 +73,6 @@ type Props = {
   tab: ChatTab;
   /** False when another tab is on screen; the pane stays mounted so its place survives. */
   visible: boolean;
-  /** Switch this tab between its transcript and its terminal. */
-  onToggleView: () => void;
   /** True while a reply streams; the terminal view must not be opened over it. */
   streaming: boolean;
   /**
@@ -114,7 +111,6 @@ type Props = {
 export function ChatPane({
   tab,
   visible,
-  onToggleView,
   onStreamingChange,
   onStoreMoved,
 }: Props) {
@@ -142,7 +138,8 @@ export function ChatPane({
   /** A stop the reader asked for. The transcript has no such marker, so this screen owns it. */
   const [stopped, setStopped] = useState(false);
   /** Whether thoughts and tool calls are one grey line, gone, or opened. */
-  const [density, setDensity] = useState<Density>(loadDensity);
+  // The tab menu and transcript follow the same persisted density and change event.
+  const density = useDensity();
   /**
    * The machinery runs the reader opened by hand, by key.
    *
@@ -1405,28 +1402,10 @@ export function ChatPane({
 
   return (
     <div
-      className="flex h-full min-h-0 flex-col"
+      // The shared terminal canvas sits outside this container, so a transparent pane leaks TUI pixels.
+      className="flex h-full min-h-0 flex-col bg-background"
       style={{ fontFamily: terminalFont.fontFamily, "--font-mono": terminalFont.fontFamily } as CSSProperties}
     >
-      <div className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-1.5 text-xs text-muted-foreground">
-        <span className="min-w-0 flex-1 truncate">{tab.title}</span>
-        <button
-          type="button"
-          data-chat-density={density}
-          title={t("chat.densityHint")}
-          onClick={() => {
-            const next = nextDensity(density);
-            setDensity(next);
-            saveDensity(next);
-          }}
-          className="inline-flex h-[18px] shrink-0 items-center justify-center rounded border border-border/60 px-1.5 py-0 leading-none text-[10px] hover:bg-accent/40"
-        >
-          {t(`chat.density.${density}`)}
-        </button>
-        <div className="-mr-1">
-          <ChatViewToggle view={tab.view ?? "chat"} onToggle={onToggleView} />
-        </div>
-      </div>
       <div className="relative min-h-0 flex-1">
         <div
           ref={scrollRef}
