@@ -1,14 +1,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 
 use super::stats::SessionStats;
 use super::types::{AgentSession, AgentSessionsPayload};
-use crate::modules::proc::capture::{self, Captured, Limits};
-use crate::modules::proc::hide_console;
 
 pub(crate) const TOOL: &str = "opencode";
 
@@ -171,20 +168,7 @@ fn has_tokens_columns(conn: &Connection, table: &str) -> bool {
 }
 
 pub(crate) fn session_table(path: &Path) -> Result<String, String> {
-    let conn = open_read_only(path)?;
-    for candidate in TABLE_ORDER {
-        let found: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                [candidate],
-                |row| row.get(0),
-            )
-            .map_err(|e| format!("读取 opencode 数据库结构失败：{e}"))?;
-        if found > 0 {
-            return Ok((*candidate).to_string());
-        }
-    }
-    Err("opencode 数据库里既没有 session_v2 也没有 session 表".to_string())
+    session_table_on(&open_read_only(path)?)
 }
 
 /// Every usage event in this store, oldest first.
@@ -500,7 +484,7 @@ fn read_legacy_messages(
     }
 }
 
-/// A WAL database can only be opened read-only when its `-shm` sidecar stays/// A WAL database can only be opened read-only when its `-shm` sidecar stays
+/// A WAL database can only be opened read-only when its `-shm` sidecar stays
 /// writable, so a failure here is a real error to show, never an empty list.
 pub(super) fn open_read_only(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| {
@@ -514,105 +498,220 @@ pub(super) fn open_read_only(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-const CLI: &str = "opencode";
-const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
-const DELETE_LIMITS: Limits = Limits {
-    stdout: 8 * 1024,
-    stderr: 8 * 1024,
-    stop_on_stdout_cap: false,
-};
-
-pub(crate) fn delete_arguments(id: &str) -> Vec<&str> {
-    vec!["session", "delete", id]
-}
-
-/// The CLI is an npm shim: `opencode.cmd` next to a `.exe` under `node_modules`.
-/// `CreateProcess` does not run a `.cmd`, so Windows goes through the shell that
-/// resolves shims. Every argument is a validated session id, so there is nothing
-/// for that shell to reparse; on a machine where the CLI is a real executable
-/// the same line still works.
-fn delete_command(directory: &Path, id: &str) -> Command {
-    #[cfg(windows)]
-    let mut command = {
-        let mut command = Command::new("cmd");
-        command.arg("/C").arg(CLI);
-        command
-    };
-    #[cfg(not(windows))]
-    let mut command = Command::new(CLI);
-    command.args(delete_arguments(id));
-    capture_ready(command, directory)
-}
-
-/// `capture::run` refuses a command whose pipes are not in place, and it fails at
-/// spawn time with "no stdout pipe" rather than anything actionable.
-fn capture_ready(mut command: Command, directory: &Path) -> Command {
-    command
-        .current_dir(directory)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    hide_console(&mut command);
-    command
-}
-
-/// Deletes through opencode's own command so it also removes the session's child
-/// sessions and the rows it owns; the 5.6 GB WAL database is never written here.
+/// How long a delete waits for opencode to release the database before giving up.
 ///
-/// The command has to run inside the session's directory (that is how it resolves
-/// the session), but that directory may be gone: the project was deleted, the
-/// session row stayed. Launching there fails at spawn time with the system's
-/// "The directory name is invalid" (Windows error 267), and the session could
-/// then never be deleted at all. So: use the recorded directory when it still
-/// exists, otherwise any directory we know is there. The id is all the command
-/// needs to find the session.
+/// opencode runs in WAL mode, which takes concurrent writers from several processes by design: a
+/// session deleted while the agent is alive is normal usage. A genuinely locked database is waited
+/// out here; expiring reports the failure with the store untouched, rather than presuming that a
+/// delete while opencode runs is impossible.
+const DELETE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The columns a table can name a session in.
+///
+/// Which tables hold a session's rows is read from the store rather than listed here: this schema
+/// grows (a real one carries `session_part`, `todo`, `session_share`, `instruction_state`, `job`,
+/// `blob_ref_v2` ...), and a table added later would otherwise be left holding rows for a session
+/// that no longer exists. `child_session_id` is a second id column on `job`; `aggregate_id` is how
+/// the event log (`event`, `event_sequence`) names the thing it belongs to, which for a session's
+/// events is the session id itself (measured: 797 of 802 rows on this machine).
+const SESSION_COLUMNS: &[&str] = &["session_id", "child_session_id", "aggregate_id"];
+
+/// Deletes a session from opencode's own database, in one transaction.
+///
+/// This used to run `opencode session delete`, and the CLI was the only way the row ever went: on a
+/// machine whose only opencode is the desktop app there is no `opencode` on `PATH`, so `cmd /C
+/// opencode ...` failed at the shell and the session could not be deleted at all. The delete is
+/// therefore done here, the way the WSL side already does it (`wsl::DELETE_PY`) and the way the
+/// store's own schema is written: the session, every session below it (`parent_id` nests), and the
+/// rows that name any of them, all in one transaction so either the whole session goes or nothing
+/// does. A surviving session that forked from this one keeps its row and stops naming a session
+/// that is gone.
+///
+/// The id is bound as a query parameter everywhere, never interpolated into a statement;
+/// `validate_session_id` has already refused anything that is not a plain id.
 pub(crate) fn delete_at(db: &Path, id: &str) -> Result<(), String> {
-    let directory = session_directory(db, id)?;
-    let recorded = Path::new(&directory);
-    let workdir = if recorded.is_dir() {
-        recorded.to_path_buf()
-    } else {
-        std::env::temp_dir()
-    };
-    let mut command = delete_command(&workdir, id);
-    let captured = capture::run(&mut command, DELETE_TIMEOUT, DELETE_LIMITS)
-        .map_err(|e| format!("无法执行 opencode session delete：{e}"))?;
-    if captured.timed_out {
-        return Err("删除超时：opencode 在 30 秒内没有返回".to_string());
+    if !db.is_file() {
+        return Err(format!(
+            "找不到 opencode 数据库 {}：会话 {id} 无法删除",
+            db.display()
+        ));
     }
-    if captured.exit_code != Some(0) {
-        return Err(cli_failure(&captured));
+    let conn = Connection::open(db).map_err(|e| {
+        format!(
+            "无法打开 opencode 数据库 {}：{e}。若 opencode 正在写入，请稍后重试。",
+            db.display()
+        )
+    })?;
+    conn.busy_timeout(DELETE_BUSY_TIMEOUT)
+        .map_err(|e| format!("设置 opencode 数据库超时失败：{e}"))?;
+    let table = session_table_on(&conn)?;
+    let exists: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE id = ?1"),
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("读取 opencode 会话失败：{e}"))?;
+    if exists == 0 {
+        return Err(format!("opencode 里找不到会话 {id}"));
+    }
+
+    let tables = table_names(&conn)?;
+    let doomed = doomed_sessions(&conn, &table, id)?;
+    let transaction = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("无法开始 opencode 删除事务：{e}"))?;
+    let result = delete_rows(&transaction, &tables, &doomed);
+    match result {
+        Ok(()) => {
+            transaction
+                .commit()
+                .map_err(|e| format!("提交 opencode 删除事务失败：{e}"))?;
+            // Only after the commit: a rolled-back transaction must leave the store exactly as it
+            // was, files included.
+            delete_storage_files(db, &doomed);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = transaction.rollback();
+            Err(error)
+        }
+    }
+}
+
+/// Every table in the store, so a table this build does not know about is still cleaned.
+fn table_names(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut statement = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .map_err(|e| format!("读取 opencode 数据库结构失败：{e}"))?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("读取 opencode 数据库结构失败：{e}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("读取 opencode 数据库结构失败：{e}"))
+}
+
+/// The columns of one table, read from the store rather than assumed.
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, String> {
+    let mut statement = conn
+        .prepare("SELECT name FROM pragma_table_info(?1)")
+        .map_err(|e| format!("读取 opencode 表结构失败：{e}"))?;
+    let rows = statement
+        .query_map([table], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("读取 opencode 表结构失败：{e}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("读取 opencode 表结构失败：{e}"))
+}
+
+/// The session and every session below it: `parent_id` is how opencode records a child session, and
+/// it nests, so this walks down rather than one level.
+fn doomed_sessions(conn: &Connection, table: &str, id: &str) -> Result<Vec<String>, String> {
+    let mut doomed = vec![id.to_string()];
+    let mut frontier = vec![id.to_string()];
+    while !frontier.is_empty() {
+        let marks = vec!["?"; frontier.len()].join(",");
+        let mut statement = conn
+            .prepare(&format!(
+                "SELECT id FROM {table} WHERE parent_id IN ({marks})"
+            ))
+            .map_err(|e| format!("读取 opencode 子会话失败：{e}"))?;
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(frontier.iter()), |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|e| format!("读取 opencode 子会话失败：{e}"))?;
+        let mut children = Vec::new();
+        for row in rows {
+            let child = row.map_err(|e| format!("读取 opencode 子会话失败：{e}"))?;
+            if !doomed.contains(&child) {
+                children.push(child);
+            }
+        }
+        doomed.extend(children.iter().cloned());
+        frontier = children;
+    }
+    Ok(doomed)
+}
+
+/// Removes the rows naming any doomed session, then the session rows themselves.
+///
+/// Order matters only for readability: every statement runs in the caller's transaction, and the
+/// child tables go before the session tables.
+fn delete_rows(transaction: &rusqlite::Transaction<'_>, tables: &[String], doomed: &[String]) -> Result<(), String> {
+    let marks = vec!["?"; doomed.len()].join(",");
+    for table in tables {
+        let columns = table_columns(transaction, table)?;
+        for column in SESSION_COLUMNS {
+            if columns.iter().any(|name| name == column) {
+                transaction
+                    .execute(
+                        &format!("DELETE FROM {table} WHERE {column} IN ({marks})"),
+                        rusqlite::params_from_iter(doomed.iter()),
+                    )
+                    .map_err(|e| format!("删除 opencode 会话失败（{table}.{column}）：{e}"))?;
+            }
+        }
+        // A pointer is not ownership: a surviving session that forked from this one keeps its row,
+        // it just stops naming a session that is gone. This column lives on the session table
+        // itself, so it is cleared there too.
+        if columns.iter().any(|name| name == "fork_session_id") {
+            transaction
+                .execute(
+                    &format!("UPDATE {table} SET fork_session_id = NULL WHERE fork_session_id IN ({marks})"),
+                    rusqlite::params_from_iter(doomed.iter()),
+                )
+                .map_err(|e| format!("清除 opencode 分支指针失败（{table}）：{e}"))?;
+        }
+    }
+    let table = session_table_on(transaction)?;
+    for session in doomed {
+        transaction
+            .execute(&format!("DELETE FROM {table} WHERE id = ?1"), [session])
+            .map_err(|e| format!("删除 opencode 会话失败（{table}）：{e}"))?;
     }
     Ok(())
 }
 
-/// Measured: an unknown id exits 1 and prints `Session not found: <id>`, so the
-/// exit code is enough to call it a failure and the text explains it.
-fn cli_failure(captured: &Captured) -> String {
-    let text = if captured.stderr.is_empty() {
-        &captured.stdout
-    } else {
-        &captured.stderr
+/// The per-session files opencode keeps beside its database, under `~/.local/share/opencode/storage`.
+///
+/// None of these hold the session itself any more once its rows are gone, but they are files named
+/// after the id, and the CLI delete left them behind (measured: `session_diff`, `agent-usage-reminder`
+/// and `directory-readme` all still had a file for a session that was deleted). They are removed
+/// after the transaction commits; a file that is missing is not an error.
+fn delete_storage_files(db: &Path, doomed: &[String]) {
+    let Some(root) = db.parent().map(|parent| parent.join("storage")) else {
+        return;
     };
-    let text = String::from_utf8_lossy(text).trim().to_string();
-    if text.is_empty() {
-        format!("opencode session delete 退出码 {:?}", captured.exit_code)
-    } else {
-        text
+    for dir in ["session_diff", "agent-usage-reminder", "directory-readme"] {
+        for id in doomed {
+            let path = root.join(dir).join(format!("{id}.json"));
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => log::warn!(
+                    "could not remove opencode session file {}: {error}",
+                    path.display()
+                ),
+            }
+        }
     }
 }
 
-/// The command resolves a session against the directory it runs in, so that
-/// directory is read from the database rather than accepted from the caller.
-pub(crate) fn session_directory(path: &Path, id: &str) -> Result<String, String> {
-    let table = session_table(path)?;
-    let conn = open_read_only(path)?;
-    conn.query_row(
-        &format!("SELECT directory FROM {table} WHERE id = ?1"),
-        [id],
-        |row| row.get::<_, String>(0),
-    )
-    .map_err(|_| format!("opencode 里找不到会话 {id}"))
+/// The session table, asked of an already-open connection.
+fn session_table_on(conn: &Connection) -> Result<String, String> {
+    for candidate in TABLE_ORDER {
+        let found: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [candidate],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("读取 opencode 数据库结构失败：{e}"))?;
+        if found > 0 {
+            return Ok((*candidate).to_string());
+        }
+    }
+    Err("opencode 数据库里既没有 session_v2 也没有 session 表".to_string())
 }
 
 pub(crate) fn exists_at(path: &Path, id: &str) -> Result<bool, String> {
@@ -1205,63 +1304,9 @@ mod tests {
     }
 
     #[test]
-    fn builds_the_delete_arguments_it_documents() {
-        assert_eq!(delete_arguments("ses_1"), vec!["session", "delete", "ses_1"]);
-    }
-
-    /// A session stays listed after its project directory was deleted (the reported "The
-    /// directory name is invalid"): deletion must not get stuck because of it: if the
-    /// directory is unusable, run the command from the temp directory instead. This uses
-    /// a directory that certainly does not exist as the recorded one.
-    #[test]
-    fn deleting_a_session_whose_directory_is_gone_still_runs() {
-        let (dir, db) = temp_db(TABLE_ORDER[0]);
-        insert(
-            &db,
-            TABLE_ORDER[0],
-            "ses_gone",
-            None,
-            Some("DSH Desktop"),
-            "D:/no/such/project",
-            1,
-        );
-        // The command itself fails (opencode is not installed here), but the reason must
-        // not be "directory does not exist": reaching execution is enough to satisfy the
-        // invariant.
-        let error = delete_at(&db, "ses_gone").expect_err("no CLI in the test env");
-        assert!(
-            !error.contains("目录名称无效")
-                && !error.contains("The directory name is invalid"),
-            "still launched in the deleted directory: {error}"
-        );
-        drop(dir);
-    }
-
-    #[test]
-    fn resolves_the_program_the_platform_needs() {
-        let command = delete_command(Path::new("F:/x"), "ses_1");
-        let args: Vec<String> = command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().to_string())
-            .collect();
-        #[cfg(windows)]
-        {
-            // The installed CLI is `opencode.cmd`, which CreateProcess will not run.
-            assert_eq!(command.get_program().to_string_lossy(), "cmd");
-            assert_eq!(args, ["/C", "opencode", "session", "delete", "ses_1"]);
-        }
-        #[cfg(not(windows))]
-        {
-            assert_eq!(command.get_program().to_string_lossy(), "opencode");
-            assert_eq!(args, ["session", "delete", "ses_1"]);
-        }
-        assert_eq!(command.get_current_dir(), Some(Path::new("F:/x")));
-    }
-
-    #[test]
     fn a_missing_row_is_a_clear_error() {
         let (_dir, path) = temp_db("session_v2");
-        let error = session_directory(&path, "ses_nope").expect_err("should fail");
+        let error = delete_at(&path, "ses_nope").expect_err("should fail");
         assert!(error.contains("ses_nope"), "unexpected error: {error}");
     }
 
@@ -1269,54 +1314,232 @@ mod tests {
     fn reads_the_directory_and_the_presence_of_a_row() {
         let (_dir, path) = temp_db("session_v2");
         insert(&path, "session_v2", "ses_1", None, Some("t"), "F:/x", 1);
-        assert_eq!(session_directory(&path, "ses_1").expect("dir"), "F:/x");
         assert!(exists_at(&path, "ses_1").expect("exists"));
         assert!(!exists_at(&path, "ses_2").expect("exists"));
     }
 
     #[test]
-    fn a_failed_run_reports_what_the_cli_said() {
-        let captured = Captured {
-            stdout: b"Session not found: ses_x\n".to_vec(),
-            ..Default::default()
-        };
-        assert_eq!(cli_failure(&captured), "Session not found: ses_x");
-    }
-
-    #[test]
-    fn the_command_is_ready_for_the_capture_helper() {
-        // Locks the contract `capture::run` documents: without the pipes it fails
-        // at spawn time with "no stdout pipe", which is how the first real delete
-        // attempt ended.
-        #[cfg(windows)]
-        let command = {
-            let mut command = Command::new("cmd");
-            command.args(["/C", "echo", "hi"]);
-            command
-        };
-        #[cfg(not(windows))]
-        let mut command = {
-            let mut command = Command::new("sh");
-            command.args(["-c", "echo hi"]);
-            command
-        };
+    fn a_missing_database_cannot_be_deleted_from() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let mut command = capture_ready(command, dir.path());
-        let captured =
-            capture::run(&mut command, Duration::from_secs(10), DELETE_LIMITS).expect("run");
-        assert_eq!(captured.exit_code, Some(0));
-        assert!(
-            String::from_utf8_lossy(&captured.stdout).contains("hi"),
-            "stdout was not captured"
-        );
+        let error = delete_at(&dir.path().join("nope.db"), "ses_1").expect_err("no store");
+        assert!(error.contains("nope.db"), "unexpected error: {error}");
     }
 
+    /// The store a delete has to clean: the session tables, the rows that hang off a session, a
+    /// forking pointer, and a storage directory named after the id.
+    fn delete_fixture() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("opencode.db");
+        let conn = Connection::open(&path).expect("open");
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                fork_session_id TEXT,
+                directory TEXT NOT NULL,
+                time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                directory TEXT NOT NULL,
+                time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL
+            );
+            CREATE TABLE session_part (
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL
+            );
+            CREATE TABLE todo (
+                session_id TEXT NOT NULL,
+                content TEXT NOT NULL
+            );
+            CREATE TABLE event_sequence (
+                aggregate_id TEXT PRIMARY KEY,
+                seq INTEGER NOT NULL
+            );
+            CREATE TABLE job (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                child_session_id TEXT
+            );",
+        )
+        .expect("schema");
+        (dir, path)
+    }
+
+    fn seed_session(path: &Path, id: &str, parent: Option<&str>) {
+        let conn = Connection::open(path).expect("open");
+        conn.execute(
+            "INSERT INTO session_v2 (id, parent_id, directory, time_updated) VALUES (?1, ?2, 'F:/x', 1)",
+            rusqlite::params![id, parent],
+        )
+        .expect("insert session");
+        for (table, sql) in [
+            ("message", "INSERT INTO message (id, session_id) VALUES (?1, ?2)"),
+            ("part", "INSERT INTO part (id, message_id, session_id) VALUES (?1, 'm', ?2)"),
+            ("session_message", "INSERT INTO session_message (id, session_id) VALUES (?1, ?2)"),
+            ("session_part", "INSERT INTO session_part (message_id, session_id, ordinal) VALUES ('m', ?2, 0)"),
+            ("todo", "INSERT INTO todo (session_id, content) VALUES (?2, 'do it')"),
+            ("event_sequence", "INSERT INTO event_sequence (aggregate_id, seq) VALUES (?2, 1)"),
+            ("job", "INSERT INTO job (id, session_id) VALUES (?1, ?2)"),
+        ] {
+            conn.execute(sql, rusqlite::params![format!("{id}-{table}"), id])
+                .expect(table);
+        }
+    }
+
+    fn count(path: &Path, table: &str, column: &str, id: &str) -> i64 {
+        Connection::open(path)
+            .expect("open")
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?1"),
+                [id],
+                |row| row.get(0),
+            )
+            .expect("count")
+    }
+
+    /// The reported failure: a machine with only the opencode desktop app has no `opencode` on
+    /// `PATH`, so the delete used to die in `cmd /C opencode session delete` and the session could
+    /// not be removed at all. The row is now removed from the database directly, and every table
+    /// that names the session goes with it.
     #[test]
-    fn an_empty_failure_output_falls_back_to_the_exit_code() {
-        let captured = Captured {
-            exit_code: Some(2),
-            ..Default::default()
-        };
-        assert!(cli_failure(&captured).contains('2'), "{}", cli_failure(&captured));
+    fn deletes_the_session_and_every_row_that_names_it() {
+        let (dir, path) = delete_fixture();
+        seed_session(&path, "ses_1", None);
+        seed_session(&path, "ses_keep", None);
+
+        delete_at(&path, "ses_1").expect("delete");
+        assert!(!exists_at(&path, "ses_1").expect("exists"));
+        for (table, column) in [
+            ("message", "session_id"),
+            ("part", "session_id"),
+            ("session_message", "session_id"),
+            ("session_part", "session_id"),
+            ("todo", "session_id"),
+            ("event_sequence", "aggregate_id"),
+            ("job", "session_id"),
+        ] {
+            assert_eq!(count(&path, table, column, "ses_1"), 0, "{table} kept a row");
+        }
+        // The other session and its rows are untouched.
+        assert!(exists_at(&path, "ses_keep").expect("exists"));
+        assert_eq!(count(&path, "message", "session_id", "ses_keep"), 1);
+        drop(dir);
+    }
+
+    /// `parent_id` nests, so a child of a child goes too. A session that forked from the deleted
+    /// one keeps its row and stops naming a session that is gone.
+    #[test]
+    fn deletes_child_sessions_and_clears_fork_pointers() {
+        let (dir, path) = delete_fixture();
+        seed_session(&path, "ses_1", None);
+        seed_session(&path, "ses_child", Some("ses_1"));
+        seed_session(&path, "ses_grandchild", Some("ses_child"));
+        seed_session(&path, "ses_forker", None);
+        Connection::open(&path)
+            .expect("open")
+            .execute(
+                "UPDATE session_v2 SET fork_session_id = 'ses_1' WHERE id = 'ses_forker'",
+                [],
+            )
+            .expect("fork");
+
+        delete_at(&path, "ses_1").expect("delete");
+        for id in ["ses_1", "ses_child", "ses_grandchild"] {
+            assert!(!exists_at(&path, id).expect("exists"), "{id} stayed");
+            assert_eq!(count(&path, "message", "session_id", id), 0, "{id} rows stayed");
+        }
+        let fork: Option<String> = Connection::open(&path)
+            .expect("open")
+            .query_row(
+                "SELECT fork_session_id FROM session_v2 WHERE id = 'ses_forker'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("forker row");
+        assert!(fork.is_none(), "fork pointer still names a deleted session");
+        assert!(exists_at(&path, "ses_forker").expect("exists"));
+        drop(dir);
+    }
+
+    /// A `job` names a session in two columns; both are cleaned.
+    #[test]
+    fn deletes_jobs_that_name_the_session_as_their_child() {
+        let (dir, path) = delete_fixture();
+        seed_session(&path, "ses_1", None);
+        Connection::open(&path)
+            .expect("open")
+            .execute(
+                "INSERT INTO job (id, session_id, child_session_id) VALUES ('j', 'ses_parent', 'ses_1')",
+                [],
+            )
+            .expect("job");
+        delete_at(&path, "ses_1").expect("delete");
+        assert_eq!(count(&path, "job", "child_session_id", "ses_1"), 0);
+        drop(dir);
+    }
+
+    /// The files opencode keeps beside the database are named after the session id; the delete
+    /// removes them too, and a missing one is not an error.
+    #[test]
+    fn removes_the_per_session_storage_files() {
+        let (dir, path) = delete_fixture();
+        seed_session(&path, "ses_1", None);
+        let storage = dir.path().join("storage");
+        let mut files = Vec::new();
+        for folder in ["session_diff", "agent-usage-reminder", "directory-readme"] {
+            let folder = storage.join(folder);
+            std::fs::create_dir_all(&folder).expect("storage dir");
+            let file = folder.join("ses_1.json");
+            std::fs::write(&file, b"{}").expect("write");
+            files.push(file);
+        }
+        let kept = storage.join("session_diff").join("ses_keep.json");
+        std::fs::write(&kept, b"{}").expect("write");
+
+        delete_at(&path, "ses_1").expect("delete");
+        for file in files {
+            assert!(!file.exists(), "{} stayed", file.display());
+        }
+        assert!(kept.exists(), "another session's file was removed");
+        // Deleting the same id again says the row is gone rather than tripping over the files.
+        assert!(delete_at(&path, "ses_1").is_err());
+        drop(dir);
+    }
+
+    /// A database that was rolled back leaves the store exactly as it was.
+    #[test]
+    fn a_failed_delete_leaves_the_store_untouched() {
+        let (dir, path) = delete_fixture();
+        seed_session(&path, "ses_1", None);
+        // A trigger that aborts the delete part way through: the transaction must roll back, so
+        // the rows removed before it failed are still there.
+        Connection::open(&path)
+            .expect("open")
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE DELETE ON todo
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("trigger");
+        let error = delete_at(&path, "ses_1").expect_err("the trigger must fail the delete");
+        assert!(error.contains("refused"), "unexpected error: {error}");
+        assert!(exists_at(&path, "ses_1").expect("exists"));
+        assert_eq!(count(&path, "message", "session_id", "ses_1"), 1);
+        drop(dir);
     }
 }

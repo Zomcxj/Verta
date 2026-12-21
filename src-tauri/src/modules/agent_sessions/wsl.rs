@@ -202,13 +202,14 @@ pub(crate) fn list(distro: &str) -> Result<AgentSessionsPayload, String> {
 
 /// The delete, run by the distro's own python3.
 ///
-/// The row is removed through opencode's own store, the way the local delete goes through
-/// `opencode session delete`: the CLI also removes the session's child sessions and the rows that
-/// hang off it, which a bare `DELETE FROM session` would leave behind as orphans. Running the CLI is
-/// not an option here for the reason `resumeCommand` documents: `opencode` inside a distro is very
-/// often the Windows executable (WSL interop), which resolves `$HOME` from its own filesystem and
-/// therefore deletes from this machine's store instead of the distro's. The python below edits the
-/// distro's database in place, in one transaction, so either the whole session goes or nothing does.
+/// The row is removed through opencode's own store, the same way the local delete edits the database
+/// directly: a bare `DELETE FROM session` would leave the child sessions and the rows that hang off
+/// it behind as orphans, so the session, every session below it and every row naming any of them go
+/// in one transaction. Running the CLI is not an option here for the reason `resumeCommand`
+/// documents: `opencode` inside a distro is very often the Windows executable (WSL interop), which
+/// resolves `$HOME` from its own filesystem and therefore deletes from this machine's store instead
+/// of the distro's. The python below edits the distro's database in place, in one transaction, so
+/// either the whole session goes or nothing does.
 ///
 /// The id arrives as `sys.argv[1]` and is bound as a query parameter, never interpolated into a
 /// statement; `validate_session_id` has already refused anything that is not a plain id.
