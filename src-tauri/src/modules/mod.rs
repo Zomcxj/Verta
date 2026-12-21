@@ -29,6 +29,7 @@ pub mod projects;
 pub mod runtime;
 pub mod screenshot;
 pub mod shell;
+pub mod single_instance;
 pub mod taskbar;
 pub mod tls;
 pub mod tray;

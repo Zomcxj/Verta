@@ -9,6 +9,7 @@ import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   consumeLaunchFiles,
+  consumeLaunchHandoff,
   didLaunchWithDir,
   getLaunchDir,
 } from "@/lib/launchDir";
@@ -1475,6 +1476,46 @@ export default function App() {
     );
     if (!alreadyOpen) newTab(dir);
   }, [booted, newTab]);
+
+  // A second launch of the app (the shortcut, "Open in Verta" on a folder, clicking the
+  // icon again) does not start a second Verta: it hands its launch target to this one and
+  // exits. This is where that target is opened, the same way a cold launch opens one.
+  const openLaunchHandoff = useCallback(async () => {
+    const handoff = await consumeLaunchHandoff();
+    openLaunchFiles(handoff.files);
+    if (!handoff.dir) return;
+    // Authorized before the tab opens, the same trade a cold launch makes in the backend: a
+    // folder handed in from outside is the user saying "work here", and the file tree reads it
+    // through the authorized-root check.
+    await native.workspaceAuthorize(handoff.dir).catch(() => null);
+    const alreadyOpen = tabsRef.current.some(
+      (tab) => tab.kind === "terminal" && tab.cwd === handoff.dir,
+    );
+    if (!alreadyOpen) newTab(handoff.dir);
+  }, [openLaunchFiles, newTab]);
+
+  useEffect(() => {
+    if (!booted) return;
+    // A handoff that landed before the page was listening is only in the backend's queue, so
+    // drain once at boot as well as on every event.
+    void openLaunchHandoff();
+  }, [booted, openLaunchHandoff]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    (async () => {
+      const off = await listen("verta:launch-handoff", () => {
+        void openLaunchHandoff();
+      });
+      if (disposed) off();
+      else unlisten = off;
+    })();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [openLaunchHandoff]);
 
   const handleExplorerPathRenamed = useCallback(
     (from: string, to: string) => {

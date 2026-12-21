@@ -372,6 +372,24 @@ pub fn run() {
 
     modules::runtime::install();
 
+    // One Verta per machine: a second launch (the shortcut, "Open in Verta" on a folder, clicking the
+    // icon while the app sits in the tray) hands its launch target to the running instance and stops
+    // here, before a second window, tray or control server exists.
+    let launched_at = std::time::SystemTime::now();
+    let context = tauri::generate_context!();
+    let identifier = context.config().identifier.clone();
+    if !modules::single_instance::acquire(&identifier) {
+        let launch = parse_launch_target();
+        modules::single_instance::hand_off(&modules::single_instance::Handoff {
+            dir: launch.dir,
+            files: launch.files,
+        });
+        return;
+    }
+    // This launch holds the mutex, so no other instance is running: a handoff older than this start
+    // was written for a process that exited before reading it, and must not be opened now.
+    modules::single_instance::clear_stale_handoffs(launched_at);
+
     let launch = parse_launch_target();
     let cli_dir = launch.dir.clone();
     workspace::init_launch_cwd(cli_dir.as_deref());
@@ -430,6 +448,15 @@ pub fn run() {
             modules::window_presentation::macos::install(_app.handle());
             if let Err(error) = control::start(_app.handle().clone(), control_for_setup.clone()) {
                 log::warn!("could not start Verta control server: {error}");
+            }
+            // A later launch leaves what it was asked to open in the cache directory; this is what
+            // picks it up and brings the window back. Kept alive by app state: dropping it stops
+            // watching.
+            match modules::single_instance::start_handoff_watcher(_app.handle().clone()) {
+                Ok(watcher) => {
+                    _app.manage(watcher);
+                }
+                Err(error) => log::warn!("launch handoff watcher not started: {error}"),
             }
             // Kept alive by app state; dropping it stops watching. A failure is
             // not fatal: Refresh still works, so warn and keep going.
@@ -643,6 +670,7 @@ pub fn run() {
             control::control_respond,
             get_launch_dir,
             get_launch_files,
+            modules::single_instance::take_launch_handoff,
             open_settings_window,
             open_usage_window,
             agent_sessions::agent_sessions_running,
@@ -681,7 +709,7 @@ pub fn run() {
             #[cfg(feature = "bench")]
             modules::bench::bench_exit,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|app, event| {
             match event {
