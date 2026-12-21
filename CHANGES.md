@@ -13,6 +13,14 @@ fine as plain text. **The newest day is `open` by default**; when a new day star
 swap in the new date, and drop the `open` from the day before.
 
 <details open>
+<summary><strong>2026-12-21</strong></summary>
+
+**Three reported faults: a warning for an agent that is not installed, a second window, and an undeletable session**
+
+- `src-tauri/src/modules/agent_sessions/codex.rs`: every start of a machine without codex greeted the session list with "找不到 codex 的会话数据库（~/.codex/state_*.sqlite）". The list reader answered with an error when `~/.codex` or its `state_*.sqlite` was missing, while every other tool's reader (`claude`, `pi`, `opencode`, `zcode`, `dsh`) answers an empty list: an agent that was never installed has nothing to show, and the panel joins each source's failure into one warning over the list. It now answers empty, and a store that is there but cannot be opened is still reported.
+</details>
+
+<details>
 <summary><strong>2026-12-12</strong></summary>
 
 **The agent marks are the products' own, and the usage window follows the interface scale**

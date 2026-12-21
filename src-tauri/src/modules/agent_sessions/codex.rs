@@ -81,8 +81,23 @@ fn sessions_root() -> Option<PathBuf> {
 }
 
 pub(crate) fn list() -> Result<AgentSessionsPayload, String> {
-    let db = default_db_path().ok_or("找不到 codex 的会话数据库（~/.codex/state_*.sqlite）")?;
-    list_at(&db, codex_home().as_deref())
+    list_with(codex_home())
+}
+
+/// The list for one codex home.
+///
+/// A machine that never installed codex has no `~/.codex` and no `state_*.sqlite`, and that is a
+/// tool with nothing to show rather than a failure of the panel - the same decision `claude::list_at`
+/// and `pi::list_at` record. This used to be an error, and every start of such a machine showed
+/// "找不到 codex 的会话数据库（~/.codex/state_*.sqlite）" over the session list.
+fn list_with(home: Option<PathBuf>) -> Result<AgentSessionsPayload, String> {
+    let Some(home) = home else {
+        return Ok(AgentSessionsPayload::default());
+    };
+    let Some(db) = newest_store(&home, "state_") else {
+        return Ok(AgentSessionsPayload::default());
+    };
+    list_at(&db, Some(&home))
 }
 
 /// The live threads, newest first, joined with the turn history when codex has built one.
@@ -505,6 +520,24 @@ mod tests {
             .expect("missing store")
             .sessions
             .is_empty());
+        drop(home);
+    }
+
+    /// A machine without codex has no store at all, and that must read as "nothing to show" rather
+    /// than as an error over the session list: the panel joins every source's failure into one
+    /// warning, so a machine that never installed codex was greeted with "找不到 codex 的会话数据库".
+    #[test]
+    fn a_machine_without_codex_lists_nothing_instead_of_failing() {
+        let home = temp_home();
+        let missing = list_with(Some(home.path().join("nope"))).expect("no home is not an error");
+        assert!(missing.sessions.is_empty());
+        assert!(missing.warnings.is_empty());
+        // The directory is there, codex has simply never written a store into it yet.
+        let empty = list_with(Some(home.path().to_path_buf())).expect("no store is not an error");
+        assert!(empty.sessions.is_empty());
+        assert!(empty.warnings.is_empty());
+        // No home directory to look in at all (a machine with no profile): the same answer.
+        assert!(list_with(None).expect("no profile is not an error").sessions.is_empty());
         drop(home);
     }
 
