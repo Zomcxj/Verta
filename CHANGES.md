@@ -13,6 +13,26 @@ fine as plain text. **The newest day is `open` by default**; when a new day star
 swap in the new date, and drop the `open` from the day before.
 
 <details open>
+<summary><strong>2026-12-12</strong></summary>
+
+**The agent marks are the products' own, and the usage window follows the interface scale**
+
+- `src/assets/agents/pi.png` (new), `public/agents/pi.png` (deleted), `src/modules/launcher/lib/agentIcon.tsx`, `agentIcon.test.ts`: Pi's tile is the three-colour mark its product ships, traced from the same paths as pi.dev/logo-auto.svg, rather than a shape drawn here that only resembles it. Codex's flower had no colour of its own to copy and a tinted one read as a different product beside the shipped marks, so it is drawn in the theme's ink now (white on the dark window, near-black on the light one); the usage chart keeps its green series colour, which a legend can name and white cannot.
+- `src/assets/agents/*.png` (moved from `public/agents/`), `src/modules/launcher/lib/agentIcon.tsx`: the marks are imported through Vite instead of read from `public/`. A replaced tile used to keep drawing the old one in a window that was already open, because the URL never changed and the webview was right to reuse the picture; an import gives the asset a URL of its own, and the component hot-replaces with it.
+- `src/usage/UsageApp.tsx`, `src/usage/main.tsx`, `src/usage/usageZoom.wiring.test.ts` (new): the usage window is a webview of its own and the preference store starts empty in each one, so nothing hydrated it there and the scale it read was always the default while every number, label and agent mark stayed at 1x. It hydrates the store now, applies the scale with the same hook the panel window uses, and wraps its contents in `zoom-content`. The height is the viewport divided by that scale: CSS zoom grows the box as well as what is inside it, so at 125% a full-height page drew a quarter taller than the window and the last row of every table sat under the frame. Moving the slider while this window is open takes effect without a reopen, because `writePref` already pushes changes to every window.
+</details>
+
+<details>
+<summary><strong>2026-12-11</strong></summary>
+
+**zcode, codex and dsh join the session list, and every tool deletes in its own store**
+
+- `src-tauri/src/modules/agent_sessions/codex.rs` (new), `zcode.rs`, `dsh.rs`, `workbuddy.rs`, `delete.rs`, `usage.rs`, `mod.rs`: the session list reads every agent that keeps a store this app can open. zcode is `~/.zcode/cli/db/db.sqlite` (`session` rows with `time_deleted is null`, turns from `message`, tokens from the `model_usage` ledger where it covers the session and from the messages where it does not, since the ledger starts 2026-10-04 and the messages 2026-09-16; the two agree exactly where they overlap). codex is `~/.codex/state_<n>.sqlite` `threads` (the newest schema generation, not a pinned name), turns from `thread_history_<n>.sqlite`, with the `\?\` prefix stripped from `cwd`, and usage from one event per `token_usage_record` in the rollout keyed by `response_id` (`input_tokens` contains the cached part and `total_tokens` leaves reasoning out, so the two classes are moved apart explicitly). dsh is one directory per session under `~/.dsh/sessions/<project>/<id>`, read from its zstd log. workbuddy stays out of the list (its usage is read), but its sessions can be deleted from the manage view: the delete stamps `sessions.deleted_at` and removes the project transcript page so they cannot come back. zcode's delete stamps the tombstone on the row and on every subagent filed under it, and dsh's removes the session's directory, proved to sit inside the store. codex's delete goes through `codex delete <id>`.
+- `src/modules/launcher/lib/resumeCommand.ts`, `tools.ts`, `types.ts`, `selection.ts`, `sessionActivity.ts`, `src/modules/i18n/messages.ts`, `src/app/App.tsx`, `src/usage/UsageApp.tsx`: codex gets `codex resume <id>` (measured against 0.177.1: a UUID is taken as an id and the command filters by cwd, so the terminal's own working directory is all it needs). zcode and dsh have no interactive resume to build - zcode's agent is a bundled runtime the Electron app speaks to over stdio, and dsh's `--session-id` belongs to its one-shot `headless` profile - so those rows are refused and the click says so (`launcher.resumeUnavailable`, zh + en) rather than printing a command that starts something else. codex starts itself for a new session; zcode and dsh open a plain shell in the folder. The active-window table and the deletion summary name every tool, and the usage window's tool order gains codex.
+- `src-tauri/src/modules/agent_sessions/dsh.rs`, `mod.rs`: a dsh session is named by its own `session/title` rather than the first user message cut to fit. The title is written several times as a session settles and its `source.kind` says who wrote it: `fallback` is the first message cut to fit (for a subagent, its task brief, so four siblings started with the same words), `provider` and `user` are names something chose. The probe that prints what each reader sees against this machine's real stores is kept as an `#[ignore]`d test, so the claims these readers make about a store's shape can be re-checked after an upgrade.
+</details>
+
+<details>
 <summary><strong>2026-11-30</strong></summary>
 
 **A session inside WSL can be deleted**
@@ -3279,4 +3299,3 @@ This round is scan-driven across nine shapes: bare JSX text, string literals and
 - `.gitattributes`: keeps the working tree LF for the frontend lint gate on Windows.
 - `scripts/dev/**`: new screenshot and probe scripts for acceptance (not part of packaging).
 </details>
-
