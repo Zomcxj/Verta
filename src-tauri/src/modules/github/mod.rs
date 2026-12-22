@@ -14,7 +14,7 @@ pub mod commands;
 pub(crate) mod gh;
 mod issues;
 mod permission;
-mod releases;
+pub(crate) mod releases;
 mod repo_admin;
 mod repos;
 pub mod types;

@@ -13,6 +13,14 @@ fine as plain text. **The newest day is `open` by default**; when a new day star
 swap in the new date, and drop the `open` from the day before.
 
 <details open>
+<summary><strong>2026-12-22</strong></summary>
+
+**The update downloads its own installer through a mirror**
+
+- `src-tauri/src/modules/app_update.rs`, `src-tauri/src/modules/github/mod.rs`, `src-tauri/src/modules/github/releases.rs` (exposed to this module), `src-tauri/src/lib.rs`, `src/modules/updater/useUpdater.ts`, `UpdaterDialog.tsx`, `downloadDir.ts` (new), `formatSize.ts` (new), `index.ts`, `src/settings/sections/AboutSection.tsx`, `src/modules/i18n/messages.ts`, `docs/platform-and-bundle.md`, `docs/architecture.md`: "check for updates" answered with a link to the release page, which is a dead end on a machine where github.com and its download hosts are slow or blocked. The check now also reads the release's asset list, and the dialog's button fetches the installer itself into the Downloads folder through the public GitHub mirrors (`gh-proxy.com`, then `ghfast.top`, then GitHub itself; `ghproxy.link` is not in the list because it answers with a redirect that stalls here) and hands the finished file to Windows' own prompt. Progress is reported over `verta://update-download` and drawn in the dialog and on the About page; a failed mirror falls through to the next, the finished file is checked against the size GitHub's API reports so a mirror's error page never replaces a good installer, and the installer is never started by this process directly - a consent prompt Windows does not raise for an already-lowered process. `app_update_run` starts a declined prompt again and refuses any path that is not that release's own `-setup.exe`.
+</details>
+
+<details>
 <summary><strong>2026-12-21</strong></summary>
 
 **Three reported faults: a warning for an agent that is not installed, a second window, and an undeletable session**

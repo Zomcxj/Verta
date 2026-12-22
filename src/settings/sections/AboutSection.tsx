@@ -1,6 +1,7 @@
 import { Button } from "@/components/ui/button";
+import { Progress } from "@/components/ui/progress";
 import { useT } from "@/modules/i18n";
-import { useUpdater } from "@/modules/updater";
+import { formatSize, useUpdater } from "@/modules/updater";
 import { GithubIcon, Globe02Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { getName, getVersion } from "@tauri-apps/api/app";
@@ -30,9 +31,13 @@ export function AboutSection() {
   const [version, setVersion] = useState("");
   const [name, setName] = useState("Verta");
   const [build, setBuild] = useState("");
-  const { status, check, install } = useUpdater({ autoCheck: false });
+  const { status, check, install, run, reveal } = useUpdater({
+    autoCheck: false,
+  });
   const checking = status.kind === "checking";
   const available = status.kind === "available";
+  const downloading = status.kind === "downloading";
+  const ready = status.kind === "ready";
   const checkLabel =
     status.kind === "uptodate"
       ? t("settings.about.update.upToDate")
@@ -42,13 +47,24 @@ export function AboutSection() {
           ? t("settings.about.update.failed")
           : checking
             ? t("settings.about.update.checking")
-            : available
-              ? t("settings.about.update.install", { version: status.version })
-              : t("settings.about.update.check");
+            : downloading
+              ? t("updater.downloading", { version: status.version })
+              : ready
+                ? t("updater.readyTitle", { version: status.version })
+                : available
+                  ? t("settings.about.update.install", { version: status.version })
+                  : t("settings.about.update.check");
   const onUpdateClick = () => {
     if (available) void install();
-    else void check({ manual: true });
+    else if (!downloading && !ready) void check({ manual: true });
   };
+  const percent =
+    status.kind === "downloading" && status.progress.total > 0
+      ? Math.min(
+          100,
+          Math.round((status.progress.written / status.progress.total) * 100),
+        )
+      : 0;
 
   useEffect(() => {
     void getVersion().then(setVersion);
@@ -170,6 +186,48 @@ export function AboutSection() {
           <p className="font-mono text-[10.5px] break-all text-destructive/80">
             {t(status.message)}
           </p>
+        )}
+        {status.kind === "downloading" && (
+          <div className="flex flex-col gap-1 pt-1">
+            <Progress
+              value={status.progress.total > 0 ? percent : undefined}
+              aria-label={t("updater.downloading", { version: status.version })}
+            />
+            <p className="text-[11px] text-muted-foreground">
+              {status.progress.total > 0
+                ? t("updater.downloadingSize", {
+                    done: formatSize(status.progress.written),
+                    total: formatSize(status.progress.total),
+                  })
+                : t("updater.downloadingUnknown")}
+            </p>
+          </div>
+        )}
+        {status.kind === "ready" && (
+          <div className="flex flex-col gap-1.5 pt-1">
+            <p className="text-[11px] text-muted-foreground">
+              {status.installer.launched
+                ? t("updater.readyRunning")
+                : t("updater.readyManual")}
+            </p>
+            <p className="font-mono text-[10.5px] break-all text-muted-foreground">
+              {status.installer.path}
+            </p>
+            <div className="flex gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void reveal()}
+              >
+                {t("updater.openFolder")}
+              </Button>
+              {status.installer.launched ? null : (
+                <Button size="sm" onClick={() => void run()}>
+                  {t("updater.runInstaller")}
+                </Button>
+              )}
+            </div>
+          </div>
         )}
         {status.kind === "uptodate" && (
           <p className="text-[11px] text-muted-foreground">

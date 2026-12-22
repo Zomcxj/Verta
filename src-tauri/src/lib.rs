@@ -681,6 +681,8 @@ pub fn run() {
             agent_versions::agent_versions_upgrade,
             agent_versions::agent_versions_upgrade_many,
             app_update::app_update_check,
+            app_update::app_update_download,
+            app_update::app_update_run,
             history::history_suggest,
             history::history_commands,
             history::history_record,
