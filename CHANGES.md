@@ -13,6 +13,14 @@ fine as plain text. **The newest day is `open` by default**; when a new day star
 swap in the new date, and drop the `open` from the day before.
 
 <details open>
+<summary><strong>2026-12-23</strong></summary>
+
+**Updates check themselves every few hours, show the release notes, and install silently in place**
+
+- `src-tauri/src/modules/app_update.rs`, `src-tauri/src/lib.rs`, `src-tauri/installer-hooks.nsh`, `src/modules/updater/useUpdater.ts`, `UpdateActions.tsx` (new), `UpdaterDialog.tsx`, `index.ts`, `src/settings/sections/AboutSection.tsx`, `src/modules/settings/store.ts`, `updateCheckHours.test.ts` (new), `src/modules/i18n/messages.ts`, `docs/platform-and-bundle.md`, `docs/architecture.md`: the check ran once per launch and answered with a link; now it runs at startup and then every `updateCheckHours` (1, 2, 3, 6, 12 or 24, six by default, picked in Settings → About) and a newer release opens a dialog carrying its notes (`body` out of `releases/latest`). The download button fetches the installer through the mirrors as before, and a second click - "Install now" - runs it with NSIS's `/S /D=<the directory this build runs from>`, then quits the app so the files can be replaced; `NSIS_HOOK_POSTINSTALL` starts the new build again when the install was silent. The command still refuses anything that is not that release's own `-setup.exe`.
+</details>
+
+<details>
 <summary><strong>2026-12-22</strong></summary>
 
 **The update downloads its own installer through a mirror**

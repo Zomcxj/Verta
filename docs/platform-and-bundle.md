@@ -53,26 +53,31 @@ where you think it is" are different claims.
   builds there (the `#[cfg(target_os)]` arms are kept, and `cargo check` covers them), which is what
   a later port would start from - but the installer is the only artifact this release produces.
   - **Windows**: NSIS installer in `currentUser` mode (no admin required), WebView2 via `downloadBootstrapper`. Installing a missing WebView2 runtime requires internet access; there is no bundled offline runtime. Packaged and offline-install validation remains in the release-readiness gates.
-- Auto-updater: **no silent self-replace, and no signing key.** `bundle.createUpdaterArtifacts` is
+- Auto-updater: **no signing key, and no silent replacement of a running build.** `bundle.createUpdaterArtifacts` is
   false, `plugins.updater` is gone from `tauri.conf.json`, and the `tauri-plugin-updater` /
   `tauri-plugin-process` dependencies and their capabilities are removed: an unsigned in-place
-  replacement of the running program is a worse trade than one download link. The About page's
-  "check for updates" is a **check**, and taking the update is a **download** -
+  replacement of the running program is a worse trade than a signed one, so what this ships is a
+  **check**, a **download** and a **silent install of the release's own installer** -
   `app_update_check` in `src-tauri/src/modules/app_update.rs` reads `releases/latest` for
-  `Zomcxj/Verta` and answers the version, whether it is newer, and the release's page, and
-  `app_update_download` fetches the release's `-setup.exe` into the Downloads folder and hands it to
-  Windows' own prompt (`app_update_run` starts it again when the prompt was declined, and refuses
-  anything that is not that release's installer). The download goes through public GitHub mirrors
-  (`MIRRORS` in the same file: `gh-proxy.com`, then `ghfast.top`, then GitHub itself) because the
-  release's own page and GitHub's download hosts are both slow or unreachable from this country; the
-  asset's size from GitHub's API is what the finished file is checked against, so a mirror's error
-  page served as 200 never replaces a good installer. The reads and the download happen in Rust
-  rather than in the webview because the window's CSP has no `api.github.com` in `connect-src`, so a
-  `fetch` from the page is refused before it leaves, and because the logged-in `gh` does not spend
-  GitHub's anonymous read quota (sixty an hour per address). A repository with no published release
-  answers so in words instead of reading as "up to date". Adding real self-update later means a
-  signing key of this project's own, `pubkey` and `endpoints` back in `tauri.conf.json`, and
-  `createUpdaterArtifacts` on again.
+  `Zomcxj/Verta` and answers the version, whether it is newer, the release's page and its notes
+  (`body`); `app_update_download` fetches the release's `-setup.exe` into the Downloads folder; and
+  `app_update_install` runs that file with NSIS's `/S` and `/D=<the directory this build runs from>`,
+  then quits, because an installer cannot replace a running executable. `NSIS_HOOK_POSTINSTALL` in
+  `installer-hooks.nsh` starts the new build again after a silent install (`IfSilent`, so the
+  interactive installer's finish page keeps its own Run box). `app_update_install` refuses anything
+  that is not that release's installer, so the webview cannot use it to run arbitrary programs. The
+  check runs on startup and then every `updateCheckHours` (a preference: 1, 2, 3, 6, 12 or 24 hours,
+  six by default), and a manual check is on the About page; a newer release opens the dialog with its
+  notes. The download goes through public GitHub mirrors (`MIRRORS` in the same file: `gh-proxy.com`,
+  then `ghfast.top`, then GitHub itself) because the release's own page and GitHub's download hosts
+  are both slow or unreachable from this country; the asset's size from GitHub's API is what the
+  finished file is checked against, so a mirror's error page served as 200 never replaces a good
+  installer. The reads and the download happen in Rust rather than in the webview because the
+  window's CSP has no `api.github.com` in `connect-src`, so a `fetch` from the page is refused before
+  it leaves, and because the logged-in `gh` does not spend GitHub's anonymous read quota (sixty an
+  hour per address). A repository with no published release answers so in words instead of reading as
+  "up to date". Adding tauri's own updater later means a signing key of this project's own, `pubkey`
+  and `endpoints` back in `tauri.conf.json`, and `createUpdaterArtifacts` on again.
 - `bundle.resources` includes the upstream Ghostty, Restty, ghostty-web, and xterm.js license notices under `licenses/terminal/`. Repository documentation and test-only reference WASM cores are not packaged; the frontend includes only the adapted SIMD and scalar cores.
 
 ## Worktrees

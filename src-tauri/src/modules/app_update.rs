@@ -79,6 +79,8 @@ pub struct UpdateCheck {
     pub has_update: bool,
     /// The release's own page, for the download. Empty when there is no release.
     pub release_url: String,
+    /// The release notes, as the dialog shows them. Empty when there is no release or no notes.
+    pub body: String,
 }
 
 /// Compares versions field by field, numerically, ignoring a leading `v`.
@@ -132,9 +134,11 @@ struct Release {
     version: String,
     url: String,
     assets: Vec<Asset>,
+    /// The release notes as written on GitHub (markdown). Empty when the release has none.
+    body: String,
 }
 
-/// Reads `tag_name`, `html_url` and the asset list out of GitHub's release JSON.
+/// Reads `tag_name`, `html_url`, the notes and the asset list out of GitHub's release JSON.
 ///
 /// Only the `tag_name` is required: a document without `html_url` is a release with no page to send
 /// anyone to, which still answers "there is a newer version" - the caller decides what to do with an
@@ -157,10 +161,16 @@ fn parse_release(body: &str) -> Option<Release> {
         .and_then(|value| value.as_array())
         .map(|assets| assets.iter().filter_map(parse_asset).collect())
         .unwrap_or_default();
+    let body = value
+        .get("body")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .to_string();
     Some(Release {
         version: tag.trim_start_matches('v').to_string(),
         url,
         assets,
+        body,
     })
 }
 
@@ -453,9 +463,6 @@ pub struct UpdateDownload {
     pub version: String,
     /// The first mirror that answered, named for a log line rather than a claim.
     pub mirror: String,
-    /// The file is on disk and Windows' own prompt is in front of the person, deciding whether to run
-    /// it - so the dialog shows no installer button that would only be refused.
-    pub launched: bool,
 }
 
 /// Fetches the installer of `version`'s release into `dir`, through the mirrors in order.
@@ -505,7 +512,6 @@ pub async fn app_update_download(
             Ok(()) => {
                 let path = covered.join(&name);
                 return Ok(UpdateDownload {
-                    launched: launch_installer(&path),
                     path: path.to_string_lossy().to_string(),
                     version: release.version,
                     mirror: mirror.trim_end_matches('/').to_string(),
@@ -523,14 +529,24 @@ pub async fn app_update_download(
     ))
 }
 
-/// Starts an installer that was already downloaded, `true` when Windows took it.
+/// Installs an installer that was already downloaded, silently, into the directory this app runs from.
 ///
 /// The path has to be **the** installer this command wrote: `<download dir>/<the release's asset
-/// name>`, as the check reads that name back from the release. A command that started any executable
-/// a page asked for would be a way to run a program from the webview, and the webview is where content
+/// name>`, as the check reads that name back from the release. A command that ran any executable a
+/// page asked for would be a way to run a program from the webview, and the webview is where content
 /// an agent produced ends up.
+///
+/// `/S` is NSIS's silent mode and `/D=` its install directory: the app's own directory, which is
+/// where the running build was installed, so the update lands in the same place. `/D=` has to be the
+/// last argument and unquoted (`raw_arg`), which is why this does not go through a shell. The app
+/// then quits, because the installer cannot replace a running executable; `NSIS_HOOK_POSTINSTALL`
+/// starts the new build again once the files are in place.
 #[tauri::command]
-pub async fn app_update_run(path: String, version: String) -> Result<bool, String> {
+pub async fn app_update_install(
+    app: AppHandle,
+    path: String,
+    version: String,
+) -> Result<(), String> {
     let release = latest_release()
         .await?
         .ok_or_else(|| "这个仓库还没有发布任何 Release".to_string())?;
@@ -550,34 +566,52 @@ pub async fn app_update_run(path: String, version: String) -> Result<bool, Strin
             path.to_string_lossy()
         ));
     }
-    Ok(launch_installer(&path))
+    let dir = install_dir()?;
+    spawn_silent_installer(&path, &dir)?;
+    // The reply goes out first: the window says it is installing, and only then does this process
+    // step out of the installer's way.
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        handle.exit(0);
+    });
+    Ok(())
 }
 
-/// Starts the downloaded installer, `true` when Windows took it.
-///
-/// Through the shell's own `start`, because that is the one route to the UAC prompt Windows does not
-/// hand to this process: a consent prompt has to be raised by a process at the same integrity level as
-/// the one asking for it, and the app runs lowered. A person who declines still has the file, which is
-/// why `false` is not an error here.
-fn launch_installer(path: &Path) -> bool {
+/// Where this app is installed: the directory the running executable sits in.
+fn install_dir() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|error| format!("找不到当前程序的位置：{error}"))?;
+    exe.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| format!("当前程序没有所在目录：{}", exe.display()))
+}
+
+/// Runs the installer with `/S` into `dir`, detached from this process.
+fn spawn_silent_installer(path: &Path, dir: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
+        let mut command = std::process::Command::new(path);
+        command
+            .arg("/S")
+            // `/D=` takes the rest of the command line verbatim, quotes included, so it is appended
+            // as raw text: a directory with a space in it would otherwise arrive quoted and be read
+            // as part of the path.
+            .raw_arg(format!("/D={}", dir.display()))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(CREATE_NO_WINDOW);
+        command
             .spawn()
-            .is_ok()
+            .map(|_| ())
+            .map_err(|error| format!("启动安装程序失败：{error}"))
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
-        false
+        let _ = (path, dir);
+        Err("自动安装只支持 Windows；请到 Release 页面下载安装包".to_string())
     }
 }
 
@@ -610,6 +644,7 @@ pub async fn app_update_check(app: tauri::AppHandle) -> Result<UpdateCheck, Stri
             current_version,
             has_update: false,
             release_url: String::new(),
+            body: String::new(),
         });
     };
     let has_update = is_newer(&current_version, &release.version);
@@ -618,6 +653,7 @@ pub async fn app_update_check(app: tauri::AppHandle) -> Result<UpdateCheck, Stri
         current_version,
         has_update,
         release_url: release.url,
+        body: release.body,
     })
 }
 
@@ -660,6 +696,7 @@ mod tests {
                 version: "1.0.1".to_string(),
                 url: "https://github.com/Zomcxj/Verta/releases/tag/v1.0.1".to_string(),
                 assets: Vec::new(),
+                body: "notes".to_string(),
             })
         );
     }
@@ -673,6 +710,7 @@ mod tests {
                 version: "2.0.0".to_string(),
                 url: String::new(),
                 assets: Vec::new(),
+                body: String::new(),
             })
         );
     }
@@ -705,6 +743,16 @@ mod tests {
         assert_eq!(installer.name, "Verta_1.0.2_x64-setup.exe");
         assert_eq!(installer.size, 7_504_195, "the size GitHub reports is kept");
         assert!(installer.url.ends_with("/Verta_1.0.2_x64-setup.exe"));
+    }
+
+    #[test]
+    fn a_release_carries_its_notes() {
+        let body = r#"{"tag_name":"v1.0.2","body":"Verta v1.0.2 — notes\n\n- one thing"}"#;
+        let release = parse_release(body).expect("parses");
+        assert_eq!(release.body, "Verta v1.0.2 — notes\n\n- one thing");
+        // A release without notes is a release, not a broken document.
+        let silent = parse_release(r#"{"tag_name":"v1.0.2"}"#).expect("parses");
+        assert!(silent.body.is_empty());
     }
 
     #[test]
@@ -778,9 +826,9 @@ mod live_probe {
     /// The real installer, fetched the way the dialog fetches it: the release's own asset list, the
     /// mirrors in order, the size check, and the file left in a temporary directory.
     ///
-    /// Nothing is run: `launch_installer` is the one step this does not take, so a test never opens
-    /// Windows' prompt. It writes seven megabytes, which is the price of the only test that says the
-    /// mirrors and the download loop actually work together.
+    /// Nothing is run: the silent installer is the one step this does not take, so a test never
+    /// touches an installation. It writes seven megabytes, which is the price of the only test that
+    /// says the mirrors and the download loop actually work together.
     #[test]
     #[ignore = "downloads the real installer; run with --ignored --nocapture"]
     fn the_installer_downloads_through_a_mirror() {

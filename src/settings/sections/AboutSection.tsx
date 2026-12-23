@@ -1,7 +1,19 @@
 import { Button } from "@/components/ui/button";
-import { Progress } from "@/components/ui/progress";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { useT } from "@/modules/i18n";
-import { formatSize, useUpdater } from "@/modules/updater";
+import { UpdateActions, useUpdater } from "@/modules/updater";
+import { usePreferencesStore } from "@/modules/settings/preferences";
+import {
+  setUpdateCheckHours,
+  UPDATE_CHECK_HOURS,
+  type UpdateCheckHours,
+} from "@/modules/settings/store";
 import { GithubIcon, Globe02Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { getName, getVersion } from "@tauri-apps/api/app";
@@ -9,6 +21,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { arch, platform } from "@tauri-apps/plugin-os";
 import { useEffect, useState } from "react";
 import { SectionHeader } from "../components/SectionHeader";
+import { SettingRow } from "../components/SettingRow";
 
 /**
  * Your repo URL and website. When empty, the "source / website" row and the "report an
@@ -31,40 +44,20 @@ export function AboutSection() {
   const [version, setVersion] = useState("");
   const [name, setName] = useState("Verta");
   const [build, setBuild] = useState("");
-  const { status, check, install, run, reveal } = useUpdater({
-    autoCheck: false,
-  });
+  const updater = useUpdater({ autoCheck: false });
+  const { status, check } = updater;
+  const updateCheckHours = usePreferencesStore((s) => s.updateCheckHours);
   const checking = status.kind === "checking";
-  const available = status.kind === "available";
-  const downloading = status.kind === "downloading";
-  const ready = status.kind === "ready";
+  const busy =
+    status.kind === "downloading" ||
+    status.kind === "ready" ||
+    status.kind === "installing";
   const checkLabel =
-    status.kind === "uptodate"
-      ? t("settings.about.update.upToDate")
-      : status.kind === "norelease"
-        ? t("settings.about.update.check")
-        : status.kind === "error"
-          ? t("settings.about.update.failed")
-          : checking
-            ? t("settings.about.update.checking")
-            : downloading
-              ? t("updater.downloading", { version: status.version })
-              : ready
-                ? t("updater.readyTitle", { version: status.version })
-                : available
-                  ? t("settings.about.update.install", { version: status.version })
-                  : t("settings.about.update.check");
-  const onUpdateClick = () => {
-    if (available) void install();
-    else if (!downloading && !ready) void check({ manual: true });
-  };
-  const percent =
-    status.kind === "downloading" && status.progress.total > 0
-      ? Math.min(
-          100,
-          Math.round((status.progress.written / status.progress.total) * 100),
-        )
-      : 0;
+    status.kind === "error"
+      ? t("settings.about.update.failed")
+      : checking
+        ? t("settings.about.update.checking")
+        : t("settings.about.update.check");
 
   useEffect(() => {
     void getVersion().then(setVersion);
@@ -152,12 +145,39 @@ export function AboutSection() {
         ) : null}
       </dl>
 
-      <div className="flex flex-col gap-1.5">
-        <div className="flex gap-2">
+      <div className="flex flex-col gap-3">
+        <SettingRow
+          title={t("settings.about.update.autoCheck")}
+          description={t("settings.about.update.autoCheckHint")}
+        >
+          <Select
+            value={String(updateCheckHours)}
+            onValueChange={(value) =>
+              void setUpdateCheckHours(Number(value) as UpdateCheckHours)
+            }
+          >
+            <SelectTrigger size="sm" className="h-8 w-32 text-[12px]">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {UPDATE_CHECK_HOURS.map((hours) => (
+                <SelectItem
+                  key={hours}
+                  value={String(hours)}
+                  className="text-[12px]"
+                >
+                  {t("settings.about.update.everyHours", { hours })}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </SettingRow>
+
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             size="sm"
-            onClick={onUpdateClick}
-            disabled={checking}
+            onClick={() => void check({ manual: true })}
+            disabled={checking || busy}
           >
             {checkLabel}
           </Button>
@@ -182,53 +202,9 @@ export function AboutSection() {
             </>
           ) : null}
         </div>
-        {status.kind === "error" && (
-          <p className="font-mono text-[10.5px] break-all text-destructive/80">
-            {t(status.message)}
-          </p>
-        )}
-        {status.kind === "downloading" && (
-          <div className="flex flex-col gap-1 pt-1">
-            <Progress
-              value={status.progress.total > 0 ? percent : undefined}
-              aria-label={t("updater.downloading", { version: status.version })}
-            />
-            <p className="text-[11px] text-muted-foreground">
-              {status.progress.total > 0
-                ? t("updater.downloadingSize", {
-                    done: formatSize(status.progress.written),
-                    total: formatSize(status.progress.total),
-                  })
-                : t("updater.downloadingUnknown")}
-            </p>
-          </div>
-        )}
-        {status.kind === "ready" && (
-          <div className="flex flex-col gap-1.5 pt-1">
-            <p className="text-[11px] text-muted-foreground">
-              {status.installer.launched
-                ? t("updater.readyRunning")
-                : t("updater.readyManual")}
-            </p>
-            <p className="font-mono text-[10.5px] break-all text-muted-foreground">
-              {status.installer.path}
-            </p>
-            <div className="flex gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => void reveal()}
-              >
-                {t("updater.openFolder")}
-              </Button>
-              {status.installer.launched ? null : (
-                <Button size="sm" onClick={() => void run()}>
-                  {t("updater.runInstaller")}
-                </Button>
-              )}
-            </div>
-          </div>
-        )}
+
+        <UpdateActions updater={updater} />
+
         {status.kind === "uptodate" && (
           <p className="text-[11px] text-muted-foreground">
             {t("settings.about.update.onVersion", { version: status.version })}
