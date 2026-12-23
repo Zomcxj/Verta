@@ -4,8 +4,8 @@
 //! The check answers the version and the page to open; taking the update is still a step a person
 //! takes, but it is now the app fetching the installer rather than a browser - the release's own page
 //! and GitHub's download hosts are both slow or unreachable from this country, so the download goes
-//! through a public mirror of GitHub's release files ([`MIRRORS`]) and lands in the download folder,
-//! from which Windows opens the installer.
+//! through a public mirror of GitHub's release files ([`MIRRORS`]) and lands in `updates` beside the
+//! executable, from which the silent install runs it.
 //!
 //! Nothing here replaces the running program by itself: `bundle.createUpdaterArtifacts` stays false
 //! and `plugins.updater` stays empty, so the tauri updater plugin is not part of this - it needs a
@@ -455,7 +455,7 @@ pub struct UpdateProgress {
     pub total: u64,
 }
 
-/// Where a download ended: the installer's path, or none when a running installer was found instead.
+/// Where a download ended: the installer's path, and which mirror it came from.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateDownload {
@@ -465,22 +465,19 @@ pub struct UpdateDownload {
     pub mirror: String,
 }
 
-/// Fetches the installer of `version`'s release into `dir`, through the mirrors in order.
+/// Fetches the installer of `version`'s release into the app's own `updates` folder, through the
+/// mirrors in order.
 #[tauri::command]
 pub async fn app_update_download(
     app: AppHandle,
     id: String,
     version: String,
-    dir: String,
 ) -> Result<UpdateDownload, String> {
     let id = id.trim().to_string();
     if id.is_empty() {
         return Err("下载标识是空的".to_string());
     }
-    let covered = PathBuf::from(dir.trim());
-    if !covered.is_dir() {
-        return Err(format!("保存目录不存在：{}", covered.display()));
-    }
+    let dir = updates_dir()?;
     let check = app_update_check(app.clone()).await?;
     let Some(latest) = check.latest_version.as_deref() else {
         return Err("这个仓库还没有发布任何 Release".to_string());
@@ -504,13 +501,13 @@ pub async fn app_update_download(
     let mut failures = Vec::new();
     for mirror in MIRRORS {
         match http
-            .download(&mirrored(mirror, &asset.url), &covered, &name, asset.size, &|written, total| {
+            .download(&mirrored(mirror, &asset.url), &dir, &name, asset.size, &|written, total| {
                 emit_progress(&app, &id, written, total)
             })
             .await
         {
             Ok(()) => {
-                let path = covered.join(&name);
+                let path = dir.join(&name);
                 return Ok(UpdateDownload {
                     path: path.to_string_lossy().to_string(),
                     version: release.version,
@@ -576,6 +573,19 @@ pub async fn app_update_install(
         handle.exit(0);
     });
     Ok(())
+}
+
+/// Where the downloaded installers go: `updates` inside the app's own directory, next to the
+/// executable (the same folder `notes` and `licenses` live in), created when it is missing.
+///
+/// Its own place rather than the user's Downloads folder: these files are the app's, they are only
+/// ever read back by `app_update_install`, and a seven-megabyte installer left in Downloads is one a
+/// person has to recognise and delete themselves. A replaced version's installer is overwritten by
+/// the next download, since the name carries the version.
+fn updates_dir() -> Result<PathBuf, String> {
+    let dir = install_dir()?.join("updates");
+    std::fs::create_dir_all(&dir).map_err(|error| format!("无法创建更新目录：{error}"))?;
+    Ok(dir)
 }
 
 /// Where this app is installed: the directory the running executable sits in.

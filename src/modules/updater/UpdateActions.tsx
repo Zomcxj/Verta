@@ -89,9 +89,6 @@ export function UpdateActions({
           <p className="text-[11px] text-muted-foreground">
             {t("updater.readyHint", { version: status.version })}
           </p>
-          <p className="font-mono text-[10.5px] break-all text-muted-foreground">
-            {status.installer.path}
-          </p>
           <div className="flex justify-end gap-2">
             <Button variant="ghost" size="sm" onClick={() => void reveal()}>
               {t("updater.openFolder")}

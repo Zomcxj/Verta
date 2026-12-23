@@ -4,13 +4,12 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { MessageKey } from "@/modules/i18n";
 import { usePreferencesStore } from "@/modules/settings/preferences";
-import { updaterDownloadDir } from "./downloadDir";
 
 /**
  * The update check, as the About page and the update dialog use it.
  *
  * `app_update_check` answers the newest release (version, page, notes); `app_update_download` fetches
- * its installer into the download folder; `app_update_install` runs that installer silently into the
+ * its installer into `updates` beside the executable; `app_update_install` runs it silently into the
  * directory this build runs from and then quits, and the installer starts the new build again.
  *
  * While `autoCheck` is on the hook checks on mount and then once per `updateCheckHours` (a preference,
@@ -175,11 +174,11 @@ export function useUpdater({
         });
       });
       setStatus({ kind: "downloading", version, progress: { written: 0, total: 0 } });
-      const dir = await updaterDownloadDir();
+      // The directory is Rust's (`updates` inside the app's own folder); the frontend only names the
+      // release, so there is no path for it to guess at.
       const installer = await invoke<UpdateInstaller>("app_update_download", {
         id,
         version,
-        dir,
       });
       setStatus({ kind: "ready", version, installer });
     } catch (err) {

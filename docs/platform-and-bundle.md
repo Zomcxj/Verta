@@ -60,7 +60,7 @@ where you think it is" are different claims.
   **check**, a **download** and a **silent install of the release's own installer** -
   `app_update_check` in `src-tauri/src/modules/app_update.rs` reads `releases/latest` for
   `Zomcxj/Verta` and answers the version, whether it is newer, the release's page and its notes
-  (`body`); `app_update_download` fetches the release's `-setup.exe` into the Downloads folder; and
+  (`body`); `app_update_download` fetches the release's `-setup.exe` into `updates` beside the executable; and
   `app_update_install` runs that file with NSIS's `/S` and `/D=<the directory this build runs from>`,
   then quits, because an installer cannot replace a running executable. `NSIS_HOOK_POSTINSTALL` in
   `installer-hooks.nsh` starts the new build again after a silent install (`IfSilent`, so the
