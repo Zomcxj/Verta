@@ -250,21 +250,24 @@ pub(crate) fn exists_at(db: &Path, id: &str) -> Result<bool, String> {
 ///
 /// Which tables hold a thread's rows is read from the store rather than listed here: the schema
 /// generation is in the file name (`state_5`, `state_6` ...) and it grows, so a table added later
-/// would otherwise be left holding rows for a thread that no longer exists.
-const THREAD_COLUMNS: &[&str] = &["thread_id", "child_thread_id", "parent_thread_id"];
+/// would otherwise be left holding rows for a thread that no longer exists. `session_id` is the
+/// same thing under codex's other name for it (`session_model_ids`, measured).
+const THREAD_COLUMNS: &[&str] = &["thread_id", "child_thread_id", "parent_thread_id", "session_id"];
 
 /// How long a delete waits for codex to release the database before giving up.
 const DELETE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Deletes a thread from codex's own stores: the row, every row that names it, the turn history and
-/// the rollout.
+/// Deletes a thread from codex's own stores: the row, every row that names it, the turn history,
+/// the turn metadata and the rollout.
 ///
 /// This used to run `codex delete <id>`. On a machine whose only codex is the desktop app there is
 /// no `codex` on `PATH`, so `cmd /C codex delete ...` failed at the shell and the session could not
 /// be deleted at all - the hole opencode had, and the reason opencode's delete now edits the store
-/// itself. This does the same: one transaction over the state database (so either the whole thread
-/// goes or nothing does), then the history database in its own transaction, then the rollout file.
-/// The id is bound as a query parameter everywhere, never interpolated into a statement.
+/// itself. This does the same, in the order the store is laid out: codex keeps one database per
+/// domain beside the state one (`goals_1`, `memories_1`, `queue_1`, `logs_2`, `thread_history_1`,
+/// `turn_metadata_1` ...), each in its own transaction, and the row that decides whether the delete
+/// worked - `threads` in `state_<n>.sqlite` - is written last. The id is bound as a query parameter
+/// everywhere, never interpolated into a statement.
 pub(crate) fn delete_at(db: &Path, id: &str) -> Result<(), String> {
     if !db.is_file() {
         return Err(format!(
@@ -288,6 +291,12 @@ pub(crate) fn delete_at(db: &Path, id: &str) -> Result<(), String> {
     if exists == 0 {
         return Err(format!("codex 里找不到会话 {id}"));
     }
+    // Read before the row goes: this is the only place that says where the rollout really is.
+    let rollout = rollout_path_of(&conn, id);
+
+    if let Some(home) = db.parent() {
+        sweep_siblings(home, db, id);
+    }
 
     let transaction = conn
         .unchecked_transaction()
@@ -297,28 +306,89 @@ pub(crate) fn delete_at(db: &Path, id: &str) -> Result<(), String> {
         .commit()
         .map_err(|e| format!("提交 codex 删除事务失败：{e}"))?;
     // Only after the commit: a rolled-back transaction must leave the store exactly as it was.
-    delete_history(db, id);
-    delete_rollouts(db.parent(), id);
+    delete_rollout(db.parent(), rollout.as_deref(), id);
     Ok(())
 }
 
-/// Every row in the state database that belongs to this thread.
+/// The rollout file the thread row records, when the store has that column and the row a value.
+fn rollout_path_of(conn: &Connection, id: &str) -> Option<PathBuf> {
+    if !table_columns(conn, "threads")
+        .ok()?
+        .iter()
+        .any(|name| name == "rollout_path")
+    {
+        return None;
+    }
+    let path: Option<String> = conn
+        .query_row(
+            "select rollout_path from threads where id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .ok()?;
+    path.map(|value| PathBuf::from(value.trim_start_matches(r"\\?\")))
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+/// Every other database in codex's home, cleaned in its own transaction.
+///
+/// One that cannot be cleaned is reported and the delete still stands: the thread row is what the
+/// caller re-reads, and it is gone either way.
+fn sweep_siblings(home: &Path, skip: &Path, id: &str) {
+    let Ok(entries) = std::fs::read_dir(home) else {
+        return;
+    };
+    let skip = std::fs::canonicalize(skip).unwrap_or_else(|_| skip.to_path_buf());
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("sqlite") {
+            continue;
+        }
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if canonical == skip {
+            continue;
+        }
+        if let Err(error) = delete_in(&path, id) {
+            log::warn!("could not clean codex store {}: {error}", path.display());
+        }
+    }
+}
+
+/// Deletes every row one database holds for this thread, in one transaction.
+fn delete_in(path: &Path, id: &str) -> Result<(), String> {
+    let conn = Connection::open(path).map_err(|e| e.to_string())?;
+    conn.busy_timeout(DELETE_BUSY_TIMEOUT)
+        .map_err(|e| e.to_string())?;
+    let transaction = conn
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
+    delete_rows(&transaction, id)?;
+    transaction.commit().map_err(|e| e.to_string())
+}
+
+/// Every row in one database that belongs to this thread.
 ///
 /// The thread row itself is keyed by `id`; every other table names a thread in a column of its own,
-/// and a table whose own `id` happens to hold the same text is another thing entirely.
+/// and a table whose own `id` happens to hold the same text is another thing entirely. The thread
+/// row goes last, once everything that named it has been cleaned.
 fn delete_rows(conn: &Connection, id: &str) -> Result<(), String> {
-    for table in table_names(conn)? {
-        let columns = table_columns(conn, &table)?;
-        let keys: Vec<&str> = if table == "threads" {
-            vec!["id"]
-        } else {
-            columns
-                .iter()
-                .map(String::as_str)
-                .filter(|column| THREAD_COLUMNS.contains(column))
-                .collect()
-        };
-        for column in keys {
+    let tables = table_names(conn)?;
+    for table in &tables {
+        let columns = table_columns(conn, table)?;
+        // `turn_metadata_<n>.sqlite` names the thread in a column called `rollout` (measured: the
+        // thread id, not a path), and its `facts` hang off a turn rather than a thread, so they are
+        // found through the turn row before it goes.
+        if columns.iter().any(|name| name == "rollout") && columns.iter().any(|name| name == "id")
+        {
+            delete_facts_of(conn, &tables, table, id)?;
+            conn.execute(&format!("DELETE FROM {table} WHERE rollout = ?1"), [id])
+                .map_err(|e| format!("删除 codex 回合失败（{table}）：{e}"))?;
+            continue;
+        }
+        for column in columns
+            .iter()
+            .filter(|column| THREAD_COLUMNS.contains(&column.as_str()))
+        {
             conn.execute(
                 &format!("DELETE FROM {table} WHERE {column} = ?1"),
                 [id],
@@ -338,6 +408,34 @@ fn delete_rows(conn: &Connection, id: &str) -> Result<(), String> {
             .map_err(|e| format!("清除 codex 挂接指针失败（{table}）：{e}"))?;
         }
     }
+    if tables.iter().any(|table| table == "threads") {
+        conn.execute("DELETE FROM threads WHERE id = ?1", [id])
+            .map_err(|e| format!("删除 codex 会话失败（threads）：{e}"))?;
+    }
+    Ok(())
+}
+
+/// The `facts` of the turns about to be deleted, in a database that has them.
+fn delete_facts_of(
+    conn: &Connection,
+    tables: &[String],
+    turns: &str,
+    id: &str,
+) -> Result<(), String> {
+    if !tables.iter().any(|table| table == "facts") {
+        return Ok(());
+    }
+    if !table_columns(conn, "facts")?
+        .iter()
+        .any(|name| name == "turn")
+    {
+        return Ok(());
+    }
+    conn.execute(
+        &format!("DELETE FROM facts WHERE turn IN (SELECT id FROM {turns} WHERE rollout = ?1)"),
+        [id],
+    )
+    .map_err(|e| format!("删除 codex 回合记录失败：{e}"))?;
     Ok(())
 }
 
@@ -365,44 +463,16 @@ fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, String> 
         .map_err(|e| format!("读取 codex 表结构失败：{e}"))
 }
 
-/// The turn history is a second database (`thread_history_<n>.sqlite`) and a projection codex
-/// rebuilds from the rollout, so it is cleaned in its own transaction and a history that is missing
-/// or unreadable is not a failure of the delete: the thread row is already gone.
-fn delete_history(db: &Path, id: &str) {
-    let Some(home) = db.parent() else {
-        return;
-    };
-    let Some(path) = newest_store(home, "thread_history_") else {
-        return;
-    };
-    let result = (|| -> Result<(), String> {
-        let conn = Connection::open(&path).map_err(|e| e.to_string())?;
-        conn.busy_timeout(DELETE_BUSY_TIMEOUT)
-            .map_err(|e| e.to_string())?;
-        if !table_columns(&conn, "thread_turns")?
-            .iter()
-            .any(|name| name == "thread_id")
-        {
-            return Ok(());
-        }
-        conn.execute("DELETE FROM thread_turns WHERE thread_id = ?1", [id])
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        log::warn!(
-            "could not delete codex turns for {id} from {}: {error}",
-            path.display()
-        );
-    }
-}
-
-/// The rollout file, `~/.codex/sessions/<year>/<month>/<day>/rollout-<timestamp>-<thread id>.jsonl`.
+/// The rollout file: the path the thread row recorded when it is there, and the file whose name
+/// carries the id when it is not (a store whose `threads` has no `rollout_path` column).
 ///
-/// Matched by the id at the end of its name and not by reading it: a rollout whose name does not
-/// carry the id is left alone rather than guessed at. The file is removed after the commit, and one
-/// that is already gone is not an error.
-fn delete_rollouts(home: Option<&Path>, id: &str) {
+/// Matched by the id at the end of its name and not by reading it, so a rollout that cannot be
+/// matched is left alone rather than guessed at. Removal happens after the commit, and one that is
+/// already gone is not an error.
+fn delete_rollout(home: Option<&Path>, recorded: Option<&Path>, id: &str) {
+    if let Some(path) = recorded {
+        remove_rollout(path);
+    }
     let Some(home) = home else {
         return;
     };
@@ -415,14 +485,17 @@ fn delete_rollouts(home: Option<&Path>, id: &str) {
             .and_then(|name| name.to_str())
             .and_then(|name| name.strip_suffix(".jsonl"))
             .is_some_and(|stem| stem.ends_with(&suffix));
-        if !named {
-            continue;
+        if named {
+            remove_rollout(&path);
         }
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => log::warn!("could not remove codex rollout {}: {error}", path.display()),
-        }
+    }
+}
+
+fn remove_rollout(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => log::warn!("could not remove codex rollout {}: {error}", path.display()),
     }
 }
 
@@ -876,6 +949,128 @@ mod tests {
         drop(home);
     }
 
+    /// codex keeps one database per domain beside the state one, and each holds rows naming the
+    /// thread: a sibling is cleaned too, and `turn_metadata`'s facts are found through their turn.
+    #[test]
+    fn a_sibling_database_loses_its_rows_too() {
+        let home = temp_home();
+        let db = state_db(home.path());
+        let conn = Connection::open(&db).expect("open");
+        conn.execute(
+            "INSERT INTO threads (id, title, cwd, updated_at_ms) VALUES ('thread-a', 'a', 'F:/proj', 1)",
+            [],
+        )
+        .expect("row");
+        let goals = home.path().join("goals_1.sqlite");
+        let gconn = Connection::open(&goals).expect("open");
+        gconn
+            .execute_batch(
+                "CREATE TABLE thread_goals (thread_id TEXT, goal_id TEXT, objective TEXT);
+                 INSERT INTO thread_goals (thread_id, goal_id, objective) VALUES ('thread-a', 'g1', 'a');
+                 INSERT INTO thread_goals (thread_id, goal_id, objective) VALUES ('thread-b', 'g2', 'b');",
+            )
+            .expect("goals");
+        let turns = home.path().join("turn_metadata_1.sqlite");
+        let tconn = Connection::open(&turns).expect("open");
+        tconn
+            .execute_batch(
+                "CREATE TABLE turns (id TEXT PRIMARY KEY, rollout TEXT, turn_id TEXT);
+                 CREATE TABLE facts (turn TEXT, ordinal INTEGER, payload TEXT);
+                 INSERT INTO turns (id, rollout, turn_id) VALUES ('1', 'thread-a', 'ta1');
+                 INSERT INTO turns (id, rollout, turn_id) VALUES ('2', 'thread-b', 'tb1');
+                 INSERT INTO facts (turn, ordinal, payload) VALUES ('1', 0, 'gone');
+                 INSERT INTO facts (turn, ordinal, payload) VALUES ('2', 0, 'kept');",
+            )
+            .expect("turns");
+
+        delete_at(&db, "thread-a").expect("delete");
+
+        let goals_left: i64 = gconn
+            .query_row("select count(*) from thread_goals", [], |row| row.get(0))
+            .expect("goals");
+        assert_eq!(goals_left, 1);
+        let turns_left: i64 = tconn
+            .query_row("select count(*) from turns", [], |row| row.get(0))
+            .expect("turns");
+        assert_eq!(turns_left, 1);
+        // The fact hangs off a turn, not a thread: it is found through the turn row.
+        let facts_left: i64 = tconn
+            .query_row("select count(*) from facts", [], |row| row.get(0))
+            .expect("facts");
+        assert_eq!(facts_left, 1);
+        drop(home);
+    }
+
+    /// The rollout path is recorded on the thread row, so the file goes by that path - and a
+    /// rollout whose name carries the id is found even when the row does not say where it is.
+    #[test]
+    fn the_rollout_goes_by_the_path_on_the_thread_row() {
+        let home = temp_home();
+        let db = home.path().join("state_5.sqlite");
+        let conn = Connection::open(&db).expect("open");
+        conn.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, updated_at_ms INTEGER);
+             INSERT INTO threads (id, rollout_path, cwd, updated_at_ms)
+                 VALUES ('thread-a', 'ROLLOUT_A', 'F:/proj', 1);",
+        )
+        .expect("schema");
+        // A rollout that was moved and renamed: only the row knows where it is.
+        let moved = home.path().join("moved/rollout-renamed.jsonl");
+        write(&moved, "{}\n");
+        // A thread whose row says nothing: the name is all there is.
+        conn.execute(
+            "INSERT INTO threads (id, rollout_path, cwd, updated_at_ms)
+             VALUES ('thread-b', NULL, 'F:/proj', 2)",
+            [],
+        )
+        .expect("row");
+        let named = home
+            .path()
+            .join("sessions/2026/12/11/rollout-2026-12-11T22-00-17-thread-b.jsonl");
+        write(&named, "{}\n");
+        let other = home
+            .path()
+            .join("sessions/2026/12/11/rollout-2026-12-11T22-00-17-thread-c.jsonl");
+        write(&other, "{}\n");
+        conn.execute(
+            "UPDATE threads SET rollout_path = ?1 WHERE id = 'thread-a'",
+            [moved.to_string_lossy().to_string()],
+        )
+        .expect("record path");
+
+        delete_at(&db, "thread-a").expect("delete");
+        assert!(!moved.exists());
+        assert!(named.exists());
+        delete_at(&db, "thread-b").expect("delete");
+        assert!(!named.exists());
+        assert!(other.exists());
+        drop(home);
+    }
+
+    /// `session_model_ids` names the thread in `session_id`; it is one of the columns a delete has
+    /// to know about.
+    #[test]
+    fn a_session_column_names_the_thread_as_well() {
+        let home = temp_home();
+        let db = state_db(home.path());
+        let conn = Connection::open(&db).expect("open");
+        conn.execute_batch(
+            "CREATE TABLE session_model_ids (session_id TEXT, kind TEXT, external_key TEXT);
+             INSERT INTO threads (id, title, cwd, updated_at_ms) VALUES ('thread-a', 'a', 'F:/proj', 1);
+             INSERT INTO session_model_ids (session_id, kind, external_key) VALUES ('thread-a', 'k', 'e1');
+             INSERT INTO session_model_ids (session_id, kind, external_key) VALUES ('thread-b', 'k', 'e2');",
+        )
+        .expect("rows");
+
+        delete_at(&db, "thread-a").expect("delete");
+
+        let left: i64 = conn
+            .query_row("select count(*) from session_model_ids", [], |row| row.get(0))
+            .expect("rows");
+        assert_eq!(left, 1);
+        drop(home);
+    }
+
     /// An id the store does not have fails, and the store is left exactly as it was.
     #[test]
     fn deleting_an_unknown_id_changes_nothing() {
@@ -924,5 +1119,23 @@ mod tests {
         delete_at(&db, "thread-a").expect("delete");
         assert!(!exists_at(&db, "thread-a").expect("exists"));
         drop(home);
+    }
+
+    /// Deleting a real thread from this machine's own codex store.
+    ///
+    /// Ignored, and it needs the id: the suite never touches anyone's sessions on its own. Run with
+    /// `VERTA_CODEX_LIVE_ID=<thread id> cargo test --lib -- --ignored codex_live_delete`.
+    ///
+    /// Measured against codex-cli 0.180.0: what this removes is what `codex delete --force <id>`
+    /// removes - the `threads` and `thread_read_receipts` rows, the three `thread_history` tables,
+    /// `turns` and `facts` in `turn_metadata`, and the rollout file - no table in any of codex's
+    /// databases still names the id, and codex resumes the threads that were left alone.
+    #[test]
+    #[ignore]
+    fn codex_live_delete() {
+        let id = std::env::var("VERTA_CODEX_LIVE_ID").expect("VERTA_CODEX_LIVE_ID");
+        let db = default_db_path().expect("a codex store on this machine");
+        delete_at(&db, &id).expect("delete");
+        assert!(!exists_at(&db, &id).expect("exists"));
     }
 }
