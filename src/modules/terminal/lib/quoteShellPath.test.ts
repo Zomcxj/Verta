@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/platform", () => ({ IS_WINDOWS: false }));
 
+import { quoteShellArg } from "@/lib/shellQuote";
 import { formatDroppedPaths, quoteShellPath } from "./quoteShellPath";
 
 describe("quoteShellPath", () => {
@@ -20,7 +21,7 @@ describe("quoteShellPath", () => {
   });
 
   it("leaves a clean Windows drive path unquoted", () => {
-    expect(quoteShellPath("C:\\Users\\me\\img.png")).toBe(
+    expect(quoteShellPath("C:\\Users\\me\\img.png", true)).toBe(
       "C:\\Users\\me\\img.png",
     );
   });
@@ -33,5 +34,16 @@ describe("quoteShellPath", () => {
     expect(formatDroppedPaths(["/a/b.png", "/c/d.png"])).toBe(
       "/a/b.png /c/d.png ",
     );
+  });
+
+  it.each([
+    "$(Get-Date).txt",
+    "$variable.txt",
+    "tick`name.txt",
+    "with space.txt",
+    "it's.txt",
+  ])("keeps PowerShell %s literal", (name) => {
+    const path = `C:\\Downloads\\${name}`;
+    expect(quoteShellPath(path, true)).toBe(quoteShellArg(path, true));
   });
 });
