@@ -41,6 +41,7 @@ import { IS_MAC } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import { FileIcon } from "@/modules/explorer/FileIcon";
 import {
+  copyPathToClipboard,
   copyToClipboard,
   revealInFinder,
 } from "@/modules/explorer/lib/contextActions";
@@ -1515,7 +1516,7 @@ const EntryRow = memo(function EntryRow({
         {absolutePath ? (
           <ContextMenuItem
             className={COMPACT_ITEM}
-            onSelect={() => void copyToClipboard(absolutePath)}
+            onSelect={() => void copyPathToClipboard(absolutePath)}
           >
             {t("scm.copyAbsolutePath")}
           </ContextMenuItem>
