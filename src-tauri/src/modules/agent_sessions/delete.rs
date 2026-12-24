@@ -63,7 +63,7 @@ pub(crate) struct Stores {
     /// it: a delete has to look in both.
     pub(crate) workbuddy: Option<PathBuf>,
     pub(crate) workbuddy_roots: Vec<PathBuf>,
-    /// codex's thread database; the delete itself goes through codex's own CLI.
+    /// codex's thread database; its history database and rollouts sit beside it.
     pub(crate) codex: Option<PathBuf>,
     /// dsh's session store: a directory per session, each holding its log.
     pub(crate) dsh: Option<PathBuf>,
@@ -193,12 +193,9 @@ fn attempt(target: &SessionTarget, stores: &Stores) -> Result<(), String> {
             None => Err(format!("不支持的会话工具：{}", target.tool)),
         };
     }
-    // codex's delete is its own command rather than an edit of the database, so the directory the
-    // command runs in is read here and the id is all it needs.
     if target.tool == codex::TOOL {
         let db = stores.path_for(codex::TOOL)?;
-        let directory = codex_directory(db, &target.id)?;
-        return codex::delete_at(&directory, &target.id);
+        return codex::delete_at(db, &target.id);
     }
     // workbuddy is two stores and neither of them is "the path", so it is answered before the lookup
     // that assumes one.
@@ -218,24 +215,6 @@ fn attempt(target: &SessionTarget, stores: &Stores) -> Result<(), String> {
         dsh::TOOL => dsh::delete_at(path, &target.id),
         other => Err(format!("不支持的会话工具：{other}")),
     }
-}
-
-/// The directory a codex delete runs in: the session's own when it still exists, because that is
-/// where the command was recorded from.
-fn codex_directory(db: &Path, id: &str) -> Result<PathBuf, String> {
-    let directory: Option<String> = rusqlite::Connection::open_with_flags(
-        db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(|error| format!("无法只读打开 codex 数据库 {}：{error}", db.display()))?
-    .query_row("select cwd from threads where id = ?1", [id], |row| {
-        row.get::<_, Option<String>>(0)
-    })
-    .unwrap_or(None);
-    Ok(directory
-        .map(|path| path.trim_start_matches(r"\?\").to_string())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir))
 }
 
 fn is_gone(target: &SessionTarget, stores: &Stores) -> bool {

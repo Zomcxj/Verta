@@ -83,7 +83,7 @@ popups on one hover is worse than one.
 Multi-select, then one confirmation that says how many rows go and how many subagent sessions go with
 them. Delete resolves the session's own store and removes the row there: a database is edited in one
 transaction (opencode, zcode, workbuddy, codex), a transcript or a session directory is removed from
-disk (pi, Claude Code, dsh), and a distro's store is edited by that distro's own `python3` or through
+disk (pi, Claude Code, dsh; codex's rollout goes with its row), and a distro's store is edited by that distro's own `python3` or through
 the Windows share of its filesystem. The store is read again afterwards, and only a store that no
 longer has the row counts as deleted. A failure is reported with the tool's own words, never disguised
 as success.

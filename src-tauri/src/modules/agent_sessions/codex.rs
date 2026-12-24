@@ -15,20 +15,17 @@
 //!   that answered, which is the only per-request record there is: `threads.tokens_used` is a
 //!   running total per thread and cannot say which day a token belongs to.
 //!
-//! Deletion goes through codex's own `codex delete <id>`, the way opencode's goes through its CLI:
-//! the command removes the thread row, the turn history and the rollout together, which is a set of
-//! stores this side should not be editing by hand.
+//! Deletion edits those stores itself - the thread row, every row that names it, the turn history
+//! and the rollout - the way opencode's delete does. It used to run `codex delete <id>`, which fails
+//! on a machine whose only codex is the desktop app: there is no `codex` on `PATH` to run.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 
 use super::stats::{iso_ms, SessionStats};
 use super::types::{AgentSession, AgentSessionsPayload};
-use crate::modules::proc::capture::{self, Captured, Limits};
-use crate::modules::proc::hide_console;
 
 pub(crate) const TOOL: &str = "codex";
 
@@ -249,82 +246,183 @@ pub(crate) fn exists_at(db: &Path, id: &str) -> Result<bool, String> {
     Ok(found > 0)
 }
 
-const CLI: &str = "codex";
-const DELETE_TIMEOUT: Duration = Duration::from_secs(60);
-const DELETE_LIMITS: Limits = Limits {
-    stdout: 8 * 1024,
-    stderr: 8 * 1024,
-    stop_on_stdout_cap: false,
-};
-
-pub(crate) fn delete_arguments(id: &str) -> Vec<&str> {
-    vec!["delete", id]
-}
-
-/// The CLI is an npm shim on Windows: `codex.cmd` next to the JS entry point. `CreateProcess` does
-/// not run a `.cmd`, so Windows goes through the shell that resolves shims. Every argument is a
-/// validated session id, so there is nothing for that shell to reparse.
-fn delete_command(directory: &Path, id: &str) -> Command {
-    #[cfg(windows)]
-    let mut command = {
-        let mut command = Command::new("cmd");
-        command.arg("/C").arg(CLI);
-        command
-    };
-    #[cfg(not(windows))]
-    let mut command = Command::new(CLI);
-    command.args(delete_arguments(id));
-    capture_ready(command, directory)
-}
-
-fn capture_ready(mut command: Command, directory: &Path) -> Command {
-    command
-        .current_dir(directory)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    hide_console(&mut command);
-    command
-}
-
-/// Deletes through codex's own command, so the thread row, the turn history and the rollout go
-/// together.
+/// The columns a table can name a thread in.
 ///
-/// `directory` is where the command runs. codex resolves a session by id rather than by the working
-/// directory, so any directory that exists will do - and the temp directory is used when the
-/// session's own directory is gone, because spawning in a missing directory fails with Windows error
-/// 267 before codex is ever reached.
-pub(crate) fn delete_at(directory: &Path, id: &str) -> Result<(), String> {
-    let workdir = if directory.is_dir() {
-        directory.to_path_buf()
-    } else {
-        std::env::temp_dir()
-    };
-    let mut command = delete_command(&workdir, id);
-    let captured = capture::run(&mut command, DELETE_TIMEOUT, DELETE_LIMITS)
-        .map_err(|e| format!("无法执行 codex delete：{e}"))?;
-    if captured.timed_out {
-        return Err("删除超时：codex 在 60 秒内没有返回".to_string());
+/// Which tables hold a thread's rows is read from the store rather than listed here: the schema
+/// generation is in the file name (`state_5`, `state_6` ...) and it grows, so a table added later
+/// would otherwise be left holding rows for a thread that no longer exists.
+const THREAD_COLUMNS: &[&str] = &["thread_id", "child_thread_id", "parent_thread_id"];
+
+/// How long a delete waits for codex to release the database before giving up.
+const DELETE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Deletes a thread from codex's own stores: the row, every row that names it, the turn history and
+/// the rollout.
+///
+/// This used to run `codex delete <id>`. On a machine whose only codex is the desktop app there is
+/// no `codex` on `PATH`, so `cmd /C codex delete ...` failed at the shell and the session could not
+/// be deleted at all - the hole opencode had, and the reason opencode's delete now edits the store
+/// itself. This does the same: one transaction over the state database (so either the whole thread
+/// goes or nothing does), then the history database in its own transaction, then the rollout file.
+/// The id is bound as a query parameter everywhere, never interpolated into a statement.
+pub(crate) fn delete_at(db: &Path, id: &str) -> Result<(), String> {
+    if !db.is_file() {
+        return Err(format!(
+            "找不到 codex 数据库 {}：会话 {id} 无法删除",
+            db.display()
+        ));
     }
-    if captured.exit_code != Some(0) {
-        return Err(cli_failure(&captured));
+    let conn = Connection::open(db).map_err(|e| {
+        format!(
+            "无法打开 codex 数据库 {}：{e}。若 codex 正在写入，请稍后重试。",
+            db.display()
+        )
+    })?;
+    conn.busy_timeout(DELETE_BUSY_TIMEOUT)
+        .map_err(|e| format!("设置 codex 数据库超时失败：{e}"))?;
+    let exists: i64 = conn
+        .query_row("select count(*) from threads where id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .map_err(|e| format!("读取 codex 会话失败：{e}"))?;
+    if exists == 0 {
+        return Err(format!("codex 里找不到会话 {id}"));
+    }
+
+    let transaction = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("无法开始 codex 删除事务：{e}"))?;
+    delete_rows(&transaction, id)?;
+    transaction
+        .commit()
+        .map_err(|e| format!("提交 codex 删除事务失败：{e}"))?;
+    // Only after the commit: a rolled-back transaction must leave the store exactly as it was.
+    delete_history(db, id);
+    delete_rollouts(db.parent(), id);
+    Ok(())
+}
+
+/// Every row in the state database that belongs to this thread.
+///
+/// The thread row itself is keyed by `id`; every other table names a thread in a column of its own,
+/// and a table whose own `id` happens to hold the same text is another thing entirely.
+fn delete_rows(conn: &Connection, id: &str) -> Result<(), String> {
+    for table in table_names(conn)? {
+        let columns = table_columns(conn, &table)?;
+        let keys: Vec<&str> = if table == "threads" {
+            vec!["id"]
+        } else {
+            columns
+                .iter()
+                .map(String::as_str)
+                .filter(|column| THREAD_COLUMNS.contains(column))
+                .collect()
+        };
+        for column in keys {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE {column} = ?1"),
+                [id],
+            )
+            .map_err(|e| format!("删除 codex 会话失败（{table}.{column}）：{e}"))?;
+        }
+        // A pointer is not ownership: a thread attached to this one keeps its row, it just stops
+        // naming a thread that is gone (the same rule opencode's delete follows).
+        if columns.iter().any(|name| name == "attached_thread_parent_id") {
+            conn.execute(
+                &format!(
+                    "UPDATE {table} SET attached_thread_parent_id = NULL
+                      WHERE attached_thread_parent_id = ?1"
+                ),
+                [id],
+            )
+            .map_err(|e| format!("清除 codex 挂接指针失败（{table}）：{e}"))?;
+        }
     }
     Ok(())
 }
 
-/// Measured: an unknown id exits 1 and prints `Error: No active or archived session found matching
-/// '<id>'.`, so the exit code is enough to call it a failure and the text explains it.
-fn cli_failure(captured: &Captured) -> String {
-    let text = if captured.stderr.is_empty() {
-        &captured.stdout
-    } else {
-        &captured.stderr
+fn table_names(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut statement = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .map_err(|e| format!("读取 codex 数据库结构失败：{e}"))?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("读取 codex 数据库结构失败：{e}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("读取 codex 数据库结构失败：{e}"))
+}
+
+/// A table's columns, read from the store rather than assumed. A table that is not there answers
+/// with no columns, which is what makes an older or newer schema generation safe to walk.
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, String> {
+    let mut statement = conn
+        .prepare("SELECT name FROM pragma_table_info(?1)")
+        .map_err(|e| format!("读取 codex 表结构失败：{e}"))?;
+    let rows = statement
+        .query_map([table], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("读取 codex 表结构失败：{e}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("读取 codex 表结构失败：{e}"))
+}
+
+/// The turn history is a second database (`thread_history_<n>.sqlite`) and a projection codex
+/// rebuilds from the rollout, so it is cleaned in its own transaction and a history that is missing
+/// or unreadable is not a failure of the delete: the thread row is already gone.
+fn delete_history(db: &Path, id: &str) {
+    let Some(home) = db.parent() else {
+        return;
     };
-    let text = String::from_utf8_lossy(text).trim().to_string();
-    if text.is_empty() {
-        format!("codex delete 退出码 {:?}", captured.exit_code)
-    } else {
-        text
+    let Some(path) = newest_store(home, "thread_history_") else {
+        return;
+    };
+    let result = (|| -> Result<(), String> {
+        let conn = Connection::open(&path).map_err(|e| e.to_string())?;
+        conn.busy_timeout(DELETE_BUSY_TIMEOUT)
+            .map_err(|e| e.to_string())?;
+        if !table_columns(&conn, "thread_turns")?
+            .iter()
+            .any(|name| name == "thread_id")
+        {
+            return Ok(());
+        }
+        conn.execute("DELETE FROM thread_turns WHERE thread_id = ?1", [id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        log::warn!(
+            "could not delete codex turns for {id} from {}: {error}",
+            path.display()
+        );
+    }
+}
+
+/// The rollout file, `~/.codex/sessions/<year>/<month>/<day>/rollout-<timestamp>-<thread id>.jsonl`.
+///
+/// Matched by the id at the end of its name and not by reading it: a rollout whose name does not
+/// carry the id is left alone rather than guessed at. The file is removed after the commit, and one
+/// that is already gone is not an error.
+fn delete_rollouts(home: Option<&Path>, id: &str) {
+    let Some(home) = home else {
+        return;
+    };
+    let mut files = Vec::new();
+    walk_jsonl(&home.join("sessions"), 6, &mut files);
+    let suffix = format!("-{id}");
+    for path in files {
+        let named = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".jsonl"))
+            .is_some_and(|stem| stem.ends_with(&suffix));
+        if !named {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => log::warn!("could not remove codex rollout {}: {error}", path.display()),
+        }
     }
 }
 
@@ -642,19 +740,189 @@ mod tests {
         drop(home);
     }
 
+    /// A thread the person deletes is gone from every store it was in - the row, the edges naming
+    /// it, the turn history and the rollout - with no `codex` command anywhere in the way.
     #[test]
-    fn deleting_an_unknown_id_reports_the_cli_s_own_words() {
-        // The CLI is not run here: what this covers is the shape of a failure the delete has to turn
-        // into a message, since the command itself is codex's.
-        let captured = Captured {
-            stdout: Vec::new(),
-            stderr: b"Error: No active or archived session found matching 'x'.".to_vec(),
-            stdout_truncated: false,
-            stderr_truncated: false,
-            exit_code: Some(1),
-            timed_out: false,
-        };
-        let text = cli_failure(&captured);
-        assert!(text.contains("No active or archived session"), "{text}");
+    fn deleting_a_thread_removes_its_row_its_history_and_its_rollout() {
+        let home = temp_home();
+        let db = state_db(home.path());
+        let history = history_db(home.path());
+        let sessions = home.path().join("sessions/2026/12/11");
+        let doomed = sessions.join("rollout-2026-12-11T22-00-17-thread-a.jsonl");
+        let kept = sessions.join("rollout-2026-12-11T22-00-17-thread-b.jsonl");
+        write(&doomed, "{}\n");
+        write(&kept, "{}\n");
+        let conn = Connection::open(&db).expect("open");
+        conn.execute_batch(
+            "INSERT INTO threads (id, title, cwd, updated_at_ms) VALUES ('thread-a', 'a', 'F:/proj', 1);
+             INSERT INTO threads (id, title, cwd, updated_at_ms) VALUES ('thread-b', 'b', 'F:/proj', 2);
+             INSERT INTO thread_spawn_edges (parent_thread_id, child_thread_id, status)
+                 VALUES ('thread-a', 'thread-c', 'open');
+             INSERT INTO thread_spawn_edges (parent_thread_id, child_thread_id, status)
+                 VALUES ('thread-b', 'thread-d', 'open');",
+        )
+        .expect("rows");
+        let hconn = Connection::open(&history).expect("open");
+        hconn
+            .execute_batch(
+                "INSERT INTO thread_turns (thread_id, turn_id, started_at, completed_at)
+                     VALUES ('thread-a', 't1', 1, 2);
+                 INSERT INTO thread_turns (thread_id, turn_id, started_at, completed_at)
+                     VALUES ('thread-b', 't2', 1, 2);",
+            )
+            .expect("turns");
+
+        delete_at(&db, "thread-a").expect("delete");
+
+        // The same re-read the command layer does: only a store that no longer has the row counts.
+        assert!(!exists_at(&db, "thread-a").expect("exists"));
+        assert!(exists_at(&db, "thread-b").expect("exists"));
+        let edges: i64 = conn
+            .query_row(
+                "select count(*) from thread_spawn_edges where parent_thread_id = 'thread-a'
+                    or child_thread_id = 'thread-a'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("edges");
+        assert_eq!(edges, 0);
+        // Another thread's edge is none of this delete's business.
+        let kept_edges: i64 = conn
+            .query_row("select count(*) from thread_spawn_edges", [], |row| row.get(0))
+            .expect("edges");
+        assert_eq!(kept_edges, 1);
+        let turns: i64 = hconn
+            .query_row(
+                "select count(*) from thread_turns where thread_id = 'thread-a'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("turns");
+        assert_eq!(turns, 0);
+        let kept_turns: i64 = hconn
+            .query_row("select count(*) from thread_turns", [], |row| row.get(0))
+            .expect("turns");
+        assert_eq!(kept_turns, 1);
+        assert!(!doomed.exists());
+        assert!(kept.exists());
+        drop(home);
+    }
+
+    /// The schema's generation is in the file name and it grows, so the tables are read from the
+    /// store rather than listed here: one this build has never heard of still loses its rows.
+    #[test]
+    fn a_table_this_build_does_not_know_about_is_cleaned_too() {
+        let home = temp_home();
+        let db = state_db(home.path());
+        let conn = Connection::open(&db).expect("open");
+        conn.execute_batch(
+            "CREATE TABLE thread_goals (thread_id TEXT, goal TEXT);
+             CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT);
+             INSERT INTO threads (id, title, cwd, updated_at_ms) VALUES ('thread-a', 'a', 'F:/proj', 1);
+             INSERT INTO threads (id, title, cwd, updated_at_ms) VALUES ('thread-b', 'b', 'F:/proj', 2);
+             INSERT INTO thread_goals (thread_id, goal) VALUES ('thread-a', 'ship it');
+             INSERT INTO thread_goals (thread_id, goal) VALUES ('thread-b', 'keep this');
+             INSERT INTO notes (id, body)
+                 VALUES ('thread-a', 'a note that happens to carry the same text');",
+        )
+        .expect("rows");
+
+        delete_at(&db, "thread-a").expect("delete");
+
+        let goals: i64 = conn
+            .query_row(
+                "select count(*) from thread_goals where thread_id = 'thread-a'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("goals");
+        assert_eq!(goals, 0);
+        let kept: i64 = conn
+            .query_row("select count(*) from thread_goals", [], |row| row.get(0))
+            .expect("goals");
+        assert_eq!(kept, 1);
+        // A table whose own `id` happens to hold the same text is another thing entirely.
+        let notes: i64 = conn
+            .query_row("select count(*) from notes where id = 'thread-a'", [], |row| row.get(0))
+            .expect("notes");
+        assert_eq!(notes, 1);
+        drop(home);
+    }
+
+    /// A pointer is not ownership: a thread attached to the deleted one keeps its row and stops
+    /// naming a thread that is gone.
+    #[test]
+    fn a_surviving_thread_stops_naming_the_deleted_one() {
+        let home = temp_home();
+        let db = state_db(home.path());
+        let conn = Connection::open(&db).expect("open");
+        conn.execute_batch(
+            "INSERT INTO threads (id, title, cwd, updated_at_ms) VALUES ('parent', 'p', 'F:/proj', 1);
+             INSERT INTO threads (id, title, cwd, updated_at_ms, attached_thread_parent_id)
+                 VALUES ('child', 'c', 'F:/proj', 2, 'parent');",
+        )
+        .expect("rows");
+
+        delete_at(&db, "parent").expect("delete");
+
+        let parent: Option<String> = conn
+            .query_row(
+                "select attached_thread_parent_id from threads where id = 'child'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("child row");
+        assert_eq!(parent, None);
+        drop(home);
+    }
+
+    /// An id the store does not have fails, and the store is left exactly as it was.
+    #[test]
+    fn deleting_an_unknown_id_changes_nothing() {
+        let home = temp_home();
+        let db = state_db(home.path());
+        let rollout = home
+            .path()
+            .join("sessions/2026/12/11/rollout-2026-12-11T22-00-17-thread-a.jsonl");
+        write(&rollout, "{}\n");
+        let conn = Connection::open(&db).expect("open");
+        conn.execute(
+            "INSERT INTO threads (id, title, cwd, updated_at_ms) VALUES ('thread-a', 'a', 'F:/proj', 1)",
+            [],
+        )
+        .expect("row");
+
+        let error = delete_at(&db, "nope").expect_err("an unknown id is not a success");
+        assert!(error.contains("找不到"), "{error}");
+        assert!(exists_at(&db, "thread-a").expect("exists"));
+        assert!(rollout.exists());
+        drop(home);
+    }
+
+    #[test]
+    fn a_missing_store_is_an_error() {
+        let home = temp_home();
+        let error = delete_at(&home.path().join("state_9.sqlite"), "thread-a")
+            .expect_err("a store that is not there cannot delete anything");
+        assert!(error.contains("找不到 codex 数据库"), "{error}");
+        drop(home);
+    }
+
+    /// The turn history and the rollouts are optional: a fresh install has neither, and the delete
+    /// still has to go through.
+    #[test]
+    fn the_history_and_the_rollouts_are_optional() {
+        let home = temp_home();
+        let db = state_db(home.path());
+        let conn = Connection::open(&db).expect("open");
+        conn.execute(
+            "INSERT INTO threads (id, title, cwd, updated_at_ms) VALUES ('thread-a', 'a', 'F:/proj', 1)",
+            [],
+        )
+        .expect("row");
+
+        delete_at(&db, "thread-a").expect("delete");
+        assert!(!exists_at(&db, "thread-a").expect("exists"));
+        drop(home);
     }
 }

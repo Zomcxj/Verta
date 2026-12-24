@@ -13,6 +13,14 @@ fine as plain text. **The newest day is `open` by default**; when a new day star
 swap in the new date, and drop the `open` from the day before.
 
 <details open>
+<summary><strong>2026-12-24</strong></summary>
+
+**Deleting a codex session no longer needs the `codex` command**
+
+- `src-tauri/src/modules/agent_sessions/codex.rs`, `src-tauri/src/modules/agent_sessions/delete.rs`, `docs/architecture.md`, `docs/session-list.md`: the delete ran `cmd /C codex delete <id>`, which fails on a machine whose only codex is the desktop app - there is no `codex` on `PATH` - the same hole opencode had; now the state database is edited in one transaction (the `threads` row, every row that names the thread in a `thread_id` / `child_thread_id` / `parent_thread_id` column, and the `attached_thread_parent_id` pointers to it cleared), the turn history row goes in `thread_history_<n>.sqlite`, and the rollout file is removed from `sessions/`. Tables and columns are read from the store, so a newer schema generation is cleaned too, and the store is still read again afterwards to confirm.
+</details>
+
+<details>
 <summary><strong>2026-12-23</strong></summary>
 
 **Updates check themselves every few hours, show the release notes, and install silently in place**
