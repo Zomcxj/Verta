@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { IS_WINDOWS } from "@/lib/platform";
 import { useT } from "@/modules/i18n";
 import { excludeNestedSources } from "./batchMove";
 
@@ -189,7 +190,7 @@ export function useExplorerDnd({
         lastPosRef.current = { x: ev.clientX, y: ev.clientY };
         const sel = optsRef.current.getSelectedPaths();
         if (sel.has(source) && sel.size > 1) {
-          sources = excludeNestedSources([...sel]);
+          sources = excludeNestedSources([...sel], IS_WINDOWS);
         } else {
           sources = [source];
           optsRef.current.collapseSelectionTo(source);

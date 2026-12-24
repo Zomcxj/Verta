@@ -7,8 +7,8 @@ import {
 
 function deps(
   move: (expectedConflict: string | null) => Promise<FsMoveResult>,
-  overrides: Partial<Parameters<typeof executeBatchMove>[2]> = {},
-): Parameters<typeof executeBatchMove>[2] {
+  overrides: Partial<Parameters<typeof executeBatchMove>[3]> = {},
+): Parameters<typeof executeBatchMove>[3] {
   return {
     move: (_item, expectedConflict) => move(expectedConflict),
     resolveConflict: async () => "replace",
@@ -22,25 +22,29 @@ function deps(
 describe("excludeNestedSources", () => {
   it("keeps unrelated paths whose names merely share a prefix", () => {
     expect(
-      excludeNestedSources(["/repo/src", "/repo/src-backup/a.ts"]),
+      excludeNestedSources(["/repo/src", "/repo/src-backup/a.ts"], false),
     ).toEqual(["/repo/src", "/repo/src-backup/a.ts"]);
   });
 
   it("drops descendants at any selected depth", () => {
     expect(
-      excludeNestedSources([
-        "/repo/src",
-        "/repo/src/a.ts",
-        "/repo/src/deep/b.ts",
-        "/repo/other.ts",
-      ]),
+      excludeNestedSources(
+        ["/repo/src", "/repo/src/a.ts", "/repo/src/deep/b.ts", "/repo/other.ts"],
+        false,
+      ),
     ).toEqual(["/repo/src", "/repo/other.ts"]);
   });
 
   it("normalizes Windows descendants before filtering", () => {
     expect(
-      excludeNestedSources(["C:\\repo\\src", "C:\\repo\\src\\a.ts"]),
+      excludeNestedSources(["C:\\repo\\src", "C:\\repo\\src\\a.ts"], true),
     ).toEqual(["C:/repo/src"]);
+  });
+
+  it("keeps a backslash inside a POSIX file name", () => {
+    expect(
+      excludeNestedSources(["/repo/a\\b.ts", "/repo/a\\b.ts.bak"], false),
+    ).toEqual(["/repo/a\\b.ts", "/repo/a\\b.ts.bak"]);
   });
 });
 
@@ -60,6 +64,7 @@ describe("executeBatchMove", () => {
     const result = await executeBatchMove(
       ["/repo/a.ts", "/repo/dest/already.ts", "/repo/b.ts"],
       "/repo/dest",
+      false,
       deps(move, { onMoved }),
     );
 
@@ -73,6 +78,7 @@ describe("executeBatchMove", () => {
     await executeBatchMove(
       ["C:\\repo\\a.ts"],
       "C:\\repo\\dest",
+      true,
       deps(async () => ({ status: "moved" }), { onMoved }),
     );
     expect(onMoved).toHaveBeenCalledWith({
@@ -96,6 +102,7 @@ describe("executeBatchMove", () => {
     const result = await executeBatchMove(
       ["/repo/Foo.ts"],
       "/repo/dest",
+      false,
       deps(move, { resolveConflict }),
     );
 
@@ -112,6 +119,7 @@ describe("executeBatchMove", () => {
     const result = await executeBatchMove(
       ["/repo/a.ts"],
       "/repo/dest",
+      false,
       deps(move, { canReplace: () => false }),
     );
 
@@ -134,6 +142,7 @@ describe("executeBatchMove", () => {
     const result = await executeBatchMove(
       ["/repo/a.ts"],
       "/repo/dest",
+      false,
       deps(move, { resolveConflict, isCurrent: () => current }),
     );
 
@@ -151,6 +160,7 @@ describe("executeBatchMove", () => {
     const result = await executeBatchMove(
       ["/repo/a.ts", "/repo/b.ts"],
       "/repo/dest",
+      false,
       deps(move, { isCurrent: () => current }),
     );
 
@@ -167,6 +177,7 @@ describe("executeBatchMove", () => {
     const result = await executeBatchMove(
       ["/repo/folder"],
       "/repo/dest",
+      false,
       deps(move, { resolveConflict }),
     );
 

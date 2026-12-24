@@ -13,6 +13,7 @@ import {
   workspaceScopeKey,
 } from "@/modules/workspace";
 import { copyToClipboard } from "@/lib/clipboard";
+import { IS_WINDOWS } from "@/lib/platform";
 import { useT } from "@/modules/i18n";
 import type { MessageKey } from "@/modules/i18n/messages";
 import { usePreferencesStore } from "@/modules/settings/preferences";
@@ -561,7 +562,7 @@ export function useFileTree(rootPath: string | null, options?: Options) {
   const deletePaths = useCallback(
     async (paths: string[]) => {
       if (paths.length === 0) return;
-      const topLevelPaths = excludeNestedSources(paths);
+      const topLevelPaths = excludeNestedSources(paths, IS_WINDOWS);
       const run = async () => {
         if (scopeKeyRef.current !== scopeKey) return;
         const { deleted, failed } = await invoke<DeleteBatchResult>(
@@ -621,7 +622,7 @@ export function useFileTree(rootPath: string | null, options?: Options) {
       const run = async () => {
         if (scopeKeyRef.current !== scopeKey) return;
         const parents = new Set<string>([toDir]);
-        const outcome = await executeBatchMove(sources, toDir, {
+        const outcome = await executeBatchMove(sources, toDir, IS_WINDOWS, {
           move: (item, expectedConflict) =>
             invoke<FsMoveResult>("fs_move", {
               from: item.from,
