@@ -38,6 +38,11 @@ swap in the new date, and drop the `open` from the day before.
 - `src/modules/command-palette/lib/quickOpen.ts` (new), `src/modules/command-palette/lib/recentFiles.ts` (new), `src/modules/command-palette/hooks/useFileSearch.ts` (new), `src/modules/command-palette/lib/mode.ts`, `src/modules/command-palette/types.ts`, `src/modules/command-palette/CommandPalette.tsx`, `src/modules/command-palette/index.ts`: the palette has a files mode of its own. Rows mark the characters that matched in the name and in the directory, the per-project list of files opened before floats them up a little, and `:line` or `:line:col` after the name is read off the query so Enter jumps there. A query without a sigil means the mode the palette was opened in, and `/`, `>`, `#` switch mode from inside the box.
 - `src/modules/shortcuts/shortcuts.ts`, `src/app/App.tsx`, `src/modules/i18n/messages.ts`, `docs/architecture.md`: Ctrl+P is now go to file, the command list moves to Ctrl+Shift+P and find-in-files to Ctrl+Shift+H; the palette's own command row and the search-mode hints follow the same keys, in both languages.
 
+
+**A markdown preview follows the file on disk**
+
+- `src/modules/markdown/lib/liveReload.ts` (new), `src/modules/markdown/useMarkdownDocument.ts` (new), `src/modules/markdown/MarkdownPreviewPane.tsx`, `docs/architecture.md`: the preview used to read its file once when the tab opened. It now watches the file and its directory while mounted and re-reads it after a short coalescing window when the file changes on disk or is written from the app - a burst of writes collapses into one reload, a reload never flashes the loading state and keeps the last good text if the file is caught mid-rewrite, an unchanged document is not re-rendered, a hidden tab only marks itself stale and catches up when shown, and the scroll position is kept across the swap.
+
 </details>
 
 <details>
