@@ -12,7 +12,10 @@ export function SettingRow({ title, description, children, className }: Props) {
   return (
     <div
       className={cn(
-        "flex items-start justify-between gap-4 rounded-lg border border-border/60 bg-card/60 px-3 py-2.5",
+        "flex justify-between gap-4 rounded-lg border border-border/60 bg-card/60 px-3 py-2.5",
+        // A row with no second line has one line of text against a control that may be taller than
+        // it: centred, rather than the title pinned to the top with a gap under it.
+        description ? "items-start" : "items-center",
         className,
       )}
     >

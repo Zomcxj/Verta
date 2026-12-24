@@ -18,6 +18,8 @@ swap in the new date, and drop the `open` from the day before.
 **Deleting a codex session no longer needs the `codex` command**
 
 - `src-tauri/src/modules/agent_sessions/codex.rs`, `src-tauri/src/modules/agent_sessions/delete.rs`, `docs/architecture.md`, `docs/session-list.md`: the delete ran `cmd /C codex delete <id>`, which fails on a machine whose only codex is the desktop app - there is no `codex` on `PATH` - the same hole opencode had; now every database in codex's home is edited directly, one transaction each (the `threads` row, every row in any table that names the thread in a `thread_id` / `child_thread_id` / `parent_thread_id` / `session_id` column, `turns` and `facts` in `turn_metadata` where the thread id sits in a column called `rollout`, and the `attached_thread_parent_id` pointers to it cleared), and the rollout file the thread row records is removed. Tables and columns are read from the store, so a newer schema generation is cleaned too, and the store is still read again afterwards to confirm. Measured against codex-cli 0.180.0, this removes exactly what `codex delete --force` removes and leaves no row naming the id in any of codex's databases; an ignored live test (`codex_live_delete`, run with `VERTA_CODEX_LIVE_ID`) does it on a real store.
+- `src/settings/components/SettingRow.tsx`, `src/settings/sections/AboutSection.tsx`, `src/modules/i18n/messages.ts`: a settings row carries its control centred when it has no second line (`items-start` only when there is a description), so the About page's 「自动检查更新」 row no longer leaves its title pinned to the top against a taller dropdown; the 10.5px hint that used to sit under that row is gone with its two message keys.
+
 </details>
 
 <details>
