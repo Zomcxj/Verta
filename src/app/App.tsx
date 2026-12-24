@@ -132,7 +132,7 @@ import {
   WindowVibrancyBridge,
 } from "@/modules/theme";
 import { useWindowHidden } from "@/modules/theme/WindowActivityBridge";
-import { UpdaterDialog } from "@/modules/updater";
+import { UpdateNotice } from "@/modules/updater";
 import {
   envForRoot,
   getWslHome,
@@ -2492,7 +2492,7 @@ export default function App() {
             onCreated={openCreatedFile}
           />
 
-          <UpdaterDialog />
+          <UpdateNotice />
 
           <CloseDialogs
             tabs={tabs}

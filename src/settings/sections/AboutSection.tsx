@@ -44,7 +44,7 @@ export function AboutSection() {
   const [version, setVersion] = useState("");
   const [name, setName] = useState("Verta");
   const [build, setBuild] = useState("");
-  const updater = useUpdater({ autoCheck: false });
+  const updater = useUpdater();
   const { status, check } = updater;
   const updateCheckHours = usePreferencesStore((s) => s.updateCheckHours);
   const checking = status.kind === "checking";
@@ -146,10 +146,7 @@ export function AboutSection() {
       </dl>
 
       <div className="flex flex-col gap-3">
-        <SettingRow
-          title={t("settings.about.update.autoCheck")}
-          description={t("settings.about.update.autoCheckHint")}
-        >
+        <SettingRow title={t("settings.about.update.autoCheck")}>
           <Select
             value={String(updateCheckHours)}
             onValueChange={(value) =>

@@ -1,4 +1,4 @@
 export { UpdateActions } from "./UpdateActions";
-export { UpdaterDialog } from "./UpdaterDialog";
+export { UpdateNotice } from "./UpdateNotice";
 export { formatSize } from "./formatSize";
 export { useUpdater } from "./useUpdater";

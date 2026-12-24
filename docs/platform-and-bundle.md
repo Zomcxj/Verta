@@ -67,8 +67,9 @@ where you think it is" are different claims.
   interactive installer's finish page keeps its own Run box). `app_update_install` refuses anything
   that is not that release's installer, so the webview cannot use it to run arbitrary programs. The
   check runs on startup and then every `updateCheckHours` (a preference: 1, 2, 3, 6, 12 or 24 hours,
-  six by default), and a manual check is on the About page; a newer release opens the dialog with its
-  notes. The download goes through public GitHub mirrors (`MIRRORS` in the same file: `gh-proxy.com`,
+  six by default), and a manual check is on the About page; a newer release raises a clickable notice
+  in the main window that opens Settings → About, where the notes, the download and the install are -
+  there is no second dialog of its own. The download goes through public GitHub mirrors (`MIRRORS` in the same file: `gh-proxy.com`,
   then `ghfast.top`, then GitHub itself) because the release's own page and GitHub's download hosts
   are both slow or unreachable from this country; the asset's size from GitHub's API is what the
   finished file is checked against, so a mirror's error page served as 200 never replaces a good

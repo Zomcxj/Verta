@@ -1333,8 +1333,6 @@ const zh = {
   "settings.about.update.checking": "检查中…",
   "settings.about.update.check": "检查更新",
   "settings.about.update.autoCheck": "自动检查更新",
-  "settings.about.update.autoCheckHint":
-    "启动时检查一次，此后按所选间隔自动检查；发现新版本时显示更新内容。",
   "settings.about.update.everyHours": "每 {hours} 小时",
   "settings.editor.formatter.lsp": "语言服务器",
   "settings.editor.formatter.custom": "自定义命令",
@@ -1393,6 +1391,7 @@ const zh = {
   "updater.manualHint":
     "当前版本为 v{version}。下载安装包后选择「立即安装」，将在原安装目录静默安装并自动重启。",
   "updater.releaseNotes": "更新内容",
+  "updater.noticeHint": "点击查看更新内容",
   "updater.later": "稍后",
   "updater.close": "关闭",
   "updater.downloadPackage": "下载安装包",
@@ -1405,7 +1404,6 @@ const zh = {
   "updater.openFolder": "打开所在文件夹",
   "updater.installNow": "立即安装",
   "updater.installing": "正在原安装目录静默安装，完成后将自动重启…",
-  "updater.failedTitle": "更新失败",
   "lsp.startHint": "为这个工作区启动 {command}",
   "lsp.enable": "启用 {name} LSP",
   "lsp.install": "安装 {name} LSP",
@@ -2996,8 +2994,6 @@ const en: Record<MessageKey, string> = {
   "settings.about.update.checking": "Checking…",
   "settings.about.update.check": "Check for updates",
   "settings.about.update.autoCheck": "Check automatically",
-  "settings.about.update.autoCheckHint":
-    "Checked once at startup, then every interval below; a newer release shows its notes.",
   "settings.about.update.everyHours": "Every {hours} h",
   "settings.editor.formatter.lsp": "Language server",
   "settings.editor.formatter.custom": "Custom command",
@@ -3057,6 +3053,7 @@ const en: Record<MessageKey, string> = {
   "updater.manualHint":
     "You are running v{version}. After the download completes, choose Install now to install silently in place and restart.",
   "updater.releaseNotes": "What's new",
+  "updater.noticeHint": "Click to see what's new",
   "updater.later": "Later",
   "updater.close": "Close",
   "updater.downloadPackage": "Download installer",
@@ -3069,7 +3066,6 @@ const en: Record<MessageKey, string> = {
   "updater.openFolder": "Show in folder",
   "updater.installNow": "Install now",
   "updater.installing": "Installing silently in place. Verta will restart when this completes…",
-  "updater.failedTitle": "Update failed",
   "lsp.startHint": "Start {command} for this workspace",
   "lsp.enable": "Enable {name} LSP",
   "lsp.install": "Install {name} LSP",
