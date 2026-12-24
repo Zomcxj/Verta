@@ -20,6 +20,17 @@ swap in the new date, and drop the `open` from the day before.
 - `src-tauri/src/modules/agent_sessions/codex.rs`, `src-tauri/src/modules/agent_sessions/delete.rs`, `docs/architecture.md`, `docs/session-list.md`: the delete ran `cmd /C codex delete <id>`, which fails on a machine whose only codex is the desktop app - there is no `codex` on `PATH` - the same hole opencode had; now every database in codex's home is edited directly, one transaction each (the `threads` row, every row in any table that names the thread in a `thread_id` / `child_thread_id` / `parent_thread_id` / `session_id` column, `turns` and `facts` in `turn_metadata` where the thread id sits in a column called `rollout`, and the `attached_thread_parent_id` pointers to it cleared), and the rollout file the thread row records is removed. Tables and columns are read from the store, so a newer schema generation is cleaned too, and the store is still read again afterwards to confirm. Measured against codex-cli 0.180.0, this removes exactly what `codex delete --force` removes and leaves no row naming the id in any of codex's databases; an ignored live test (`codex_live_delete`, run with `VERTA_CODEX_LIVE_ID`) does it on a real store.
 - `src/settings/components/SettingRow.tsx`, `src/settings/sections/AboutSection.tsx`, `src/modules/i18n/messages.ts`: a settings row carries its control centred when it has no second line (`items-start` only when there is a description), so the About page's 「自动检查更新」 row no longer leaves its title pinned to the top against a taller dropdown; the 10.5px hint that used to sit under that row is gone with its two message keys.
 
+
+**A copied or dropped path reaches the shell as one literal argument, and a drag-drop lands on the pane under the cursor**
+
+- `src/modules/explorer/lib/batchMove.ts`, `src/modules/explorer/lib/useFileTree.ts`, `src/modules/explorer/lib/useExplorerDnd.ts`: `excludeNestedSources` and `executeBatchMove` take a `windowsPaths` flag and read `\` as a separator only where the platform says so - a POSIX file name may hold a backslash, and a Windows drive root has to stay absolute while its descendants are filtered.
+- `src/modules/explorer/lib/contextActions.ts`, `src/modules/explorer/FileExplorer.tsx`, `src/modules/explorer/ExplorerSearch.tsx`, `src/modules/source-control/SourceControlPanel.tsx`, `src/modules/terminal/lib/quoteShellPath.ts`: a copied path and a path dropped into the terminal are quoted for the shell that receives them. Windows gets a single-quoted literal, because PowerShell expands `$` and the backtick inside double quotes and a pasted `$(Get-Date).txt` ran as a command; POSIX gets backslash escapes; a path made only of safe characters stays unquoted so an app can still resolve it.
+- `src/lib/nativeDropPoint.ts` (new), `src/modules/terminal/lib/useTerminalFileDrop.ts`, `src/modules/explorer/lib/useExplorerFileDrop.ts`: the native drop point is divided by the display scale on Windows always. WebView2 reports physical pixels, and the old check only scaled down when the point overflowed the viewport, so on a 125% or 150% display a drop that fit inside the window landed on the wrong pane or on none.
+
+**The tab strip reads a wheel delta in its own unit**
+
+- `src/modules/tabs/lib/tabWheel.ts` (new), `src/modules/tabs/TabBar.tsx`: a wheel delta is scaled by its `deltaMode` (pixels, 16px lines, or one viewport for page mode) instead of adding lines as pixels, and zoom and horizontal gestures are left alone.
+
 </details>
 
 <details>
