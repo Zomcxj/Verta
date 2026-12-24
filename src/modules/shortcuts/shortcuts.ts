@@ -7,6 +7,7 @@ import { IS_MAC, MOD_PROP } from "@/lib/platform";
 
 export type ShortcutId =
   | "commandPalette.open"
+  | "commandPalette.files"
   | "commandPalette.content"
   | "tab.new"
   | "tab.newBlock"
@@ -76,13 +77,19 @@ export const SHORTCUTS: Shortcut[] = [
     id: "commandPalette.open",
     label: "shortcut.openPalette",
     group: "General",
+    defaultBindings: [{ [MOD_PROP]: true, shift: true, key: "p" }],
+  },
+  {
+    id: "commandPalette.files",
+    label: "shortcut.quickOpen",
+    group: "General",
     defaultBindings: [{ [MOD_PROP]: true, key: "p" }],
   },
   {
     id: "commandPalette.content",
     label: "shortcut.findInFiles",
     group: "General",
-    defaultBindings: [{ [MOD_PROP]: true, shift: true, key: "p" }],
+    defaultBindings: [{ [MOD_PROP]: true, shift: true, key: "h" }],
   },
   {
     id: "settings.open",
@@ -120,7 +127,7 @@ export const SHORTCUTS: Shortcut[] = [
     id: "tab.newPreview",
     label: "shortcut.newPreview",
     group: "Tabs",
-    // Cmd/Ctrl+P now opens the command palette, so web preview moves here.
+    // Cmd/Ctrl+P is go to file, so web preview lives on the Shift variant of O.
     defaultBindings: [{ [MOD_PROP]: true, shift: true, key: "o" }],
   },
   {

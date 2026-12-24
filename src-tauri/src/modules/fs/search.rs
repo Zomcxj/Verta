@@ -19,6 +19,19 @@ pub struct SearchHit {
     /// File name only.
     pub name: String,
     pub is_dir: bool,
+    /// Matcher score; only comparable within one result set.
+    pub score: u32,
+    /// Matched character positions in `rel` (char offsets), when requested.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub indices: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct SearchOptions {
+    /// Leave directories out so they do not take result slots.
+    pub files_only: bool,
+    /// Report which characters of `rel` matched, for highlighting.
+    pub with_indices: bool,
 }
 
 #[derive(Serialize)]
@@ -65,7 +78,13 @@ pub async fn fs_search(
     workspace: Option<WorkspaceEnv>,
     show_hidden: Option<bool>,
     request_key: Option<String>,
+    files_only: Option<bool>,
+    with_indices: Option<bool>,
 ) -> Result<SearchResult, String> {
+    let options = SearchOptions {
+        files_only: files_only.unwrap_or(false),
+        with_indices: with_indices.unwrap_or(false),
+    };
     let ticket = request_key.as_deref().map(|key| supersede.begin(key));
     let index = index.inner().clone();
     blocking(move || {
@@ -77,12 +96,14 @@ pub async fn fs_search(
             limit,
             workspace,
             show_hidden,
+            options,
             &cancelled,
         )
     })
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_search(
     index: &FileIndexState,
     root: String,
@@ -90,6 +111,7 @@ pub fn run_search(
     limit: Option<usize>,
     workspace: Option<WorkspaceEnv>,
     show_hidden: Option<bool>,
+    options: SearchOptions,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<SearchResult, String> {
     let q = query.trim();
@@ -98,33 +120,32 @@ pub fn run_search(
     }
     let cap = limit.unwrap_or(DEFAULT_SEARCH_LIMIT).min(MAX_SEARCH_LIMIT);
     let workspace = WorkspaceEnv::from_option(workspace);
-    let root_path = resolve_path(&root, &workspace);
-    if !root_path.is_dir() {
-        return Err(format!("not a directory: {root}"));
-    }
+    let root_path = search_root(&root, &workspace)?;
     if cancelled() {
         return Ok(SearchResult::cancelled());
     }
 
-    let key = IndexKey {
-        root: root_path.clone(),
-        show_hidden: show_hidden.unwrap_or(false),
-        max_depth: None,
-    };
-    let file_index = index.get_or_build(&key);
-    let Some(ranked) = rank_fuzzy(&file_index.entries, q, cap, cancelled) else {
+    let file_index = index.get_or_build(&search_key(&root_path, show_hidden));
+    let Some(ranked) = rank_fuzzy(&file_index.entries, q, cap, options.files_only, cancelled)
+    else {
         return Ok(SearchResult::cancelled());
     };
 
+    let indices = options.with_indices.then(|| IndexFinder::new(q));
     let hits = ranked
         .into_iter()
-        .map(|i| {
+        .map(|(score, i)| {
             let (rel, is_dir) = file_index.entries.get(i);
             SearchHit {
                 path: abs_path(rel, &root_path, &root, &workspace),
                 rel: rel.to_string(),
                 name: rel.rsplit('/').next().unwrap_or(rel).to_string(),
                 is_dir,
+                score,
+                indices: indices
+                    .as_ref()
+                    .map(|finder| finder.indices(rel))
+                    .unwrap_or_default(),
             }
         })
         .collect();
@@ -135,27 +156,99 @@ pub fn run_search(
     })
 }
 
+/// Resolves and validates the root a search runs over; shared by every entry
+/// point that reads the index so none of them can reach a different root.
+fn search_root(root: &str, workspace: &WorkspaceEnv) -> Result<std::path::PathBuf, String> {
+    let root_path = resolve_path(root, workspace);
+    if !root_path.is_dir() {
+        return Err(format!("not a directory: {root}"));
+    }
+    Ok(root_path)
+}
+
+fn search_key(root_path: &Path, show_hidden: Option<bool>) -> IndexKey {
+    IndexKey {
+        root: root_path.to_path_buf(),
+        show_hidden: show_hidden.unwrap_or(false),
+        max_depth: None,
+    }
+}
+
+/// Builds (or reuses) the file index of `root` without ranking anything, so
+/// the first real query does not pay for the walk.
+#[tauri::command]
+pub async fn fs_warm_index(
+    index: State<'_, FileIndexState>,
+    root: String,
+    workspace: Option<WorkspaceEnv>,
+    show_hidden: Option<bool>,
+) -> Result<(), String> {
+    let index = index.inner().clone();
+    blocking(move || run_warm_index(&index, root, workspace, show_hidden)).await
+}
+
+pub fn run_warm_index(
+    index: &FileIndexState,
+    root: String,
+    workspace: Option<WorkspaceEnv>,
+    show_hidden: Option<bool>,
+) -> Result<(), String> {
+    let workspace = WorkspaceEnv::from_option(workspace);
+    let root_path = search_root(&root, &workspace)?;
+    index.get_or_build(&search_key(&root_path, show_hidden));
+    Ok(())
+}
+
 fn abs_path(rel: &str, root_path: &Path, root_display: &str, workspace: &WorkspaceEnv) -> String {
     display_path(&root_path.join(rel), root_path, root_display, workspace)
 }
 
+/// Recovers match positions for the few hits that are returned, with the same
+/// matcher configuration the ranking used.
+struct IndexFinder {
+    pattern: Pattern,
+}
+
+impl IndexFinder {
+    fn new(query: &str) -> Self {
+        Self {
+            pattern: Pattern::parse(query, CaseMatching::Smart, Normalization::Smart),
+        }
+    }
+
+    fn indices(&self, rel: &str) -> Vec<u32> {
+        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        self.pattern
+            .indices(Utf32Str::new(rel, &mut buf), &mut matcher, &mut out);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
 /// Fuzzy-rank candidates against the query (path-aware, smart-case), returning
-/// the indices of the top `cap`. Ties break toward shorter relative paths, then
-/// walk order. `None` means the query was superseded while ranking.
+/// `(score, index)` of the top `cap`. Ties break toward shorter relative paths,
+/// then walk order. `None` means the query was superseded while ranking.
 fn rank_fuzzy(
     entries: &Packed,
     query: &str,
     cap: usize,
+    files_only: bool,
     cancelled: &dyn Fn() -> bool,
-) -> Option<Vec<usize>> {
+) -> Option<Vec<(u32, usize)>> {
     let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
     let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
     let mut buf = Vec::new();
 
     let mut scored: Vec<(u32, usize)> = Vec::new();
-    for (i, (rel, _)) in entries.iter().enumerate() {
+    for (i, (rel, is_dir)) in entries.iter().enumerate() {
         if i % CANCEL_CHECK_EVERY == 0 && cancelled() {
             return None;
+        }
+        if files_only && is_dir {
+            continue;
         }
         if let Some(score) = pattern.score(Utf32Str::new(rel, &mut buf), &mut matcher) {
             scored.push((score, i));
@@ -165,7 +258,8 @@ fn rank_fuzzy(
         b.0.cmp(&a.0)
             .then_with(|| entries.get(a.1).0.len().cmp(&entries.get(b.1).0.len()))
     });
-    Some(scored.into_iter().take(cap).map(|(_, i)| i).collect())
+    scored.truncate(cap);
+    Some(scored)
 }
 
 #[derive(Serialize)]
@@ -254,10 +348,10 @@ mod tests {
 
     fn ranked(paths: &[&str], query: &str, cap: usize) -> Vec<String> {
         let entries = packed(paths);
-        rank_fuzzy(&entries, query, cap, &|| false)
+        rank_fuzzy(&entries, query, cap, false, &|| false)
             .unwrap()
             .into_iter()
-            .map(|i| entries.get(i).0.to_string())
+            .map(|(_, i)| entries.get(i).0.to_string())
             .collect()
     }
 
@@ -281,7 +375,23 @@ mod tests {
     #[test]
     fn rank_fuzzy_stops_when_superseded() {
         let entries = packed(&["a.rs", "b.rs"]);
-        assert!(rank_fuzzy(&entries, "rs", 10, &|| true).is_none());
+        assert!(rank_fuzzy(&entries, "rs", 10, false, &|| true).is_none());
+    }
+
+    #[test]
+    fn rank_fuzzy_leaves_directories_out_when_asked() {
+        let mut entries = Packed::default();
+        assert!(entries.push("src", true));
+        assert!(entries.push("src/main.rs", false));
+        let ranked = rank_fuzzy(&entries, "src", 10, true, &|| false).unwrap();
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(entries.get(ranked[0].1).0, "src/main.rs");
+    }
+
+    #[test]
+    fn indices_mark_the_matched_characters() {
+        let finder = IndexFinder::new("main");
+        assert_eq!(finder.indices("src/main.rs"), vec![4, 5, 6, 7]);
     }
 
     #[test]
@@ -296,6 +406,7 @@ mod tests {
             None,
             None,
             None,
+            SearchOptions::default(),
             &|| true,
         )
         .unwrap();
@@ -310,10 +421,19 @@ mod tests {
         let root = dir.path().to_string_lossy().into_owned();
         let state = FileIndexState::default();
         let search = |q: &str| {
-            run_search(&state, root.clone(), q.into(), None, None, None, &|| false)
-                .unwrap()
-                .hits
-                .len()
+            run_search(
+                &state,
+                root.clone(),
+                q.into(),
+                None,
+                None,
+                None,
+                SearchOptions::default(),
+                &|| false,
+            )
+            .unwrap()
+            .hits
+            .len()
         };
         assert_eq!(search("alpha"), 1);
 

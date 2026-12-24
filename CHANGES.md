@@ -31,6 +31,13 @@ swap in the new date, and drop the `open` from the day before.
 
 - `src/modules/tabs/lib/tabWheel.ts` (new), `src/modules/tabs/TabBar.tsx`: a wheel delta is scaled by its `deltaMode` (pixels, 16px lines, or one viewport for page mode) instead of adding lines as pixels, and zoom and horizontal gestures are left alone.
 
+
+**Ctrl+P opens a file by name**
+
+- `src-tauri/src/modules/fs/search.rs`, `src-tauri/src/lib.rs`, `src-tauri/tests/fs_search.rs`: `fs_search` now reports each hit's matcher `score` and, when `with_indices` is asked for, the matched character offsets in the relative path; `files_only` leaves directories out so they cannot take a result slot; and a new `fs_warm_index` builds the cached file list without ranking anything, so the palette can start the walk while the first character is still being typed.
+- `src/modules/command-palette/lib/quickOpen.ts` (new), `src/modules/command-palette/lib/recentFiles.ts` (new), `src/modules/command-palette/hooks/useFileSearch.ts` (new), `src/modules/command-palette/lib/mode.ts`, `src/modules/command-palette/types.ts`, `src/modules/command-palette/CommandPalette.tsx`, `src/modules/command-palette/index.ts`: the palette has a files mode of its own. Rows mark the characters that matched in the name and in the directory, the per-project list of files opened before floats them up a little, and `:line` or `:line:col` after the name is read off the query so Enter jumps there. A query without a sigil means the mode the palette was opened in, and `/`, `>`, `#` switch mode from inside the box.
+- `src/modules/shortcuts/shortcuts.ts`, `src/app/App.tsx`, `src/modules/i18n/messages.ts`, `docs/architecture.md`: Ctrl+P is now go to file, the command list moves to Ctrl+Shift+P and find-in-files to Ctrl+Shift+H; the palette's own command row and the search-mode hints follow the same keys, in both languages.
+
 </details>
 
 <details>

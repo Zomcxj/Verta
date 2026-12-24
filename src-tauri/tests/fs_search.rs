@@ -22,6 +22,7 @@ fn fs_search(
         limit,
         workspace,
         show_hidden,
+        verta_lib::modules::fs::search::SearchOptions::default(),
         &|| false,
     )
 }
