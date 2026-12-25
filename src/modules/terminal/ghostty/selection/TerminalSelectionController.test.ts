@@ -199,6 +199,27 @@ describe("terminal selection pointer ownership", () => {
     fixture.controller.dispose();
   });
 
+  it.each([0, 2])(
+    "stops extending a drag when the primary button is no longer down (buttons: %s)",
+    (buttons) => {
+      const fixture = dragFixture();
+      try {
+        fixture.pointer("pointerdown", 15);
+        fixture.pointer("pointermove", 45);
+        expect(fixture.controller.value?.focus.column).toBe(4);
+
+        fixture.setButtons(buttons);
+        expect(fixture.pointer("pointermove", 75)).toBe(true);
+        expect(fixture.hasCapture()).toBe(false);
+        fixture.setButtons(1);
+        fixture.pointer("pointermove", 85);
+        expect(fixture.controller.value?.focus.column).toBe(4);
+      } finally {
+        fixture.controller.dispose();
+      }
+    },
+  );
+
   it("keeps the pending anchor pinned across reflow and discards it on lost capture", () => {
     const fixture = dragFixture();
     fixture.pointer("pointerdown", 15);
@@ -335,16 +356,22 @@ function dragFixture(
     shouldIgnoreTarget: () => false,
     onChange,
   });
+  let buttons = 1;
   return {
     controller,
     model,
     onChange,
     tracked: () => tracked,
+    hasCapture: () => capture !== null,
+    setButtons: (value: number) => {
+      buttons = value;
+    },
     pointer: (type: string, clientX: number, clientY = 10) =>
       target.dispatchEvent(
         Object.assign(new Event(type, { cancelable: true }), {
           pointerId: 1,
           button: 0,
+          buttons: type === "pointerup" ? 0 : buttons,
           detail: 1,
           shiftKey: false,
           altKey: false,
