@@ -129,6 +129,34 @@ const KEY_MAP: Readonly<Record<string, Key>> = {
   ShiftRight: Key.SHIFT_RIGHT,
 };
 
+const NUMPAD_FUNCTION_KEYS: Readonly<Record<string, Key>> = {
+  ArrowUp: Key.UP,
+  ArrowDown: Key.DOWN,
+  ArrowLeft: Key.LEFT,
+  ArrowRight: Key.RIGHT,
+  Home: Key.HOME,
+  End: Key.END,
+  PageUp: Key.PAGE_UP,
+  PageDown: Key.PAGE_DOWN,
+  Insert: Key.INSERT,
+  Delete: Key.DELETE,
+  Clear: Key.NUMPAD_BEGIN,
+  Begin: Key.NUMPAD_BEGIN,
+};
+
+/**
+ * With Num Lock off the keypad types navigation keys; the browser reports both
+ * the key (`End`) and the physical code (`Numpad1`). The code alone would give
+ * `KP_1`, so the navigation key the keypad stands for wins; with Num Lock on
+ * the key is the character and the keypad key is kept.
+ */
+function numpadFunctionKey(
+  event: Pick<KeyboardEvent, "key" | "code">,
+): Key | null {
+  if (!event.code.startsWith("Numpad")) return null;
+  return NUMPAD_FUNCTION_KEYS[event.key] ?? null;
+}
+
 type InputSource = "keydown" | "beforeinput" | "composition" | "paste";
 
 export type GhosttyInputControllerOptions = {
@@ -307,7 +335,8 @@ export class GhosttyInputController {
       return;
     }
 
-    const key = KEY_MAP[event.code];
+    const numpad = numpadFunctionKey(event);
+    const key = numpad ?? KEY_MAP[event.code];
     if (key === undefined) return;
     const encoded = this.encodeKeyDown(event, key);
     if (encoded.byteLength > 0) {

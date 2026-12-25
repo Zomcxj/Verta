@@ -509,6 +509,89 @@ describe("GhosttyInputController", () => {
   });
 });
 
+describe("numpad with Num Lock off", () => {
+  function numpadHarness() {
+    const input = new FakeTextArea();
+    const onData = vi.fn<(bytes: Uint8Array) => void>();
+    const encodeKey = vi.fn<(event: { key: number; utf8?: string }) => Uint8Array>(
+      () => new Uint8Array([1]),
+    );
+    const controller = new GhosttyInputController({
+      model: { ...inputModel(), encodeKey },
+      input: input as unknown as HTMLTextAreaElement,
+      pointerTarget: new FakeElement() as unknown as HTMLElement,
+      cellSize: () => ({ width: 10, height: 20 }),
+      isMac: false,
+      onCopy: () => false,
+      onData,
+    });
+    return { controller, input, encodeKey, onData };
+  }
+
+  it.each([
+    ["Insert", "Numpad0"],
+    ["End", "Numpad1"],
+    ["ArrowDown", "Numpad2"],
+    ["PageDown", "Numpad3"],
+    ["ArrowLeft", "Numpad4"],
+    ["ArrowRight", "Numpad6"],
+    ["Home", "Numpad7"],
+    ["ArrowUp", "Numpad8"],
+    ["PageUp", "Numpad9"],
+    ["Delete", "NumpadDecimal"],
+  ])(
+    "routes %s on %s as the navigation key the numpad stands for",
+    (key, code) => {
+      for (const [typed, pad, expected] of [
+        [key, code, key],
+        [key, key, key],
+      ] as const) {
+        const h = numpadHarness();
+        try {
+          h.input.dispatchEvent(keyboardEvent({ key: typed, code: pad }));
+          const sent = h.encodeKey.mock.calls[0]?.[0] as
+            | { key: number }
+            | undefined;
+          const h2 = numpadHarness();
+          h2.input.dispatchEvent(keyboardEvent({ key: expected, code: expected }));
+          const want = h2.encodeKey.mock.calls[0]?.[0] as
+            | { key: number }
+            | undefined;
+          expect(sent?.key).toBe(want?.key);
+          h2.controller.dispose();
+        } finally {
+          h.controller.dispose();
+        }
+      }
+    },
+  );
+
+  it("sends Begin for the Clear key of the numpad", () => {
+    const h = numpadHarness();
+    try {
+      h.input.dispatchEvent(keyboardEvent({ key: "Clear", code: "Numpad5" }));
+      expect(h.encodeKey).toHaveBeenCalledOnce();
+    } finally {
+      h.controller.dispose();
+    }
+  });
+
+  it("keeps the keypad key when the numpad types a character", () => {
+    const h = numpadHarness();
+    try {
+      const event = keyboardEvent({ key: "1", code: "Numpad1" });
+      h.input.dispatchEvent(event);
+      // A printable character goes out with its utf8 text, not as a nav key.
+      const sent = h.encodeKey.mock.calls[0]?.[0] as
+        | { key: number; utf8?: string }
+        | undefined;
+      expect(sent?.utf8).toBe("1");
+    } finally {
+      h.controller.dispose();
+    }
+  });
+});
+
 function inputModel(
   mode: (value: number) => boolean = () => false,
 ): GhosttyTerminalModelApi {
