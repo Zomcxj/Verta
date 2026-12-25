@@ -11,6 +11,10 @@ type Props = {
 export function SettingRow({ title, description, children, className }: Props) {
   return (
     <div
+      // The settings search jumps to a row by the text it searched for: the
+      // title is interface text, and a string title is what that lookup
+      // matches on.
+      data-setting={typeof title === "string" ? title : undefined}
       className={cn(
         "flex justify-between gap-4 rounded-lg border border-border/60 bg-card/60 px-3 py-2.5",
         // A row with no second line has one line of text against a control that may be taller than

@@ -979,6 +979,10 @@ const zh = {
   "launcher.failureLine": "{tool} {id}：{reason}",
 
   "settings.windowTitle": "设置",
+  "settings.search.placeholder": "搜索设置",
+  "settings.search.results": "找到的设置",
+  "settings.search.page": "页面",
+  "settings.search.empty": "没有找到“{query}”，换个词试试，比如字体、主题或快捷键。",
   "settings.general.title": "通用",
   "settings.general.description": "外观模式、终端与启动行为。",
   "settings.mode.system": "跟随系统",
@@ -2639,6 +2643,10 @@ const en: Record<MessageKey, string> = {
   "launcher.failureLine": "{tool} {id}: {reason}",
 
   "settings.windowTitle": "Settings",
+  "settings.search.placeholder": "Search settings",
+  "settings.search.results": "Found settings",
+  "settings.search.page": "Page",
+  "settings.search.empty": "Nothing found for \"{query}\". Try another word, such as font, theme or shortcut.",
   "settings.general.title": "General",
   "settings.general.description": "Mode, terminal, and startup.",
   "settings.mode.system": "System",
