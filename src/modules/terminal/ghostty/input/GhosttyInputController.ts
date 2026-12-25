@@ -157,6 +157,33 @@ function numpadFunctionKey(
   return NUMPAD_FUNCTION_KEYS[event.key] ?? null;
 }
 
+/**
+ * On a Mac with a laptop keyboard, fn turns a key into a navigation key: fn +
+ * Backspace is forward Delete, fn + arrows are Home/End/PageUp/PageDown. The
+ * browser reports the physical `code` of the key the fn combination starts
+ * from and the logical `key` it produced, so the logical key wins there.
+ */
+function macOSFunctionKey(
+  event: Pick<KeyboardEvent, "key" | "code">,
+  isMac: boolean,
+): Key | null {
+  if (!isMac) return null;
+  switch (event.code) {
+    case "Backspace":
+      return event.key === "Delete" ? Key.DELETE : null;
+    case "ArrowLeft":
+      return event.key === "Home" ? Key.HOME : null;
+    case "ArrowRight":
+      return event.key === "End" ? Key.END : null;
+    case "ArrowUp":
+      return event.key === "PageUp" ? Key.PAGE_UP : null;
+    case "ArrowDown":
+      return event.key === "PageDown" ? Key.PAGE_DOWN : null;
+    default:
+      return null;
+  }
+}
+
 type InputSource = "keydown" | "beforeinput" | "composition" | "paste";
 
 export type GhosttyInputControllerOptions = {
@@ -336,7 +363,8 @@ export class GhosttyInputController {
     }
 
     const numpad = numpadFunctionKey(event);
-    const key = numpad ?? KEY_MAP[event.code];
+    const macFunction = macOSFunctionKey(event, this.isMac);
+    const key = macFunction ?? numpad ?? KEY_MAP[event.code];
     if (key === undefined) return;
     const encoded = this.encodeKeyDown(event, key);
     if (encoded.byteLength > 0) {

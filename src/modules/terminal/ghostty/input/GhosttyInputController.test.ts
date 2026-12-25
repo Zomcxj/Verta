@@ -509,6 +509,51 @@ describe("GhosttyInputController", () => {
   });
 });
 
+describe("macOS fn navigation keys", () => {
+  function fnHarness(isMac: boolean) {
+    const input = new FakeTextArea();
+    const encodeKey = vi.fn<(event: { key: number; code?: string }) => Uint8Array>(
+      () => new Uint8Array([1]),
+    );
+    const controller = new GhosttyInputController({
+      model: { ...inputModel(), encodeKey },
+      input: input as unknown as HTMLTextAreaElement,
+      pointerTarget: new FakeElement() as unknown as HTMLElement,
+      cellSize: () => ({ width: 10, height: 20 }),
+      isMac,
+      onCopy: () => false,
+      onData: vi.fn(),
+    });
+    return { controller, input, encodeKey };
+  }
+
+  it.each([
+    ["Backspace", "Delete"],
+    ["ArrowLeft", "Home"],
+    ["ArrowRight", "End"],
+    ["ArrowUp", "PageUp"],
+    ["ArrowDown", "PageDown"],
+  ])("routes macOS fn+%s as %s", (code, key) => {
+    const mac = fnHarness(true);
+    const plain = fnHarness(false);
+    try {
+      mac.input.dispatchEvent(keyboardEvent({ key, code }));
+      const macKey = (
+        mac.encodeKey.mock.calls[0]?.[0] as { key: number } | undefined
+      )?.key;
+      // The same combination on another platform is not a navigation key.
+      plain.input.dispatchEvent(keyboardEvent({ key, code }));
+      const plainKey = (
+        plain.encodeKey.mock.calls[0]?.[0] as { key: number } | undefined
+      )?.key;
+      expect(macKey).not.toBe(plainKey);
+    } finally {
+      mac.controller.dispose();
+      plain.controller.dispose();
+    }
+  });
+});
+
 describe("numpad with Num Lock off", () => {
   function numpadHarness() {
     const input = new FakeTextArea();
