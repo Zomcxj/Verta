@@ -8,6 +8,7 @@ import {
   CommandShortcut,
 } from "@/components/ui/command";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { cn } from "@/lib/utils";
 import { FileIcon } from "@/modules/explorer/FileIcon";
 import { type MessageKey, useT } from "@/modules/i18n";
 import { usePreferencesStore } from "@/modules/settings/preferences";
@@ -34,29 +35,47 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { COMMAND_GROUPS } from "./commands";
 import { useCommandHistory } from "./hooks/useCommandHistory";
 import {
   CONTENT_SEARCH_MIN_QUERY,
   useContentSearch,
 } from "./hooks/useContentSearch";
+import { useFileSearch } from "./hooks/useFileSearch";
 import { fuzzyBest } from "./lib/fuzzy";
 import { MODE_HINTS, parseQuery } from "./lib/mode";
 import { mruRank, mruSnapshot, recordUse } from "./lib/mru";
-import type { PaletteItem } from "./types";
+import {
+  boostRecent,
+  type FileHit,
+  parseFileTarget,
+  pathParts,
+  recentToHits,
+  type Segment,
+} from "./lib/quickOpen";
+import { recentFiles, recordRecentFile } from "./lib/recentFiles";
+import type {
+  OpenFileTarget,
+  PaletteBase,
+  PaletteInitialMode,
+  PaletteItem,
+} from "./types";
 
 type Props = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  initialMode?: "commands" | "content";
+  initialMode?: PaletteInitialMode;
   commandItems: PaletteItem[];
   workspaceRoot: string | null;
   onOpenContentHit: (path: string, line: number) => void;
+  onOpenFile: (path: string, target: OpenFileTarget) => void;
   insertCommand: ((cmd: string) => void) | null;
 };
 
 const SHORTCUTS_BY_ID = new Map(SHORTCUTS.map((s) => [s.id, s]));
+const FILE_RESULT_LIMIT = 50;
+const RECENT_DISPLAY_LIMIT = 12;
 /**
  * How long the pointer may rest on a row before the shell adopts it.
  *
@@ -73,13 +92,16 @@ export const CommandPalette = memo(function CommandPalette({
   commandItems,
   workspaceRoot,
   onOpenContentHit,
+  onOpenFile,
   insertCommand,
 }: Props) {
   const t = useT();
   const [query, setQuery] = useState("");
   const [value, setValue] = useState("");
   const [page, setPage] = useState<"root" | "themes" | "shapes">("root");
+  const [base, setBase] = useState<PaletteBase>("commands");
   const userShortcuts = usePreferencesStore((s) => s.shortcuts);
+  const showHidden = usePreferencesStore((s) => s.showHidden);
   const {
     themeId,
     customThemes,
@@ -91,7 +113,7 @@ export const CommandPalette = memo(function CommandPalette({
     previewShape,
   } = useTheme();
 
-  const parsed = parseQuery(query);
+  const parsed = parseQuery(query, base);
   // The two pickers are pages of their own: while one is open the palette offers its choices and
   // nothing else, so the query filters that list rather than the commands.
   const inThemes = page === "themes";
@@ -109,7 +131,39 @@ export const CommandPalette = memo(function CommandPalette({
     open && page === "root" && parsed.mode === "history",
   );
 
+  const fileTarget = useMemo(
+    () => parseFileTarget(parsed.mode === "files" ? parsed.term : ""),
+    [parsed.mode, parsed.term],
+  );
+  const filesActive = open && page === "root" && parsed.mode === "files";
+  const files = useFileSearch(
+    workspaceRoot,
+    fileTarget.query,
+    filesActive,
+    showHidden,
+  );
+
   const mru = useMemo(() => (open ? mruSnapshot() : {}), [open]);
+  const recent = useMemo(
+    () => (open && workspaceRoot ? recentFiles(workspaceRoot) : []),
+    [open, workspaceRoot],
+  );
+
+  const fileRows = useMemo<FileHit[]>(() => {
+    if (!filesActive || !workspaceRoot) return [];
+    if (!fileTarget.query) {
+      return recentToHits(workspaceRoot, recent, RECENT_DISPLAY_LIMIT);
+    }
+    return boostRecent(files.hits, recent).slice(0, FILE_RESULT_LIMIT);
+  }, [filesActive, workspaceRoot, fileTarget.query, recent, files.hits]);
+
+  // The first row is selected whenever the rows change, not only on the next
+  // keystroke: results arrive after the query that asked for them.
+  const firstFilePath = fileRows[0]?.path;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: fileRows re-arms the selection when a new result set lands with the same first file.
+  useEffect(() => {
+    if (filesActive) setValue(firstFilePath ? `file:${firstFilePath}` : "");
+  }, [filesActive, firstFilePath, fileRows]);
 
   const rankedCommands = useMemo(() => {
     if (inPicker || parsed.mode !== "commands") return [];
@@ -159,6 +213,7 @@ export const CommandPalette = memo(function CommandPalette({
   useEffect(() => {
     if (!open) return;
     setQuery(initialMode === "content" ? "#" : "");
+    setBase(initialMode === "files" ? "files" : "commands");
     setPage("root");
     const handle = window.setTimeout(() => {
       document.getElementById("verta-command-palette-input")?.focus();
@@ -231,9 +286,32 @@ export const CommandPalette = memo(function CommandPalette({
 
   const openContent = useCallback(
     (path: string, line: number) => {
+      if (workspaceRoot) recordRecentFile(workspaceRoot, path);
       runAfterClose(() => onOpenContentHit(path, line));
     },
-    [onOpenContentHit, runAfterClose],
+    [onOpenContentHit, runAfterClose, workspaceRoot],
+  );
+
+  const openSideRef = useRef(false);
+
+  const openFile = useCallback(
+    (path: string) => {
+      const side = openSideRef.current;
+      openSideRef.current = false;
+      if (workspaceRoot) recordRecentFile(workspaceRoot, path);
+      const target: OpenFileTarget = {};
+      if (fileTarget.line !== undefined) target.line = fileTarget.line;
+      if (fileTarget.column !== undefined) target.column = fileTarget.column;
+      if (side) target.side = true;
+      runAfterClose(() => onOpenFile(path, target));
+    },
+    [
+      fileTarget.line,
+      fileTarget.column,
+      onOpenFile,
+      runAfterClose,
+      workspaceRoot,
+    ],
   );
 
   const runHistory = useCallback(
@@ -262,6 +340,7 @@ export const CommandPalette = memo(function CommandPalette({
 
   const onKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
+      if (e.key === "Enter") openSideRef.current = e.metaKey || e.ctrlKey;
       if (!inPicker) return;
       if (e.key === "Escape" || (e.key === "Backspace" && query.length === 0)) {
         e.preventDefault();
@@ -276,11 +355,15 @@ export const CommandPalette = memo(function CommandPalette({
     ? t("palette.placeholder.themes")
     : inShapes
       ? t("palette.placeholder.shapes")
-      : parsed.mode === "content"
-        ? t("palette.placeholder.content")
-        : parsed.mode === "history"
-          ? t("palette.placeholder.history")
-          : t("palette.placeholder.command");
+      : parsed.mode === "files"
+        ? t("palette.placeholder.files")
+        : parsed.mode === "content"
+          ? t("palette.placeholder.content")
+          : parsed.mode === "history"
+            ? t("palette.placeholder.history")
+            : t("palette.placeholder.command");
+
+  const showFiles = page === "root" && parsed.mode === "files";
 
   return (
     <CommandDialog
@@ -312,8 +395,13 @@ export const CommandPalette = memo(function CommandPalette({
           placeholder={placeholder}
           autoFocus
         />
-        <ScrollArea className="max-h-[420px]">
-          <CommandList className="max-h-none overflow-visible pr-3">
+        <ScrollArea className={showFiles ? "h-[372px]" : "max-h-[420px]"}>
+          <CommandList
+            className="max-h-none overflow-visible pr-3"
+            onClickCapture={(e) => {
+              openSideRef.current = e.metaKey || e.ctrlKey;
+            }}
+          >
             {inThemes ? (
               <CommandGroup heading={t("palette.group.themes")}>
                 <CommandItem
@@ -414,6 +502,15 @@ export const CommandPalette = memo(function CommandPalette({
                   );
                 })
               )
+            ) : parsed.mode === "files" ? (
+              <FilesBody
+                hasRoot={!!workspaceRoot}
+                query={fileTarget.query}
+                rows={fileRows}
+                search={files}
+                line={fileTarget.line}
+                onOpen={openFile}
+              />
             ) : parsed.mode === "content" ? (
               <CommandGroup heading={t("palette.group.contents")}>
                 {!workspaceRoot ? (
@@ -485,27 +582,177 @@ export const CommandPalette = memo(function CommandPalette({
               </CommandGroup>
             ) : (
               <CommandGroup heading={t("palette.searchModes")}>
-                {MODE_HINTS.map((hint) => (
-                  <CommandItem
-                    key={hint.sigil}
-                    value={`hint:${hint.sigil}`}
-                    onSelect={() => setQuery(hint.sigil)}
-                    className="text-[12.5px]"
-                  >
-                    <kbd className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
-                      {hint.sigil}
-                    </kbd>
-                    <span>{t(hint.labelKey)}</span>
-                  </CommandItem>
-                ))}
+                {MODE_HINTS.filter((hint) => hint.bases.includes(base)).map(
+                  (hint) => (
+                    <CommandItem
+                      key={hint.sigil}
+                      value={`hint:${hint.sigil}`}
+                      onSelect={() => setQuery(hint.sigil)}
+                      className="text-[12.5px]"
+                    >
+                      <kbd className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                        {hint.sigil}
+                      </kbd>
+                      <span>{t(hint.labelKey)}</span>
+                    </CommandItem>
+                  ),
+                )}
               </CommandGroup>
             )}
           </CommandList>
         </ScrollArea>
+        {showFiles ? <FilesFooter /> : null}
       </Command>
     </CommandDialog>
   );
 });
+
+function FilesBody({
+  hasRoot,
+  query,
+  rows,
+  search,
+  line,
+  onOpen,
+}: {
+  hasRoot: boolean;
+  query: string;
+  rows: FileHit[];
+  search: { loading: boolean; error: string | null; retry: () => void };
+  line?: number;
+  onOpen: (path: string) => void;
+}) {
+  const t = useT();
+  if (!hasRoot) {
+    return (
+      <CommandGroup heading={t("palette.group.files")}>
+        <StatusItem label={t("palette.openFolderFirst")} />
+      </CommandGroup>
+    );
+  }
+  if (!query) {
+    return (
+      <CommandGroup
+        heading={
+          rows.length > 0
+            ? t("palette.group.recentFiles")
+            : t("palette.group.files")
+        }
+      >
+        {rows.length === 0 ? (
+          <StatusItem label={t("palette.typeFileName")} />
+        ) : (
+          rows.map((hit) => (
+            <FileRow key={hit.path} hit={hit} line={line} onOpen={onOpen} />
+          ))
+        )}
+      </CommandGroup>
+    );
+  }
+  return (
+    <CommandGroup heading={t("palette.group.files")}>
+      <AsyncBody
+        loading={search.loading}
+        error={search.error}
+        empty={rows.length === 0}
+        emptyLabel={t("palette.noFiles")}
+        onRetry={search.retry}
+      >
+        {rows.map((hit) => (
+          <FileRow key={hit.path} hit={hit} line={line} onOpen={onOpen} />
+        ))}
+      </AsyncBody>
+    </CommandGroup>
+  );
+}
+
+const FileRow = memo(function FileRow({
+  hit,
+  line,
+  onOpen,
+}: {
+  hit: FileHit;
+  line?: number;
+  onOpen: (path: string) => void;
+}) {
+  const parts = useMemo(
+    () => pathParts(hit.rel, hit.indices),
+    [hit.rel, hit.indices],
+  );
+  return (
+    <CommandItem
+      value={`file:${hit.path}`}
+      onSelect={() => onOpen(hit.path)}
+      className="h-9 gap-2.5 py-0 text-[12.5px]"
+    >
+      <FileIcon name={hit.name} className="size-4 shrink-0" />
+      <span className="max-w-[65%] shrink-0 truncate">
+        <Marked
+          segments={parts.name}
+          plain="text-foreground/85"
+          marked="font-semibold text-foreground"
+        />
+      </span>
+      {parts.dir.length > 0 ? (
+        <span className="min-w-0 flex-1 truncate text-[11px] font-normal text-muted-foreground">
+          <Marked
+            segments={parts.dir}
+            plain=""
+            marked="font-medium text-foreground/90"
+          />
+        </span>
+      ) : null}
+      {line !== undefined ? (
+        <CommandShortcut className="font-mono tracking-normal">
+          :{line}
+        </CommandShortcut>
+      ) : null}
+    </CommandItem>
+  );
+});
+
+function Marked({
+  segments,
+  plain,
+  marked,
+}: {
+  segments: Segment[];
+  plain: string;
+  marked: string;
+}) {
+  return (
+    <>
+      {segments.map((seg, i) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: segments are positional and never reordered.
+        <span key={i} className={cn(seg.hit ? marked : plain)}>
+          {seg.text}
+        </span>
+      ))}
+    </>
+  );
+}
+
+function FilesFooter() {
+  const t = useT();
+  return (
+    <div className="flex h-8 shrink-0 items-center gap-4 border-t border-border/50 px-4 text-[11px] text-muted-foreground">
+      <FooterHint keys="↑↓" label={t("palette.footer.navigate")} />
+      <FooterHint keys="↵" label={t("palette.footer.open")} />
+      <FooterHint keys=":42" label={t("palette.footer.gotoLine")} />
+    </div>
+  );
+}
+
+function FooterHint({ keys, label }: { keys: string; label: string }) {
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <kbd className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px]">
+        {keys}
+      </kbd>
+      {label}
+    </span>
+  );
+}
 
 function rankCommands(
   items: PaletteItem[],

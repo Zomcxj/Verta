@@ -19,4 +19,16 @@ export type PaletteItem = {
   run: () => void;
 };
 
-export type PaletteMode = "commands" | "history" | "content" | "help";
+export type PaletteMode = "commands" | "files" | "history" | "content" | "help";
+
+/** What a query without a sigil means. */
+export type PaletteBase = "commands" | "files";
+export type PaletteInitialMode = PaletteBase | "content";
+
+/** How to open a file picked in the palette. */
+export type OpenFileTarget = {
+  line?: number;
+  column?: number;
+  /** Mod+Enter. Hosts without side-by-side editors treat it as a plain open. */
+  side?: boolean;
+};

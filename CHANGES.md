@@ -7,12 +7,143 @@ ordered by date descending.
 One change per line: a **new module / new feature that upstream does not have** needs one line; a **change to a
 file upstream already had** must name that file (which file, what changed). No line numbers, no function names.
 
-Details are collapsed by date: the date itself is the summary of the collapsed block (`<details>` +
-`<summary>`), which GitHub renders as an expand/collapse arrow to the left of the date and which still reads
-fine as plain text. **The newest day is `open` by default**; when a new day starts, copy the previous block,
-swap in the new date, and drop the `open` from the day before.
+Details are collapsed by date: the date itself is the summary of the collapsed block (`
 
 <details open>
+<summary><strong>2026-12-24</strong></summary>
+
+**Deleting a codex session no longer needs the `codex` command**
+
+- `src-tauri/src/modules/agent_sessions/codex.rs`, `src-tauri/src/modules/agent_sessions/delete.rs`, `docs/architecture.md`, `docs/session-list.md`: the delete ran `cmd /C codex delete <id>`, which fails on a machine whose only codex is the desktop app - there is no `codex` on `PATH` - the same hole opencode had; now every database in codex's home is edited directly, one transaction each (the `threads` row, every row in any table that names the thread in a `thread_id` / `child_thread_id` / `parent_thread_id` / `session_id` column, `turns` and `facts` in `turn_metadata` where the thread id sits in a column called `rollout`, and the `attached_thread_parent_id` pointers to it cleared), and the rollout file the thread row records is removed. Tables and columns are read from the store, so a newer schema generation is cleaned too, and the store is still read again afterwards to confirm. Measured against codex-cli 0.180.0, this removes exactly what `codex delete --force` removes and leaves no row naming the id in any of codex's databases; an ignored live test (`codex_live_delete`, run with `VERTA_CODEX_LIVE_ID`) does it on a real store.
+- `src/settings/components/SettingRow.tsx`, `src/settings/sections/AboutSection.tsx`, `src/modules/i18n/messages.ts`: a settings row carries its control centred when it has no second line (`items-start` only when there is a description), so the About page's 「自动检查更新」 row no longer leaves its title pinned to the top against a taller dropdown; the 10.5px hint that used to sit under that row is gone with its two message keys.
+
+
+**A copied or dropped path reaches the shell as one literal argument, and a drag-drop lands on the pane under the cursor**
+
+- `src/modules/explorer/lib/batchMove.ts`, `src/modules/explorer/lib/useFileTree.ts`, `src/modules/explorer/lib/useExplorerDnd.ts`: `excludeNestedSources` and `executeBatchMove` take a `windowsPaths` flag and read `\` as a separator only where the platform says so - a POSIX file name may hold a backslash, and a Windows drive root has to stay absolute while its descendants are filtered.
+- `src/modules/explorer/lib/contextActions.ts`, `src/modules/explorer/FileExplorer.tsx`, `src/modules/explorer/ExplorerSearch.tsx`, `src/modules/source-control/SourceControlPanel.tsx`, `src/modules/terminal/lib/quoteShellPath.ts`: a copied path and a path dropped into the terminal are quoted for the shell that receives them. Windows gets a single-quoted literal, because PowerShell expands `$` and the backtick inside double quotes and a pasted `$(Get-Date).txt` ran as a command; POSIX gets backslash escapes; a path made only of safe characters stays unquoted so an app can still resolve it.
+- `src/lib/nativeDropPoint.ts` (new), `src/modules/terminal/lib/useTerminalFileDrop.ts`, `src/modules/explorer/lib/useExplorerFileDrop.ts`: the native drop point is divided by the display scale on Windows always. WebView2 reports physical pixels, and the old check only scaled down when the point overflowed the viewport, so on a 125% or 150% display a drop that fit inside the window landed on the wrong pane or on none.
+
+**The tab strip reads a wheel delta in its own unit**
+
+- `src/modules/tabs/lib/tabWheel.ts` (new), `src/modules/tabs/TabBar.tsx`: a wheel delta is scaled by its `deltaMode` (pixels, 16px lines, or one viewport for page mode) instead of adding lines as pixels, and zoom and horizontal gestures are left alone.
+
+
+**Ctrl+P opens a file by name**
+
+- `src-tauri/src/modules/fs/search.rs`, `src-tauri/src/lib.rs`, `src-tauri/tests/fs_search.rs`: `fs_search` now reports each hit's matcher `score` and, when `with_indices` is asked for, the matched character offsets in the relative path; `files_only` leaves directories out so they cannot take a result slot; and a new `fs_warm_index` builds the cached file list without ranking anything, so the palette can start the walk while the first character is still being typed.
+- `src/modules/command-palette/lib/quickOpen.ts` (new), `src/modules/command-palette/lib/recentFiles.ts` (new), `src/modules/command-palette/hooks/useFileSearch.ts` (new), `src/modules/command-palette/lib/mode.ts`, `src/modules/command-palette/types.ts`, `src/modules/command-palette/CommandPalette.tsx`, `src/modules/command-palette/index.ts`: the palette has a files mode of its own. Rows mark the characters that matched in the name and in the directory, the per-project list of files opened before floats them up a little, and `:line` or `:line:col` after the name is read off the query so Enter jumps there. A query without a sigil means the mode the palette was opened in, and `/`, `>`, `#` switch mode from inside the box.
+- `src/modules/shortcuts/shortcuts.ts`, `src/app/App.tsx`, `src/modules/i18n/messages.ts`, `docs/architecture.md`: Ctrl+P is now go to file, the command list moves to Ctrl+Shift+P and find-in-files to Ctrl+Shift+H; the palette's own command row and the search-mode hints follow the same keys, in both languages.
+
+
+**A markdown preview follows the file on disk**
+
+- `src/modules/markdown/lib/liveReload.ts` (new), `src/modules/markdown/useMarkdownDocument.ts` (new), `src/modules/markdown/MarkdownPreviewPane.tsx`, `docs/architecture.md`: the preview used to read its file once when the tab opened. It now watches the file and its directory while mounted and re-reads it after a short coalescing window when the file changes on disk or is written from the app - a burst of writes collapses into one reload, a reload never flashes the loading state and keeps the last good text if the file is caught mid-rewrite, an unchanged document is not re-rendered, a hidden tab only marks itself stale and catches up when shown, and the scroll position is kept across the swap.
+
+
+**The shells Verta starts get their own environment, and the integration scripts hold up in a stricter shell**
+
+- `src-tauri/src/modules/pty/shell_init.rs`: `VERTA_BLOCKS` was only ever set, never cleared, so a terminal started inside a block pane inherited block mode and the scripts handed its prompt to the host; `apply_common` now removes it when the pane is a regular one. Fish started inside WSL never saw `VERTA_TERMINAL` - `wsl.exe` does not forward this process's environment into the distro - so the launch spec names it beside `fish_features=no-mark-prompt`.
+- `src-tauri/src/modules/pty/scripts/bashrc.bash`, `src-tauri/src/modules/pty/scripts/bashrc.test.bash` (new): bash 5.1+ runs an array `PROMPT_COMMAND` element by element, and a prompt framework that promotes the old scalar into one entry got our hook a second time while a command that merely shared its prefix was mistaken for it; the registration now reads the array and matches an entry exactly. `PS0` carried readline's `\[ \]`, which are not prompt escapes there and reached the terminal as `\001 \002` in front of the command-start marker. `_verta_precmd` returned 0 instead of the status it was handed and read `PS1` and the `VERTA_*` variables without a default, so `set -u` aborted it.
+- `src-tauri/src/modules/pty/scripts/init.fish`, `src-tauri/src/modules/pty/scripts/init.test.fish`: the fish prompt restored the command's status before the `functions -q` test that picks between the user's prompt and the built-in one - a command of its own - so the user's prompt saw 0 instead of what they just ran; and the cwd encoder split the path on `/` and joined it again, dropping a newline in a directory name and everything after it.
+- `src-tauri/src/modules/pty/scripts/profile.ps1`, `src-tauri/src/modules/pty/scripts/profile.test.ps1` (new): the profile threw on its first line in a shell started with `Set-StrictMode`, `prompt` read `$LASTEXITCODE` and `$?` in a way Windows PowerShell 5.1 and 7 disagree about, and the 256-unit command label could be cut between the halves of an emoji.
+- `.github/workflows/ci.yml`, `docs/testing.md`: the script tests run in CI on the Windows gate (`bashrc.test.bash`, and `profile.test.ps1` under both PowerShell flavours); `init.test.fish` is documented as the one that needs fish installed.
+
+
+**Terminal writes are batched, and the wheel behaves in a TUI that tracks the mouse**
+
+- `src/modules/terminal/lib/BoundedPtyWriter.ts` (new), `src/modules/terminal/lib/BoundedPtyWriter.test.ts` (new), `src/modules/terminal/ghostty/useGhosttyTerminalSession.ts`: the writer moved out of the session hook and now cuts anything over 64 KiB (a large paste, a long agent reply) into ordered batches of at most that size; bytes a write still has in flight count toward the 256 KiB pending limit, which used to let the queue take another 256 KiB while the first 256 KiB was still being written.
+- `src/modules/terminal/ghostty/input/GhosttyInputController.ts`, `src/modules/terminal/ghostty/input/GhosttyInputController.test.ts`: in a program that tracks the mouse every wheel event sent a fixed tick, so a trackpad flick or one large wheel notch fired a burst of ticks the program has to scroll for - a tick now fires only when the accumulated motion reaches one, at most one per event, with a reversed gesture starting from zero. Zero and non-finite deltas are ignored, and switching between mouse reporting and scrollback (Shift, or the program turning tracking off) drops the other route's remainder.
+- `src/modules/terminal/ghostty/input/GhosttyInputController.ts`, `src/modules/terminal/ghostty/input/GhosttyInputController.test.ts`: with Num Lock off the keypad types navigation keys, but the key was taken from `event.code` alone (`Numpad1`), so `KP_1` went out instead of `End` (and likewise the arrows, Home/End, PageUp/PageDown, Insert and Delete on the keypad); the navigation key the keypad stands for now wins, while a numpad typing a character keeps its keypad key.
+
+
+**The settings window switches pages from a sidebar, and settings can be searched**
+
+- `src/settings/SettingsApp.tsx`: the page tabs moved from a horizontal strip to a vertical sidebar (156 px
+  wide, starting under the drag bar so it lines up with the window controls), matching the layout of the
+  current release this fork follows: 32 px rows, an accent background on the selected one, and keyboard
+  navigation from Radix - arrow keys, Home and End all work in the list.
+- `src/settings/SettingsSearch.tsx` (new), `src/settings/lib/settingsSearch.ts` (new),
+  `src/settings/lib/settingsSearch.test.ts` (new): a field in the header searches the settings. Its catalog is
+  built from the i18n keys rather than a fixed English list, so a setting is found under either language and
+  renaming a label cannot make the search miss; results cover the page while there is a query, Enter jumps
+  to the row and highlights it, `/` or Ctrl+F focuses the field from anywhere in the window, and Escape
+  clears the query.
+- `src/settings/components/SettingRow.tsx`: a row carries the text it was searched for as `data-setting`,
+  which is how the jump finds it.
+- `src/modules/i18n/messages.ts`: the search field texts in Chinese and English.
+
+
+**Selecting text in the terminal behaves like the pointer gestures people make**
+
+- `src/modules/terminal/ghostty/selection/TerminalSelectionController.ts`, `TerminalSelectionController.test.ts`:
+  releasing the primary button during a drag can arrive as a move rather than a pointerup (chorded buttons, and
+  a release the window missed); a move without the primary button now ends the drag and releases the pointer
+  capture instead of extending the selection.
+- `TerminalSelectionController.ts`: a mouse press that moved a pixel or two across a cell edge started a
+  one-character selection and swallowed the click; a drag now needs 3 px of movement, a click inside that
+  radius selects nothing, and once a drag has started a pointerup near the press point no longer snaps the focus
+  back.
+- `TerminalSelectionController.ts`: a second pointer pressed mid-drag replaced the first as the active pointer
+  and could change the selection mode; it is refused now so the drag stays on the pointer that started it.
+- `TerminalSelectionController.ts`: double and triple click selection by word and line is back - canceling
+  mouse pointerdown suppressed the browser's click count, so the mouse pointerdown is left uncanceled and a
+  second or third click is handled on mousedown.
+- `TerminalSelectionController.ts`: drag autoscroll scrolls in rows per second scaled by frame time (capped)
+  rather than a fixed number of rows per frame, so 60 Hz and 144 Hz displays scroll alike, and a tick whose
+  pointer is back inside the pane stops it.
+
+
+**Smaller terminal fixes, a ring buffer for PTY output, and the boot cleanup scoped to its window**
+
+- `src-tauri/src/modules/pty/queue.rs`: the pending output lived in a `Vec` with a `head` index; pushing
+  shifted the backlog once the taken bytes reached the retention threshold, and every take advanced the
+  index without freeing what it used. It is a `VecDeque` now: taken bytes are dropped as they are sent and a
+  take copies a wrapped frame from both slices in order. Credit and retention limits are unchanged.
+- `src-tauri/src/modules/pty/mod.rs`: `pty_close_all` drained every session in the process, which was right
+  while there was one window; the settings and usage windows are open beside the main one, so the command now
+  closes only the terminals the calling webview owns (`close_all(label)`), leaving the others alone.
+- `src/modules/terminal/ghostty/input/GhosttyInputController.ts`, `GhosttyInputController.test.ts`: on a Mac
+  laptop keyboard fn turns Backspace into forward Delete and the arrows into Home, End, PageUp and PageDown.
+  The browser reports the original key as `code` and the produced key as `key`; the key came from the code, so
+  fn+Backspace sent a backspace. On macOS the logical key wins for those five combinations.
+- `src/modules/terminal/lib/utf16.ts` (new), `src/modules/terminal/ghostty/core/accessibleTerminalText.ts`,
+  `src/modules/terminal/block/lib/outputCap.ts` (+ tests): screen reader announcements and attached block
+  output were cut with plain `slice()`, which could land inside a surrogate pair and leave half a character;
+  both now keep whole code points on either side of a cut and within the newest-text limit.
+- `src/lib/fonts.ts`, `src/lib/fonts.test.ts`: quoting a custom terminal font stripped every quote character,
+  so "Foo's Mono" became "Foos Mono" and no font was found. An apostrophe inside the name is kept, only double
+  quotes are removed, and a pair of single quotes around a pasted name is stripped.
+
+</details>
+
+<details>
+<summary><strong>2026-12-23</strong></summary>
+
+**Updates check themselves every few hours, show the release notes, and install silently in place**
+
+- `src-tauri/src/modules/app_update.rs`, `src-tauri/src/lib.rs`, `src-tauri/installer-hooks.nsh`, `src/modules/updater/useUpdater.ts`, `UpdateActions.tsx` (new), `UpdateNotice.tsx` (new), `UpdaterDialog.tsx` (deleted), `index.ts`, `src/app/App.tsx`, `src/settings/sections/AboutSection.tsx`, `src/modules/settings/store.ts`, `updateCheckHours.test.ts` (new), `src/modules/i18n/messages.ts`, `docs/platform-and-bundle.md`, `docs/architecture.md`: the check ran once per launch and answered with a link; now it runs at startup and then every `updateCheckHours` (1, 2, 3, 6, 12 or 24, six by default, picked in Settings → About) and a newer release raises a clickable toast in the main window that opens Settings → About - the one place the update is read and taken, with its notes (`body` out of `releases/latest`) - so there is no dialog of its own any more. The download button fetches the installer through the mirrors into `updates` beside the executable (its own folder, not the user's Downloads folder), and a second click - "Install now" - runs it with NSIS's `/S /D=<the directory this build runs from>`, then quits the app so the files can be replaced; `NSIS_HOOK_POSTINSTALL` starts the new build again when the install was silent. The About page shows the notes and the buttons, not the file's path, and checks when it is opened so the notice lands on a page that already has the answer. The command still refuses anything that is not that release's own `-setup.exe`.
+</details>
+
+<details>
+<summary><strong>2026-12-22</strong></summary>
+
+**The update downloads its own installer through a mirror**
+
+- `src-tauri/src/modules/app_update.rs`, `src-tauri/src/modules/github/mod.rs`, `src-tauri/src/modules/github/releases.rs` (exposed to this module), `src-tauri/src/lib.rs`, `src/modules/updater/useUpdater.ts`, `UpdaterDialog.tsx`, `downloadDir.ts` (new), `formatSize.ts` (new), `index.ts`, `src/settings/sections/AboutSection.tsx`, `src/modules/i18n/messages.ts`, `docs/platform-and-bundle.md`, `docs/architecture.md`: "check for updates" answered with a link to the release page, which is a dead end on a machine where github.com and its download hosts are slow or blocked. The check now also reads the release's asset list, and the dialog's button fetches the installer itself into the Downloads folder through the public GitHub mirrors (`gh-proxy.com`, then `ghfast.top`, then GitHub itself; `ghproxy.link` is not in the list because it answers with a redirect that stalls here) and hands the finished file to Windows' own prompt. Progress is reported over `verta://update-download` and drawn in the dialog and on the About page; a failed mirror falls through to the next, the finished file is checked against the size GitHub's API reports so a mirror's error page never replaces a good installer, and the installer is never started by this process directly - a consent prompt Windows does not raise for an already-lowered process. `app_update_run` starts a declined prompt again and refuses any path that is not that release's own `-setup.exe`.
+</details>
+
+<details>
+<summary><strong>2026-12-21</strong></summary>
+
+**Three reported faults: a warning for an agent that is not installed, a second window, and an undeletable session**
+
+- `src-tauri/src/modules/agent_sessions/codex.rs`: every start of a machine without codex greeted the session list with "找不到 codex 的会话数据库（~/.codex/state_*.sqlite）". The list reader answered with an error when `~/.codex` or its `state_*.sqlite` was missing, while every other tool's reader (`claude`, `pi`, `opencode`, `zcode`, `dsh`) answers an empty list: an agent that was never installed has nothing to show, and the panel joins each source's failure into one warning over the list. It now answers empty, and a store that is there but cannot be opened is still reported.
+- `src-tauri/src/modules/agent_sessions/opencode.rs`, `src-tauri/src/modules/agent_sessions/wsl.rs`, `docs/session-list.md`, `docs/architecture.md`: a session could not be deleted on a machine whose only opencode is the desktop app. The delete ran `opencode session delete`, and with no `opencode` on `PATH` that died in the shell before reaching opencode at all; the CLI also left rows behind (`message`, `todo`) and the per-session files under `storage/` (measured on a throwaway session: the row went, its `message` and `todo` rows and its `session_diff` file stayed). The delete now edits opencode's own database in one transaction, the way the WSL side already does: the session, every session below it (`parent_id` nests), and the rows naming any of them in every table that has a `session_id`, `child_session_id` or `aggregate_id` column - the columns are read from the store rather than listed, since a real schema carries `session_part`, `todo`, `job`, `blob_ref_v2` and more beside the message tables. A forking session keeps its row and stops naming the deleted one, and the `storage/{session_diff,agent-usage-reminder,directory-readme}/<id>.json` files are removed after the commit. The database is opened for writing with a five-second busy timeout, because opencode runs in WAL mode and a session deleted while the agent is alive is normal usage.
+- `src-tauri/src/modules/single_instance.rs` (new), `src-tauri/src/lib.rs`, `src-tauri/src/modules/tray.rs`, `src/lib/launchDir.ts`, `src/app/App.tsx`: a second launch used to start a second app - two trays, two sets of terminals, two windows on one profile - because closing the window only hides it to the tray, so nothing ever stopped a second process. The first launch now holds a named mutex (`Local\Verta.SingleInstance.<identifier>`, per logon session and released by the system when the process ends) and a later one hands over what it was asked to open, then exits. The handover is a file in the app's cache directory that the running instance watches (`notify`, the same watcher the explorer and session list use); it raises the window even when there is no argument to carry, and the page opens the folder or files the way a cold launch does. The name carries the identifier so the installed build and a dev run exclude each other on one machine while a bench build, under its own identifier, stays out of the way.
+</details>
+
+<details>
 <summary><strong>2026-12-17</strong></summary>
 
 - Codex reconnects retry closing a retained disconnected process owner before starting a replacement, preventing a stale failed close from permanently blocking the panel. `src-tauri/src/modules/agent_sessions/codex_chat.rs`
@@ -74,6 +205,11 @@ swap in the new date, and drop the `open` from the day before.
 <details>
 <summary><strong>2026-12-12</strong></summary>
 
+**The agent marks are the products' own, and the usage window follows the interface scale**
+
+- `src/assets/agents/pi.png` (new), `public/agents/pi.png` (deleted), `src/modules/launcher/lib/agentIcon.tsx`, `agentIcon.test.ts`: Pi's tile is the three-colour mark its product ships, traced from the same paths as pi.dev/logo-auto.svg, rather than a shape drawn here that only resembles it. Codex's flower had no colour of its own to copy and a tinted one read as a different product beside the shipped marks, so it is drawn in the theme's ink now (white on the dark window, near-black on the light one); the usage chart keeps its green series colour, which a legend can name and white cannot.
+- `src/assets/agents/*.png` (moved from `public/agents/`), `src/modules/launcher/lib/agentIcon.tsx`: the marks are imported through Vite instead of read from `public/`. A replaced tile used to keep drawing the old one in a window that was already open, because the URL never changed and the webview was right to reuse the picture; an import gives the asset a URL of its own, and the component hot-replaces with it.
+- `src/usage/UsageApp.tsx`, `src/usage/main.tsx`, `src/usage/usageZoom.wiring.test.ts` (new): the usage window is a webview of its own and the preference store starts empty in each one, so nothing hydrated it there and the scale it read was always the default while every number, label and agent mark stayed at 1x. It hydrates the store now, applies the scale with the same hook the panel window uses, and wraps its contents in `zoom-content`. The height is the viewport divided by that scale: CSS zoom grows the box as well as what is inside it, so at 125% a full-height page drew a quarter taller than the window and the last row of every table sat under the frame. Moving the slider while this window is open takes effect without a reopen, because `writePref` already pushes changes to every window.
 - Codex sessions open in the shared chat panel: bounded rollout history and on-demand images, app-server streamed turns, approvals and input questions, model/effort controls, context usage, and native thread revert. The CLI starts only on a view switch so it does not compete with the panel writer; opening an already-open session reuses its tab. `src-tauri/src/modules/agent_sessions/codex_history.rs` (new), `src-tauri/src/modules/agent_sessions/codex_chat.rs` (new), `src-tauri/src/modules/agent_sessions/codex.rs`, `src-tauri/src/modules/agent_sessions/mod.rs`, `src-tauri/src/modules/agent_sessions/conversation.rs`, `src-tauri/src/modules/agent_sessions/panel.rs`, `src-tauri/src/lib.rs`, `src/lib/native.ts`, `src/modules/chat/lib/tools.ts`, `src/modules/chat/lib/codexLive.ts` (new), `src/modules/chat/lib/live.ts`, `src/modules/chat/ChatPane.tsx`, `src/modules/chat/SessionSettings.tsx`, `src/modules/chat/QuestionCard.tsx`, `src/modules/i18n/messages.ts`, `src/app/App.tsx`
 - `VERTA.md` and `docs/architecture.md` describe Codex's history, app-server transport and single-writer view lifecycle; Codex background rows are not invented where no per-job cancellation handle exists.
 - The shared context ring opens an app-themed tooltip on hover or keyboard focus instead of the browser's native title bubble, keeping its usage and accessibility label in sync across tools. `src/modules/chat/SessionSettings.tsx`, `src/modules/chat/contextRing.wiring.test.ts`
@@ -88,7 +224,16 @@ swap in the new date, and drop the `open` from the day before.
 - Session tabs share the CLI/panel switch and close-group order without shell-only rename and close-tab entries; transcript density moves into the tab menu and its label follows changes. The retired overlay toggle and labels are removed, and the transcript paints over the shared terminal canvas. `src/app/App.tsx`, `src/app/components/WorkspaceSurface.tsx`, `src/modules/header/Header.tsx`, `src/modules/tabs/TabBar.tsx`, `src/modules/tabs/TabChip.tsx`, `src/modules/chat/ChatPane.tsx`, `src/modules/chat/ChatStack.tsx`, `src/modules/chat/components/ChatViewToggle.tsx` (removed), `src/modules/chat/lib/density.ts`
 - Drafts from the previous app run are cleared before the first composer renders, while a reload preserves the current run; the shared select trigger uses one downward arrow. `src/main.tsx`, `src/modules/chat/lib/drafts.ts`, `src/components/ui/select.tsx`
 - `VERTA.md` describes the current tab-menu and composer controls so the architecture notes match the UI.
+</details>
 
+<details>
+<summary><strong>2026-12-11</strong></summary>
+
+**zcode, codex and dsh join the session list, and every tool deletes in its own store**
+
+- `src-tauri/src/modules/agent_sessions/codex.rs` (new), `zcode.rs`, `dsh.rs`, `workbuddy.rs`, `delete.rs`, `usage.rs`, `mod.rs`: the session list reads every agent that keeps a store this app can open. zcode is `~/.zcode/cli/db/db.sqlite` (`session` rows with `time_deleted is null`, turns from `message`, tokens from the `model_usage` ledger where it covers the session and from the messages where it does not, since the ledger starts 2026-10-04 and the messages 2026-09-16; the two agree exactly where they overlap). codex is `~/.codex/state_<n>.sqlite` `threads` (the newest schema generation, not a pinned name), turns from `thread_history_<n>.sqlite`, with the `\?\` prefix stripped from `cwd`, and usage from one event per `token_usage_record` in the rollout keyed by `response_id` (`input_tokens` contains the cached part and `total_tokens` leaves reasoning out, so the two classes are moved apart explicitly). dsh is one directory per session under `~/.dsh/sessions/<project>/<id>`, read from its zstd log. workbuddy stays out of the list (its usage is read), but its sessions can be deleted from the manage view: the delete stamps `sessions.deleted_at` and removes the project transcript page so they cannot come back. zcode's delete stamps the tombstone on the row and on every subagent filed under it, and dsh's removes the session's directory, proved to sit inside the store. codex's delete goes through `codex delete <id>`.
+- `src/modules/launcher/lib/resumeCommand.ts`, `tools.ts`, `types.ts`, `selection.ts`, `sessionActivity.ts`, `src/modules/i18n/messages.ts`, `src/app/App.tsx`, `src/usage/UsageApp.tsx`: codex gets `codex resume <id>` (measured against 0.177.1: a UUID is taken as an id and the command filters by cwd, so the terminal's own working directory is all it needs). zcode and dsh have no interactive resume to build - zcode's agent is a bundled runtime the Electron app speaks to over stdio, and dsh's `--session-id` belongs to its one-shot `headless` profile - so those rows are refused and the click says so (`launcher.resumeUnavailable`, zh + en) rather than printing a command that starts something else. codex starts itself for a new session; zcode and dsh open a plain shell in the folder. The active-window table and the deletion summary name every tool, and the usage window's tool order gains codex.
+- `src-tauri/src/modules/agent_sessions/dsh.rs`, `mod.rs`: a dsh session is named by its own `session/title` rather than the first user message cut to fit. The title is written several times as a session settles and its `source.kind` says who wrote it: `fallback` is the first message cut to fit (for a subagent, its task brief, so four siblings started with the same words), `provider` and `user` are names something chose. The probe that prints what each reader sees against this machine's real stores is kept as an `#[ignore]`d test, so the claims these readers make about a store's shape can be re-checked after an upgrade.
 </details>
 
 <details>
@@ -3526,4 +3671,3 @@ This round is scan-driven across nine shapes: bare JSX text, string literals and
 - `.gitattributes`: keeps the working tree LF for the frontend lint gate on Windows.
 - `scripts/dev/**`: new screenshot and probe scripts for acceptance (not part of packaging).
 </details>
-

@@ -38,3 +38,26 @@ export async function consumeLaunchFiles(): Promise<string[]> {
   const files = await invoke<string[]>("get_launch_files").catch(() => []);
   return files.map((f) => f.replace(/\\/g, "/"));
 }
+
+/**
+ * A launch target handed over by a second launch of the app.
+ *
+ * Only one Verta runs at a time, so a second launch (the shortcut, "Open in Verta" on a folder,
+ * clicking the icon again) leaves what it was pointed at with the running instance instead of
+ * starting a second window. This is that handover: the folder, if it was given one, and any files.
+ */
+export type LaunchHandoff = {
+  dir?: string;
+  files: string[];
+};
+
+/** Drains what a later launch handed over. Empty when there was none. */
+export async function consumeLaunchHandoff(): Promise<LaunchHandoff> {
+  const handoff = await invoke<{ dir?: string; files?: string[] }>(
+    "take_launch_handoff",
+  ).catch(() => null);
+  return {
+    dir: handoff?.dir ? handoff.dir.replace(/\\/g, "/") : undefined,
+    files: (handoff?.files ?? []).map((f) => f.replace(/\\/g, "/")),
+  };
+}

@@ -26,7 +26,10 @@ import {
 } from "react";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import { FileIcon } from "./FileIcon";
-import { copyToClipboard, revealInFinder } from "./lib/contextActions";
+import {
+  copyPathToClipboard,
+  revealInFinder,
+} from "./lib/contextActions";
 import { COMPACT_CONTENT, COMPACT_ITEM } from "./lib/menuItemClass";
 import { cn } from "@/lib/utils";
 
@@ -322,7 +325,7 @@ export const ExplorerSearch = forwardRef<ExplorerSearchHandle, Props>(function E
                       <ContextMenuSeparator />
                       <ContextMenuItem
                         className={COMPACT_ITEM}
-                        onSelect={() => void copyToClipboard(hit.path)}
+                        onSelect={() => void copyPathToClipboard(hit.path)}
                       >
                         {t("explorer.copyPath")}
                       </ContextMenuItem>

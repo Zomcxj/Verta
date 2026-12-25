@@ -55,3 +55,45 @@ describe("initLaunchDir", () => {
     expect(getLaunchDir()).toBeUndefined();
   });
 });
+
+/**
+ * What a second launch hands to the running one.
+ *
+ * Only one Verta runs at a time, so a later launch does not open its own window: it leaves the
+ * folder or files it was pointed at with the running instance and exits. The handoff is drained
+ * once, the same way the launch files are, and the paths arrive in the app's own spelling.
+ */
+describe("consumeLaunchHandoff", () => {
+  it("normalizes the folder and the files it was handed", async () => {
+    invoke.mockResolvedValue({
+      dir: "C:\\work\\proj",
+      files: ["C:\\work\\proj\\main.rs"],
+    });
+    const { consumeLaunchHandoff } = await import("./launchDir");
+
+    await expect(consumeLaunchHandoff()).resolves.toEqual({
+      dir: "C:/work/proj",
+      files: ["C:/work/proj/main.rs"],
+    });
+  });
+
+  it("answers nothing when no second launch happened", async () => {
+    invoke.mockResolvedValue({ files: [] });
+    const { consumeLaunchHandoff } = await import("./launchDir");
+
+    await expect(consumeLaunchHandoff()).resolves.toEqual({
+      dir: undefined,
+      files: [],
+    });
+  });
+
+  it("answers nothing when the command is unavailable rather than throwing at boot", async () => {
+    invoke.mockRejectedValue(new Error("no such command"));
+    const { consumeLaunchHandoff } = await import("./launchDir");
+
+    await expect(consumeLaunchHandoff()).resolves.toEqual({
+      dir: undefined,
+      files: [],
+    });
+  });
+});

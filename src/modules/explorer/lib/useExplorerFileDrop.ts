@@ -5,6 +5,8 @@ import { toast } from "sonner";
 import { useT } from "@/modules/i18n";
 import { currentWorkspaceEnv } from "@/modules/workspace";
 import { bringWindowForward } from "@/lib/windowFocus";
+import { nativeDropClientPoint } from "@/lib/nativeDropPoint";
+import { IS_WINDOWS } from "@/lib/platform";
 import { conflictingNames } from "@/modules/explorer/lib/dropConflict";
 import {
   parentDir,
@@ -37,14 +39,7 @@ function dirAt(
   rootPath: string | null,
   isDir: (p: string) => boolean | undefined,
 ): string | null {
-  let lx = x;
-  let ly = y;
-  if (x > window.innerWidth || y > window.innerHeight) {
-    const dpr = window.devicePixelRatio || 1;
-    lx = x / dpr;
-    ly = y / dpr;
-  }
-  const el = document.elementFromPoint(lx, ly) as HTMLElement | null;
+  const el = document.elementFromPoint(x, y) as HTMLElement | null;
   if (!el) return null;
   const row = el.closest<HTMLElement>("[data-fs-path]");
   if (row) {
@@ -142,16 +137,21 @@ export function useExplorerFileDrop({
       .onDragDropEvent((e) => {
         const p = e.payload;
         const { rootPath, isDir } = optsRef.current;
-        if (p.type === "enter" || p.type === "over") {
-          setTargetDir(dirAt(p.position.x, p.position.y, rootPath, isDir));
-          return;
-        }
         if (p.type === "leave") {
           setTargetDir(null);
           return;
         }
+        const { x, y } = nativeDropClientPoint(
+          p.position,
+          IS_WINDOWS,
+          window.devicePixelRatio,
+        );
+        if (p.type === "enter" || p.type === "over") {
+          setTargetDir(dirAt(x, y, rootPath, isDir));
+          return;
+        }
         if (p.type === "drop") {
-          const dir = dirAt(p.position.x, p.position.y, rootPath, isDir);
+          const dir = dirAt(x, y, rootPath, isDir);
           setTargetDir(null);
           if (!rootPath || !dir || p.paths.length === 0) return;
           // The files land on this surface, so the window comes forward - and with it the question

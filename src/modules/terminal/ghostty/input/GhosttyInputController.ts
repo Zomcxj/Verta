@@ -129,6 +129,61 @@ const KEY_MAP: Readonly<Record<string, Key>> = {
   ShiftRight: Key.SHIFT_RIGHT,
 };
 
+const NUMPAD_FUNCTION_KEYS: Readonly<Record<string, Key>> = {
+  ArrowUp: Key.UP,
+  ArrowDown: Key.DOWN,
+  ArrowLeft: Key.LEFT,
+  ArrowRight: Key.RIGHT,
+  Home: Key.HOME,
+  End: Key.END,
+  PageUp: Key.PAGE_UP,
+  PageDown: Key.PAGE_DOWN,
+  Insert: Key.INSERT,
+  Delete: Key.DELETE,
+  Clear: Key.NUMPAD_BEGIN,
+  Begin: Key.NUMPAD_BEGIN,
+};
+
+/**
+ * With Num Lock off the keypad types navigation keys; the browser reports both
+ * the key (`End`) and the physical code (`Numpad1`). The code alone would give
+ * `KP_1`, so the navigation key the keypad stands for wins; with Num Lock on
+ * the key is the character and the keypad key is kept.
+ */
+function numpadFunctionKey(
+  event: Pick<KeyboardEvent, "key" | "code">,
+): Key | null {
+  if (!event.code.startsWith("Numpad")) return null;
+  return NUMPAD_FUNCTION_KEYS[event.key] ?? null;
+}
+
+/**
+ * On a Mac with a laptop keyboard, fn turns a key into a navigation key: fn +
+ * Backspace is forward Delete, fn + arrows are Home/End/PageUp/PageDown. The
+ * browser reports the physical `code` of the key the fn combination starts
+ * from and the logical `key` it produced, so the logical key wins there.
+ */
+function macOSFunctionKey(
+  event: Pick<KeyboardEvent, "key" | "code">,
+  isMac: boolean,
+): Key | null {
+  if (!isMac) return null;
+  switch (event.code) {
+    case "Backspace":
+      return event.key === "Delete" ? Key.DELETE : null;
+    case "ArrowLeft":
+      return event.key === "Home" ? Key.HOME : null;
+    case "ArrowRight":
+      return event.key === "End" ? Key.END : null;
+    case "ArrowUp":
+      return event.key === "PageUp" ? Key.PAGE_UP : null;
+    case "ArrowDown":
+      return event.key === "PageDown" ? Key.PAGE_DOWN : null;
+    default:
+      return null;
+  }
+}
+
 type InputSource = "keydown" | "beforeinput" | "composition" | "paste";
 
 export type GhosttyInputControllerOptions = {
@@ -162,6 +217,7 @@ export class GhosttyInputController {
   private lastSource: InputSource | null = null;
   private lastDataAt = 0;
   private wheelRemainder = 0;
+  private mouseWheelRemainder = 0;
   private lastMouseMotion: string | null = null;
   private disposed = false;
 
@@ -306,7 +362,9 @@ export class GhosttyInputController {
       return;
     }
 
-    const key = KEY_MAP[event.code];
+    const numpad = numpadFunctionKey(event);
+    const macFunction = macOSFunctionKey(event, this.isMac);
+    const key = macFunction ?? numpad ?? KEY_MAP[event.code];
     if (key === undefined) return;
     const encoded = this.encodeKeyDown(event, key);
     if (encoded.byteLength > 0) {
@@ -468,12 +526,27 @@ export class GhosttyInputController {
   };
 
   private readonly handleWheel = (event: WheelEvent): void => {
+    if (!Number.isFinite(event.deltaY) || event.deltaY === 0) return;
     if (this.options.model.modes().mouseTracking && !event.shiftKey) {
+      consume(event);
+      // A mode switch is a new gesture: the scrollback remainder the other
+      // route left behind must not count toward this one.
+      this.wheelRemainder = 0;
+      const delta =
+        event.deltaMode === WheelEvent.DOM_DELTA_PIXEL
+          ? event.deltaY / Math.max(1, this.options.cellSize().height)
+          : Math.sign(event.deltaY);
+      this.mouseWheelRemainder = accumulateMouseWheel(
+        this.mouseWheelRemainder,
+        delta,
+      );
+      const tick = Math.trunc(this.mouseWheelRemainder);
+      if (tick === 0) return;
+      this.mouseWheelRemainder -= tick;
       const position = this.mousePosition(event);
       if (!position) return;
-      consume(event);
       this.sendMouse(
-        event.deltaY < 0 ? 64 : 65,
+        tick < 0 ? 64 : 65,
         position.col,
         position.row,
         false,
@@ -482,6 +555,7 @@ export class GhosttyInputController {
       return;
     }
 
+    this.mouseWheelRemainder = 0;
     if (this.options.model.scrollPosition().history === 0) return;
     const cellHeight = Math.max(1, this.options.cellSize().height);
     const delta =
@@ -680,4 +754,14 @@ export function isPasteShortcut(event: KeyboardEvent, isMac: boolean): boolean {
 function consume(event: Event): void {
   event.preventDefault();
   event.stopPropagation();
+}
+
+function accumulateMouseWheel(remainder: number, delta: number): number {
+  if (!Number.isFinite(delta)) return 0;
+  // Mouse reports are wheel ticks, not rows: the TUI decides how far one tick
+  // scrolls. Small pixel motion accumulates, but a single event may never turn
+  // into more than one tick, and nothing is kept as a backlog; reversing the
+  // direction throws the old remainder away.
+  if (Math.sign(delta) !== Math.sign(remainder)) remainder = 0;
+  return remainder + Math.max(-1, Math.min(1, delta));
 }

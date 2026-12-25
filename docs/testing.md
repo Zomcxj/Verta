@@ -18,6 +18,20 @@ cargo clippy --all-targets -- -D warnings
 cargo test --lib
 ```
 
+The shell-integration scripts (`src-tauri/src/modules/pty/scripts/`) are data files to cargo, so
+nothing above runs them. Each carries its own test, which drives it in a fresh shell against a
+temporary HOME and exits non-zero on failure:
+
+```bash
+bash src-tauri/src/modules/pty/scripts/bashrc.test.bash
+pwsh -NoProfile -NonInteractive -File src-tauri/src/modules/pty/scripts/profile.test.ps1
+powershell.exe -NoProfile -NonInteractive -File src-tauri/src/modules/pty/scripts/profile.test.ps1
+fish --no-config src-tauri/src/modules/pty/scripts/init.test.fish   # needs fish installed
+```
+
+A change to a script that has no test next to it is a change nothing checks: `bashrc.test.bash` and
+`profile.test.ps1` run in CI, `init.test.fish` runs where fish is installed.
+
 Two rules about the gates themselves:
 
 - **Do not run `cargo fmt` in `src-tauri`.** It reformats the whole workspace, including files the
@@ -98,7 +112,9 @@ A few conventions that came from getting them wrong:
 
 `.github/workflows/ci.yml`, on `windows-latest` only (the release ships `nsis` and nothing else):
 `pnpm check-types`, `biome lint ./src`, `vitest run --maxWorkers=2 --retry=2`,
-`cargo clippy --all-targets --locked -- -D warnings`, `cargo test -p verta --lib`.
+`cargo clippy --all-targets --locked -- -D warnings`, `cargo test -p verta --lib`,
+`bash src-tauri/src/modules/pty/scripts/bashrc.test.bash` and `profile.test.ps1` under both
+`powershell.exe` and `pwsh`.
 
 `--retry=2` is for the flakes listed below - they pass on a rerun, and a gate that cries wolf is a
 gate people learn to ignore. `dist-budget` is **not** in that workflow: it spawns a whole

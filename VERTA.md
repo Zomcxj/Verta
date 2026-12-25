@@ -137,6 +137,11 @@ not apply to it. See `docs/architecture.md` for details.
   subagents, delete.
 - [docs/usage.md](docs/usage.md) - the usage window: the six readers, model identity, folding, the
   trend chart and its axis.
+- [docs/phase-3-remaining.md](docs/phase-3-remaining.md) - the phase 3 backlog: Nerd Font glyph
+  placement, lazy loading, key encoding, and the smaller upstream commits still to take.
+- [docs/agent-chat-remaining.md](docs/agent-chat-remaining.md) - what the agent chat panel still owes:
+  the interactive question card over a live agent, multi-card sessions, the Codex pipe-failure
+  boundary.
 
 ## No built-in agent
 

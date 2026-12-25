@@ -1,22 +1,9 @@
 import { cn } from "@/lib/utils";
 import { useT } from "@/modules/i18n";
-import { envForPath } from "@/modules/workspace";
-import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { useCallback, useLayoutEffect, useRef } from "react";
 import { MarkdownRender } from "./MarkdownRender";
 import { MarkdownViewToggle } from "./MarkdownViewToggle";
-
-type ReadResult =
-  | { kind: "text"; content: string; size: number }
-  | { kind: "binary"; size: number }
-  | { kind: "toolarge"; size: number; limit: number };
-
-type Status =
-  | { kind: "loading" }
-  | { kind: "ready"; content: string }
-  | { kind: "binary" }
-  | { kind: "toolarge"; size: number; limit: number }
-  | { kind: "error"; message: string };
+import { useMarkdownDocument } from "./useMarkdownDocument";
 
 type Props = {
   path: string;
@@ -26,31 +13,30 @@ type Props = {
 
 export function MarkdownPreviewPane({ path, visible, onSetView }: Props) {
   const t = useT();
-  const [status, setStatus] = useState<Status>({ kind: "loading" });
-  useEffect(() => {
-    let cancelled = false;
-    setStatus({ kind: "loading" });
-    invoke<ReadResult>("fs_read_file", {
-      path,
-      workspace: envForPath(path),
-    })
-      .then((res) => {
-        if (cancelled) return;
-        if (res.kind === "text") {
-          setStatus({ kind: "ready", content: res.content });
-        } else if (res.kind === "binary") {
-          setStatus({ kind: "binary" });
-        } else {
-          setStatus({ kind: "toolarge", size: res.size, limit: res.limit });
-        }
-      })
-      .catch((e) => {
-        if (!cancelled) setStatus({ kind: "error", message: String(e) });
-      });
-    return () => {
-      cancelled = true;
-    };
+  const status = useMarkdownDocument(path, visible);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollTopRef = useRef(0);
+  const content = status.kind === "ready" ? status.content : null;
+
+  // A retargeted preview starts at the top, not at the old document's offset.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: path is the trigger.
+  useLayoutEffect(() => {
+    scrollTopRef.current = 0;
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [path]);
+
+  const onScroll = useCallback(() => {
+    scrollTopRef.current = scrollRef.current?.scrollTop ?? 0;
+  }, []);
+
+  // New text replaces blocks in place; put the view back where the reader was
+  // in case the swap collapsed the document for a frame.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (el && content !== null && el.scrollTop !== scrollTopRef.current) {
+      el.scrollTop = scrollTopRef.current;
+    }
+  }, [content]);
 
   return (
     <div
@@ -67,7 +53,11 @@ export function MarkdownPreviewPane({ path, visible, onSetView }: Props) {
       <MarkdownViewToggle mode="rendered" onChange={onSetView} />
       {/* The document's own scrollbar: what is below the fold should be visible from the bar, not
           only from trying to scroll (see `.verta-doc-scroll`). */}
-      <div className="verta-doc-scroll flex-1 overflow-auto">
+      <div
+        ref={scrollRef}
+        onScroll={onScroll}
+        className="verta-doc-scroll flex-1 overflow-auto"
+      >
         <div className="markdown-doc px-8 py-6">
           {status.kind === "loading" && (
             <p className="text-[12px] text-muted-foreground">
@@ -92,9 +82,7 @@ export function MarkdownPreviewPane({ path, visible, onSetView }: Props) {
               })}
             </p>
           )}
-          {status.kind === "ready" && (
-            <MarkdownRender content={status.content} path={path} />
-          )}
+          {content !== null && <MarkdownRender content={content} path={path} />}
         </div>
       </div>
     </div>

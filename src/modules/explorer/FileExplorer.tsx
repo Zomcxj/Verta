@@ -40,6 +40,7 @@ import {
 } from "./TreeRow";
 import { InlineInput } from "./InlineInput";
 import {
+  copyPathToClipboard,
   copyToClipboard,
   relativePath,
   revealInFinder,
@@ -1092,7 +1093,7 @@ export const FileExplorer = memo(
                   <ContextMenuSeparator />
                   <ContextMenuItem
                     className={COMPACT_ITEM}
-                    onSelect={() => void copyToClipboard(menuTarget.path)}
+                    onSelect={() => void copyPathToClipboard(menuTarget.path)}
                   >
                     {t("explorer.copyPath")}
                   </ContextMenuItem>
@@ -1181,7 +1182,7 @@ export const FileExplorer = memo(
                   <ContextMenuSeparator />
                   <ContextMenuItem
                     className={COMPACT_ITEM}
-                    onSelect={() => void copyToClipboard(rootPath)}
+                    onSelect={() => void copyPathToClipboard(rootPath)}
                   >
                     {t("explorer.copyPath")}
                   </ContextMenuItem>

@@ -40,6 +40,29 @@ export type SessionListDensity = "standard" | "compact";
  */
 export type SessionGroupByPref = "all" | "tool" | "project";
 
+/**
+ * How often the app asks GitHub for a newer release while it is running, in hours.
+ *
+ * A fixed set rather than a free number: the check is a network read against a public API, and an
+ * interval somebody typed as 0 would be a request loop. Six hours is the default - often enough that
+ * a release is noticed the day it ships, seldom enough that the API sees one read per working day.
+ */
+export const UPDATE_CHECK_HOURS = [1, 2, 3, 6, 12, 24] as const;
+export type UpdateCheckHours = (typeof UPDATE_CHECK_HOURS)[number];
+
+/**
+ * Reads a stored interval back, refusing anything that is not one of the allowed values.
+ *
+ * A hand-edited file, a value a future version wrote, or an old install that never set it all end on
+ * the default: a check loop at a made-up interval is worse than a slightly late check.
+ */
+export function coerceUpdateCheckHours(v: unknown): UpdateCheckHours {
+  return typeof v === "number" &&
+    (UPDATE_CHECK_HOURS as readonly number[]).includes(v)
+    ? (v as UpdateCheckHours)
+    : DEFAULT_PREFERENCES.updateCheckHours;
+}
+
 export const EDITOR_THEMES = [
   "kanagawa",
   "kanagawa-lotus",
@@ -223,6 +246,8 @@ export type Preferences = {
   closeToTray: boolean;
   /** Flash that button when an agent asks for input or finishes. */
   taskbarAttentionFlash: boolean;
+  /** How often the running app checks for a newer release; see `UpdateCheckHours`. */
+  updateCheckHours: UpdateCheckHours;
   /**
    * Send a system notification when an agent is waiting on you, or a turn ends while the
    * window is not in front. The two surfaces have a switch each: the taskbar flash above
@@ -344,6 +369,7 @@ const KEY_SESSION_GROUP_BY = "sessionGroupBy";
 const KEY_AGENT_STATE_COLOURS = "agentStateColours";
 const KEY_CLOSE_TO_TRAY = "closeToTray";
 const KEY_TASKBAR_ATTENTION_FLASH = "taskbarAttentionFlash";
+const KEY_UPDATE_CHECK_HOURS = "updateCheckHours";
 const KEY_DESKTOP_NOTIFICATIONS = "desktopNotifications";
 const KEY_RESTORE_TABS_ON_LAUNCH = "restoreTabsOnLaunch";
 const KEY_TERMINAL_RENDERER = "terminalRenderer";
@@ -436,6 +462,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   agentStateColours: DEFAULT_STATE_COLOURS,
   closeToTray: true,
   taskbarAttentionFlash: true,
+  updateCheckHours: 6,
   desktopNotifications: true,
   // Off by default: restoring a session tab also starts the agent in it, and a session already
   // running somewhere else would then be written by both. A returning user turns the switch on
@@ -583,6 +610,7 @@ export async function loadPreferences(): Promise<Preferences> {
     taskbarAttentionFlash:
       get<boolean>(KEY_TASKBAR_ATTENTION_FLASH) ??
       DEFAULT_PREFERENCES.taskbarAttentionFlash,
+    updateCheckHours: coerceUpdateCheckHours(get<number>(KEY_UPDATE_CHECK_HOURS)),
     desktopNotifications:
       get<boolean>(KEY_DESKTOP_NOTIFICATIONS) ??
       DEFAULT_PREFERENCES.desktopNotifications,
@@ -832,6 +860,12 @@ export async function setCloseToTray(value: boolean): Promise<void> {
 
 export async function setTaskbarAttentionFlash(value: boolean): Promise<void> {
   await writePref(KEY_TASKBAR_ATTENTION_FLASH, value);
+}
+
+export async function setUpdateCheckHours(
+  value: UpdateCheckHours,
+): Promise<void> {
+  await writePref(KEY_UPDATE_CHECK_HOURS, value);
 }
 
 export async function setDesktopNotifications(value: boolean): Promise<void> {
@@ -1112,6 +1146,7 @@ export const PREF_KEY_TO_FIELD: Record<string, PrefKey> = {
   [KEY_AGENT_STATE_COLOURS]: "agentStateColours",
   [KEY_CLOSE_TO_TRAY]: "closeToTray",
   [KEY_TASKBAR_ATTENTION_FLASH]: "taskbarAttentionFlash",
+  [KEY_UPDATE_CHECK_HOURS]: "updateCheckHours",
   [KEY_DESKTOP_NOTIFICATIONS]: "desktopNotifications",
   [KEY_RESTORE_TABS_ON_LAUNCH]: "restoreTabsOnLaunch",
   [KEY_TERMINAL_RENDERER]: "terminalRenderer",

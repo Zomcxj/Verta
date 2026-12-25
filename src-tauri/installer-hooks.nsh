@@ -21,6 +21,12 @@
 !macro NSIS_HOOK_POSTINSTALL
   !insertmacro Verta_RegisterAppUserModelId
 
+  ; A silent install is the in-app update: the app that started it has already quit so its executable
+  ; could be replaced, and nothing else will start it again. The interactive installer ends on the
+  ; finish page, which has its own "Run Verta" box, so this only runs for /S.
+  IfSilent 0 +2
+  Exec '"$INSTDIR\verta.exe"'
+
   WriteRegStr HKCU "Software\Classes\Directory\shell\OpenInVerta" "" "Open in Verta"
   WriteRegStr HKCU "Software\Classes\Directory\shell\OpenInVerta" "Icon" '"$INSTDIR\verta.exe",0'
   WriteRegStr HKCU "Software\Classes\Directory\shell\OpenInVerta" "NoWorkingDirectory" ""
