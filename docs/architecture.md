@@ -83,6 +83,16 @@ terminal. One tab owns one session, and its terminal view resumes the same sessi
 timeout - opencode writes to that database while the pane reads it. claude and pi keep JSONL
 transcripts, read from their tail: `read_tail` takes the last 2 MB and drops the line the window
 cut in half, because the work being looked for is the newest thing in the file.
+Codex reads its thread row through a read-only SQLite connection and pages the rollout JSONL;
+canonical completed-item records avoid duplicates from the model's response records. Live turns,
+approvals, input questions, model choices and context usage use a newline-delimited app-server
+child. Recall interrupts and waits for completion before `thread/revert`, without editing rollout
+files by hand. A revert's leaf references a retained rollout prefix; pages, images, context, statistics
+and recall boundaries all read that same validated logical history. Its terminal starts on demand
+rather than behind the panel. Before starting the CLI, the panel stops admitting writes, drains
+pending work and closes its writer. Returning to the panel requires the terminal's Windows job to
+report no active processes; a shell exit or an ordinary PTY close is not enough. If the job cannot
+be verified (including on non-Windows platforms), the terminal-to-panel handoff is refused.
 
 **Where the running work comes from.** `agent_panel` answers one `SessionPanel` of `jobs`, and the
 strip above the box draws them. There is no row built from a turn's unanswered tool calls: a call is
@@ -94,11 +104,16 @@ records its own work, and the row's `cancel` says whether the pane has a handle 
   with the CLI's own `stop_task` control request, which takes a subagent's id as readily as a
   shell's). A task only counts while this app's own process is up - `own_since` - because the task
   table lives inside the process that launched it.
-- pi: `Async: <agent> [<id>]` in the session file for subagents (a report: `cancel: null`), and for
-  shells the pid the command printed, shown only while that process is still under the pi child
-  this app spawned (`cancel: "pid"`). That check reads the process table through
-  `CreateToolhelp32Snapshot`, so it exists on Windows only: this project ships Windows, and on
-  another platform pi's shell rows are simply never shown rather than shown on trust.
+- pi: `Async: <agent> [<id>]` in the session file for subagents (a report: `cancel: null`), and the
+  pid printed by a backgrounding `bash` call for shells. The pid must be live and its creation time
+  must fall between the recorded call and result. That window alone cannot rule out pid reuse.
+  A stop (`cancel: "pid"`) also requires membership in the current Pi launch's private Windows
+  tracking job, which has no kill-on-close flag. A matching row without this proof, including a
+  shell left behind by a previous launch, is read-only. The stop rereads the transcript, excludes
+  the owner and shim layer, and holds the checked process handles until exit. Other platforms do
+  not show a shell row on trust.
+- Codex: no synthetic job strip; thread tool calls expose no per-job cancellation contract here.
+  Tool calls remain in the transcript and the foreground turn has its own interrupt control.
 
 **Refresh.** Four seconds while the tab is visible and nothing at all while it is hidden; a turn
 ending asks once more. A row's window opens immediately with the record still loading, re-reads
@@ -107,6 +122,28 @@ every 1.5 seconds while it is open, and is a `dialog` with the keyboard going in
 **Failures.** A store that cannot be read is not an empty strip: the failure is shown beside the
 counts and the rows already on screen stay. A stop is sent before its row is hidden, so a request
 the store refused leaves the row in place with the reason.
+
+**Recall.** Native removal succeeds before the panel records a tombstone, restores the message to
+the composer or clears its running state. An error or zero removal is not drawn as success. Live and
+question-answer anchors are refused until history supplies a persisted user block; text and timestamps
+are never used to guess its identity. All tombstones match exact ids, not messages with the same words.
+Pi holds one session gate across owner close and JSONL rewrite, excluding startup, state and send;
+only the owner and its known launcher layer are closed, preserving background work. A shim's
+verified children are captured before its stdin is released. A failed capture retains stdin for
+retry; later failures retain the checked handles. Neither an empty snapshot nor EOF alone proves
+that Pi exited. An explicit close invalidates queued state and send requests, while app shutdown
+blocks new owners and waits for in-flight ownership changes before draining the registries.
+Recall removes hidden tool results matched to removed calls on the active Pi branch. It repairs
+only parent links affected by that removal, preserving unrelated raw JSONL lines and existing
+dangling links.
+Claude recall still closes its full process tree, so background Claude tasks do not survive it; the
+Pi preservation guarantee must not be generalized to Claude.
+
+Codex revert lineage separates the owning conversation id in each segment header from the source
+rollout id in `history_base`: a repeated revert can reference the prior segment's filename suffix.
+The source still has to belong to the same conversation and pass the byte/ordinal cutoff checks.
+Its turn-stat pairing stamp comes from the final rendered canonical item, or the legacy item for a
+legacy-only range, not the later duplicate record; native duration and writing windows are unchanged.
 
 ## No built-in agent
 

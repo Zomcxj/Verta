@@ -28,7 +28,7 @@ mod imp {
     use super::TaskbarAttention;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FLASHW_ALL, FLASHWINFO, FLASHW_TIMERNOFG, FlashWindowEx,
+        FlashWindowEx, FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG,
     };
 
     /// How many times "done" flashes. Enough to notice, few enough to ignore.
@@ -60,7 +60,9 @@ mod imp {
 
     fn hwnd_of(window: &tauri::WebviewWindow) -> Result<HWND, String> {
         // Same accessor `vibrancy.rs` uses: Tauri hands back the raw HWND.
-        let hwnd = window.hwnd().map_err(|e| format!("no window handle: {e}"))?;
+        let hwnd = window
+            .hwnd()
+            .map_err(|e| format!("no window handle: {e}"))?;
         Ok(hwnd.0 as HWND)
     }
 }
@@ -71,7 +73,10 @@ mod imp {
 mod imp {
     use super::TaskbarAttention;
 
-    pub fn flash(_window: &tauri::WebviewWindow, _attention: TaskbarAttention) -> Result<(), String> {
+    pub fn flash(
+        _window: &tauri::WebviewWindow,
+        _attention: TaskbarAttention,
+    ) -> Result<(), String> {
         Ok(())
     }
 }

@@ -107,7 +107,10 @@ pub(crate) fn claude_defaults() -> ClaudeDefaults {
 /// The CLI's own levels, with nothing read from a settings file.
 fn empty_defaults() -> ClaudeDefaults {
     ClaudeDefaults {
-        efforts: EFFORT_LEVELS.iter().map(|level| level.to_string()).collect(),
+        efforts: EFFORT_LEVELS
+            .iter()
+            .map(|level| level.to_string())
+            .collect(),
         ..ClaudeDefaults::default()
     }
 }
@@ -336,11 +339,7 @@ pub(crate) fn user_line_with(
 ///
 /// An allow carries the input back (the CLI takes `updatedInput` as the arguments to run, so
 /// omitting it would drop them), and a deny carries a sentence the agent can read.
-pub(crate) fn control_response(
-    request_id: &str,
-    allow: bool,
-    input: Option<Value>,
-) -> String {
+pub(crate) fn control_response(request_id: &str, allow: bool, input: Option<Value>) -> String {
     let decision = if allow {
         let mut body = serde_json::json!({ "behavior": "allow" });
         if let Some(input) = input {
@@ -589,10 +588,7 @@ fn spawn(
     let mut child = command
         .spawn()
         .map_err(|error| format!("cannot start claude: {error}"))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or("claude started without a stdin")?;
+    let stdin = child.stdin.take().ok_or("claude started without a stdin")?;
     let stdout = child
         .stdout
         .take()
@@ -600,17 +596,20 @@ fn spawn(
 
     let watched = session_id.to_string();
     let pid = child.id();
-    registry.insert(watched.clone(), Session {
-        child,
-        stdin,
-        options: options.clone(),
-        pending: Vec::new(),
-        // Started with the flag when the reader picked a mode, otherwise on the user's setting,
-        // which is what the CLI's own `init` line will correct.
-        mode: options.permission.clone(),
-        turn: false,
-        started_ms: super::claude_status::now_ms(),
-    });
+    registry.insert(
+        watched.clone(),
+        Session {
+            child,
+            stdin,
+            options: options.clone(),
+            pending: Vec::new(),
+            // Started with the flag when the reader picked a mode, otherwise on the user's setting,
+            // which is what the CLI's own `init` line will correct.
+            mode: options.permission.clone(),
+            turn: false,
+            started_ms: super::claude_status::now_ms(),
+        },
+    );
     let handle = app.clone();
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
@@ -620,7 +619,10 @@ fn spawn(
                 continue;
             }
             let mut registry = sessions().lock().expect("claude sessions");
-            let Some(session) = registry.get_mut(&watched).filter(|session| session.child.id() == pid) else {
+            let Some(session) = registry
+                .get_mut(&watched)
+                .filter(|session| session.child.id() == pid)
+            else {
                 break;
             };
             remember_pending(&mut session.pending, &line);
@@ -662,24 +664,23 @@ fn spawn(
         // The process is gone (finished, stopped, or crashed). Whatever it was waiting on is
         // moot, and the entry must not outlive it.
         let mut registry = sessions().lock().expect("claude sessions");
-        if registry.get(&watched).is_some_and(|session| session.child.id() != pid) {
+        if registry
+            .get(&watched)
+            .is_some_and(|session| session.child.id() != pid)
+        {
             return;
         }
         if let Some(mut session) = registry.remove(&watched) {
             let _ = session.child.try_wait();
         }
-        let _ = handle.emit(
-            "claude://exit",
-            serde_json::json!({ "sessionId": watched }),
-        );
+        let _ = handle.emit("claude://exit", serde_json::json!({ "sessionId": watched }));
     });
     Ok(())
 }
 
 /// Whether this line is the CLI's end-of-turn record.
 fn is_result_line(line: &str) -> bool {
-    serde_json::from_str::<Value>(line)
-        .is_ok_and(|value| value["type"].as_str() == Some("result"))
+    serde_json::from_str::<Value>(line).is_ok_and(|value| value["type"].as_str() == Some("result"))
 }
 
 /// The background work this process itself was told it started.
@@ -710,7 +711,8 @@ fn owned_task_ids(line: &str) -> Vec<String> {
 }
 
 fn owned() -> &'static Mutex<HashMap<String, std::collections::HashSet<String>>> {
-    static OWNED: OnceLock<Mutex<HashMap<String, std::collections::HashSet<String>>>> = OnceLock::new();
+    static OWNED: OnceLock<Mutex<HashMap<String, std::collections::HashSet<String>>>> =
+        OnceLock::new();
     OWNED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -746,7 +748,9 @@ fn reported_mode(line: &str) -> Option<String> {
         return value["permissionMode"].as_str().map(str::to_string);
     }
     if kind == "control_response" {
-        return value["response"]["response"]["mode"].as_str().map(str::to_string);
+        return value["response"]["response"]["mode"]
+            .as_str()
+            .map(str::to_string);
     }
     None
 }
@@ -764,7 +768,10 @@ fn remember_pending(pending: &mut Vec<PermissionRequest>, line: &str) {
         return;
     };
     let kind = value["type"].as_str().unwrap_or_default();
-    if !matches!(kind, "control_request" | "control_cancel_request" | "result") {
+    if !matches!(
+        kind,
+        "control_request" | "control_cancel_request" | "result"
+    ) {
         return;
     }
     if kind == "result" {
@@ -823,7 +830,9 @@ pub async fn claude_send(
         refuse_if_busy(busy_now().as_deref(), &session_id)?;
         spawn(&app, &session_id, &cwd, &options, &mut registry)?;
     }
-    let session = registry.get_mut(&session_id).ok_or("claude is not running for this session")?;
+    let session = registry
+        .get_mut(&session_id)
+        .ok_or("claude is not running for this session")?;
     // The turn is in flight from the moment the message is written: the CLI queues it behind a
     // turn it is already running, and answers with one `result` line either way.
     session.turn = true;
@@ -905,18 +914,25 @@ pub async fn claude_permission_reply(
     let session = registry
         .get_mut(&session_id)
         .ok_or("claude is not running for this session")?;
-    let index = session.pending.iter().position(|request| request.id == request_id)
+    let index = session
+        .pending
+        .iter()
+        .position(|request| request.id == request_id)
         .ok_or("the Claude request is no longer pending")?;
     let request = &session.pending[index];
     let input = match (allow, request.action.as_str(), answers) {
-        (true, QUESTION_TOOL, Some(answers)) => {
-            Some(answered_question_input(request.input.clone().unwrap_or(Value::Null), answers)?)
-        }
+        (true, QUESTION_TOOL, Some(answers)) => Some(answered_question_input(
+            request.input.clone().unwrap_or(Value::Null),
+            answers,
+        )?),
         (true, QUESTION_TOOL, None) => return Err("the Claude question needs an answer".into()),
         (_, _, Some(_)) => return Err("this Claude request does not accept answers".into()),
         _ => request.input.clone(),
     };
-    write_stream_line(&mut session.stdin, &control_response(&request_id, allow, input))?;
+    write_stream_line(
+        &mut session.stdin,
+        &control_response(&request_id, allow, input),
+    )?;
     session.pending.remove(index);
     Ok(())
 }
@@ -984,6 +1000,10 @@ pub async fn claude_set_effort(session_id: String, effort: String) -> Result<(),
             .expect("claude sessions")
             .remove(&session_id);
         if let Some(session) = session {
+            recently_closed()
+                .lock()
+                .expect("claude close times")
+                .insert(session_id.clone(), Instant::now());
             kill_tree(session.child.id());
         }
     }
@@ -1014,12 +1034,16 @@ fn next_request_id() -> u64 {
 pub async fn claude_state(session_id: String) -> Result<ClaudeState, String> {
     let registry = sessions().lock().expect("claude sessions");
     let session = registry.get(&session_id);
-    let busy = session.is_none() && !just_closed(&session_id) && is_busy(busy_now().as_deref(), &session_id);
+    let busy = session.is_none()
+        && !just_closed(&session_id)
+        && is_busy(busy_now().as_deref(), &session_id);
     Ok(ClaudeState {
         installed: claude_program().is_some(),
         running: session.is_some_and(|session| session.turn),
         busy,
-        pending: session.map(|session| session.pending.clone()).unwrap_or_default(),
+        pending: session
+            .map(|session| session.pending.clone())
+            .unwrap_or_default(),
         // A running process is the authority; a session with none shows what it will start with.
         permission: session
             .and_then(|session| session.mode.clone())
@@ -1049,8 +1073,468 @@ pub fn kill_all() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    // Re-enter only this inert test, never an agent or application startup. The child supplies
+    // a real ChildStdin and records its bytes exclusively inside the fixture's temporary directory.
+    #[test]
+    #[ignore = "stdin recorder used only by the isolated permission command tests"]
+    fn claude_permission_reply_stdin_recorder() {
+        let output = std::env::var_os("VERTA_CLAUDE_PERMISSION_TEST_OUTPUT")
+            .expect("isolated recorder output path");
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line).unwrap();
+        std::fs::write(output, line).unwrap();
+    }
+
+    struct PermissionReplyFixture {
+        id: String,
+        directory: tempfile::TempDir,
+    }
+
+    pub(crate) fn native_pending_count(session_id: &str) -> usize {
+        sessions().lock().unwrap()[session_id].pending.len()
+    }
+
+    impl PermissionReplyFixture {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().expect("isolated permission output directory");
+            let id = format!(
+                "isolated-claude-permission-{}-{}",
+                std::process::id(),
+                next_request_id()
+            );
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "modules::agent_sessions::claude_chat::tests::claude_permission_reply_stdin_recorder",
+                    "--ignored",
+                ])
+                .env(
+                    "VERTA_CLAUDE_PERMISSION_TEST_OUTPUT",
+                    directory.path().join("stdin"),
+                )
+                .current_dir(directory.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn inert stdin recorder");
+            let stdin = child.stdin.take().unwrap();
+            let session = Session {
+                child,
+                stdin,
+                options: ClaudeOptions::default(),
+                pending: vec![PermissionRequest {
+                    id: "question-request".into(),
+                    action: QUESTION_TOOL.into(),
+                    resources: Vec::new(),
+                    message: None,
+                    input: Some(serde_json::json!({ "questions": [
+                        { "question": "Format?", "options": [{ "label": "Brief" }] },
+                        { "question": "Sections?", "multiSelect": true },
+                    ] })),
+                }],
+                mode: None,
+                turn: true,
+                started_ms: 0,
+            };
+            let previous = sessions().lock().unwrap().insert(id.clone(), session);
+            assert!(previous.is_none());
+            Self { id, directory }
+        }
+
+        async fn reply(&self, decision: &str) -> Result<(), String> {
+            claude_permission_reply(
+                self.id.clone(),
+                "question-request".into(),
+                decision.into(),
+                (decision == "allow").then(|| {
+                    vec![vec!["Brief\ncustom".into()], vec!["API".into(), "Notes".into()]]
+                }),
+            )
+            .await
+        }
+
+        fn pending(&self) -> Vec<PermissionRequest> {
+            sessions().lock().unwrap()[&self.id].pending.clone()
+        }
+
+        fn recorded(&self) -> String {
+            let status = sessions()
+                .lock()
+                .unwrap()
+                .get_mut(&self.id)
+                .unwrap()
+                .child
+                .wait()
+                .expect("wait for inert recorder");
+            assert!(status.success());
+            std::fs::read_to_string(self.directory.path().join("stdin")).unwrap()
+        }
+    }
+
+    impl Drop for PermissionReplyFixture {
+        fn drop(&mut self) {
+            let session = sessions().lock().unwrap().remove(&self.id);
+            if let Some(mut session) = session {
+                let _ = session.child.kill();
+                let _ = session.child.wait();
+            }
+        }
+    }
+
+    pub(crate) struct NativeFixture {
+        fixture: PermissionReplyFixture,
+        skip: bool,
+        stale: bool,
+        ui: bool,
+    }
+
+    impl NativeFixture {
+        pub fn new_ui_retry() -> Self {
+            let fixture = Self::new_ui(false);
+            let mut registry = sessions().lock().unwrap();
+            let child = &mut registry.get_mut(&fixture.fixture.id).unwrap().child;
+            child.kill().unwrap();
+            child.wait().unwrap();
+            fixture
+        }
+
+        pub fn new_retry() -> Self {
+            let fixture = Self::new(false);
+            let mut registry = sessions().lock().unwrap();
+            let child = &mut registry.get_mut(&fixture.fixture.id).unwrap().child;
+            child.kill().unwrap();
+            child.wait().unwrap();
+            fixture
+        }
+
+        pub fn recovery(&self) -> Box<dyn FnOnce() + Send> {
+            let id = self.fixture.id.clone();
+            let directory = self.fixture.directory.path().to_path_buf();
+            let before = serde_json::to_value(self.fixture.pending()).unwrap();
+            Box::new(move || {
+                let mut registry = sessions().lock().unwrap();
+                let session = registry.get_mut(&id).unwrap();
+                assert_eq!(serde_json::to_value(&session.pending).unwrap(), before);
+                assert!(!directory.join("stdin").exists(), "failed write delivered no stdin");
+                let mut child = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "modules::agent_sessions::claude_chat::tests::claude_permission_reply_stdin_recorder", "--ignored"])
+                    .env("VERTA_CLAUDE_PERMISSION_TEST_OUTPUT", directory.join("stdin"))
+                    .current_dir(&directory)
+                    .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+                    .spawn().expect("restore inert Claude recorder");
+                session.stdin = child.stdin.take().unwrap();
+                session.child = child;
+            })
+        }
+
+        pub fn new(skip: bool) -> Self {
+            Self {
+                fixture: PermissionReplyFixture::new(),
+                skip,
+                stale: false,
+                ui: false,
+            }
+        }
+
+        pub fn new_stale() -> Self {
+            Self {
+                fixture: PermissionReplyFixture::new(),
+                skip: false,
+                stale: true,
+                ui: false,
+            }
+        }
+
+        pub fn new_ui(skip: bool) -> Self {
+            let mut fixture = Self::new(skip);
+            fixture.ui = true;
+            fixture
+        }
+
+        pub fn command(&self) -> &'static str {
+            "claude_permission_reply"
+        }
+
+        pub fn body(&self) -> Value {
+            if self.stale {
+                return serde_json::json!({
+                    "sessionId": self.fixture.id,
+                    "requestId": "stale-request",
+                    "decision": "allow",
+                    "answers": [["Brief\ncustom"], ["API", "Notes"]],
+                });
+            }
+            let (decision, answers) = if self.skip {
+                ("deny", Value::Null)
+            } else {
+                (
+                    "allow",
+                    if self.ui {
+                        serde_json::json!([["Brief"], ["API", "Notes"]])
+                    } else {
+                        serde_json::json!([["Brief\ncustom"], ["API", "Notes"]])
+                    },
+                )
+            };
+            serde_json::json!({
+                "sessionId": self.fixture.id,
+                "requestId": "question-request",
+                "decision": decision,
+                "answers": answers,
+            })
+        }
+
+        pub fn verify(&self) {
+            if self.stale {
+                let pending = self.fixture.pending();
+                assert_eq!(pending.len(), 1, "stale reply must retain pending Claude request");
+                assert_eq!(pending[0].id, "question-request");
+                assert!(
+                    !self.fixture.directory.path().join("stdin").exists(),
+                    "stale reply must write nothing to Claude stdin"
+                );
+                return;
+            }
+            assert!(self.fixture.pending().is_empty());
+            let expected = if self.skip {
+                serde_json::json!({
+                    "type": "control_response",
+                    "response": { "subtype": "success", "request_id": "question-request", "response": {
+                        "behavior": "deny",
+                        "message": "The reader declined this tool call in the chat pane.",
+                    } },
+                })
+            } else {
+                serde_json::json!({
+                    "type": "control_response",
+                    "response": { "subtype": "success", "request_id": "question-request", "response": {
+                        "behavior": "allow", "updatedInput": {
+                            "questions": [
+                                { "question": "Format?", "options": [{ "label": "Brief" }] },
+                                { "question": "Sections?", "multiSelect": true },
+                            ],
+                            "answers": if self.ui {
+                                serde_json::json!({ "Format?": "Brief", "Sections?": "API, Notes" })
+                            } else {
+                                serde_json::json!({ "Format?": "Brief\ncustom", "Sections?": "API, Notes" })
+                            },
+                        },
+                    } },
+                })
+            };
+            assert_eq!(self.fixture.recorded(), format!("{expected}\n"));
+        }
+    }
+
+    #[test]
+    fn claude_reply_dispatcher_deserializes_arguments_and_reaches_registry() {
+        let fixture = PermissionReplyFixture::new();
+        let app = tauri::test::mock_builder()
+            .invoke_handler(tauri::generate_handler![claude_permission_reply])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let invoke = |body| tauri::webview::InvokeRequest {
+            cmd: "claude_permission_reply".into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: "http://tauri.localhost".parse().unwrap(),
+            body: tauri::ipc::InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: tauri::test::INVOKE_KEY.into(),
+        };
+        let body = serde_json::json!({
+            "sessionId": fixture.id, "requestId": "question-request", "decision": "allow",
+            "answers": [["Brief\ncustom"], ["API", "Notes"]],
+        });
+        let before = serde_json::to_value(fixture.pending()).unwrap();
+        for (key, value) in [
+            ("sessionId", Value::Null),
+            ("requestId", Value::Null),
+            ("decision", Value::Null),
+            ("answers", serde_json::json!(["not a nested array"])),
+        ] {
+            let mut malformed = body.clone();
+            malformed[key] = value;
+            let error = tauri::test::get_ipc_response(&webview, invoke(malformed)).unwrap_err();
+            assert!(
+                error.as_str().unwrap().contains(key),
+                "unexpected argument error: {error}"
+            );
+            assert_eq!(serde_json::to_value(fixture.pending()).unwrap(), before);
+        }
+        let mut stale = body.clone();
+        stale["requestId"] = serde_json::json!("stale-request");
+        tauri::test::assert_ipc_response(
+            &webview,
+            invoke(stale),
+            Err::<Value, _>(serde_json::json!("the Claude request is no longer pending")),
+        );
+        assert_eq!(serde_json::to_value(fixture.pending()).unwrap(), before);
+        tauri::test::assert_ipc_response(
+            &webview,
+            invoke(body.clone()),
+            Ok::<_, Value>(Value::Null),
+        );
+        assert!(fixture.pending().is_empty());
+        let expected = serde_json::json!({
+            "type": "control_response",
+            "response": { "subtype": "success", "request_id": "question-request", "response": {
+                "behavior": "allow", "updatedInput": {
+                    "questions": [
+                        { "question": "Format?", "options": [{ "label": "Brief" }] },
+                        { "question": "Sections?", "multiSelect": true },
+                    ],
+                    "answers": { "Format?": "Brief\ncustom", "Sections?": "API, Notes" },
+                },
+            } },
+        });
+        assert_eq!(fixture.recorded(), format!("{expected}\n"));
+        tauri::test::assert_ipc_response(
+            &webview,
+            invoke(body),
+            Err::<Value, _>(serde_json::json!("the Claude request is no longer pending")),
+        );
+        assert!(fixture.pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn claude_permission_reply_submit_writes_exact_jsonl_and_removes_pending() {
+        let fixture = PermissionReplyFixture::new();
+        assert_eq!(fixture.reply("allow").await, Ok(()));
+        assert!(fixture.pending().is_empty());
+        let expected = serde_json::json!({
+            "type": "control_response",
+            "response": { "subtype": "success", "request_id": "question-request", "response": {
+                "behavior": "allow", "updatedInput": {
+                    "questions": [
+                        { "question": "Format?", "options": [{ "label": "Brief" }] },
+                        { "question": "Sections?", "multiSelect": true },
+                    ],
+                    "answers": { "Format?": "Brief\ncustom", "Sections?": "API, Notes" },
+                },
+            } },
+        });
+        assert_eq!(fixture.recorded(), format!("{expected}\n"));
+        assert_eq!(
+            fixture.reply("allow").await,
+            Err("the Claude request is no longer pending".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_permission_reply_deny_writes_exact_jsonl_and_removes_pending() {
+        let fixture = PermissionReplyFixture::new();
+        assert_eq!(fixture.reply("deny").await, Ok(()));
+        assert!(fixture.pending().is_empty());
+        let expected = serde_json::json!({
+            "type": "control_response",
+            "response": { "subtype": "success", "request_id": "question-request", "response": {
+                "behavior": "deny",
+                "message": "The reader declined this tool call in the chat pane.",
+            } },
+        });
+        assert_eq!(fixture.recorded(), format!("{expected}\n"));
+    }
+
+    #[tokio::test]
+    async fn claude_permission_reply_failed_write_retains_pending() {
+        let fixture = PermissionReplyFixture::new();
+        {
+            let mut registry = sessions().lock().unwrap();
+            let child = &mut registry.get_mut(&fixture.id).unwrap().child;
+            child.kill().expect("close fake child's pipe");
+            child.wait().expect("confirm fake child's pipe is closed");
+        }
+        let before = serde_json::to_value(fixture.pending()).unwrap();
+        let error = fixture.reply("allow").await.unwrap_err();
+        assert!(error.starts_with("cannot write to claude:"), "{error}");
+        assert_eq!(serde_json::to_value(fixture.pending()).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn claude_permission_reply_stale_id_preserves_other_pending_request() {
+        let fixture = PermissionReplyFixture::new();
+        let before = serde_json::to_value(fixture.pending()).unwrap();
+        assert_eq!(
+            claude_permission_reply(
+                fixture.id.clone(),
+                "stale-request".into(),
+                "deny".into(),
+                None,
+            )
+            .await,
+            Err("the Claude request is no longer pending".into())
+        );
+        assert_eq!(serde_json::to_value(fixture.pending()).unwrap(), before);
+        assert_eq!(fixture.reply("deny").await, Ok(()));
+        let recorded: Value = serde_json::from_str(&fixture.recorded()).unwrap();
+        assert_eq!(recorded["response"]["request_id"], "question-request");
+    }
+
+    #[test]
+    #[ignore = "requires captured ChatPane IPC fixture and an isolated output directory"]
+    fn question_ipc_probe_claude() {
+        let fixture = std::env::var_os("VERTA_QUESTION_IPC_FIXTURE").expect("IPC fixture path");
+        let calls: Vec<Value> =
+            serde_json::from_slice(&std::fs::read(fixture).expect("read IPC fixture"))
+                .expect("IPC fixture array");
+        assert_eq!(calls.len(), 6, "submit and skip for each agent");
+        let calls: Vec<_> = calls
+            .iter()
+            .filter(|call| call["command"] == "claude_permission_reply")
+            .collect();
+        assert_eq!(calls.len(), 2);
+        let input = serde_json::json!({ "questions": [
+            { "question": "Format?", "options": [{ "label": "Brief" }, { "label": "Detailed" }] },
+            { "question": "Sections?", "multiSelect": true, "options": [{ "label": "API" }, { "label": "Notes" }] },
+        ] });
+        let mut output = Vec::new();
+        for (call, skip) in calls.into_iter().zip([false, true]) {
+            let request_id = if skip { "req-skip" } else { "req-submit" };
+            let decision = if skip { "deny" } else { "allow" };
+            let answers = if skip {
+                Value::Null
+            } else {
+                serde_json::json!([["Brief"], ["API", "Notes"]])
+            };
+            assert_eq!(
+                call["args"],
+                serde_json::json!({
+                    "sessionId": "isolated-claude", "requestId": request_id,
+                    "decision": decision, "answers": answers,
+                })
+            );
+            let args = &call["args"];
+            let allow = args["decision"] == "allow";
+            let updated = if allow {
+                answered_question_input(
+                    input.clone(),
+                    serde_json::from_value(args["answers"].clone()).expect("Claude answer arrays"),
+                )
+                .expect("convert captured Claude answer")
+            } else {
+                input.clone()
+            };
+            let line = control_response(args["requestId"].as_str().unwrap(), allow, Some(updated));
+            output.push(serde_json::from_str::<Value>(&line).expect("parse Claude JSONL response"));
+        }
+        let directory = std::path::PathBuf::from(
+            std::env::var_os("VERTA_QUESTION_RPC_OUTPUT").expect("RPC output directory"),
+        );
+        std::fs::create_dir_all(&directory).expect("create probe output directory");
+        std::fs::write(
+            directory.join("claude.json"),
+            serde_json::to_vec_pretty(&output).unwrap(),
+        )
+        .expect("write Claude probe output");
+    }
 
     #[test]
     fn a_mode_the_cli_reports_is_read_from_the_lines_that_carry_it() {
@@ -1162,7 +1646,11 @@ mod tests {
             .position(|arg| arg == "--permission-mode")
             .expect("mode flag");
         assert_eq!(args[mode + 1], "acceptEdits");
-        assert_eq!(args[args.len() - 2], "--resume", "still the argument before the session");
+        assert_eq!(
+            args[args.len() - 2],
+            "--resume",
+            "still the argument before the session"
+        );
     }
 
     #[test]
@@ -1188,12 +1676,18 @@ mod tests {
                 permission: None,
             },
         );
-        let effort = args.iter().position(|arg| arg == "--effort").expect("effort");
+        let effort = args
+            .iter()
+            .position(|arg| arg == "--effort")
+            .expect("effort");
         assert_eq!(args[effort + 1], "high");
         let model = args.iter().position(|arg| arg == "--model").expect("model");
         assert_eq!(args[model + 1], "opus");
         // `--resume` stays last: it is the argument the whole list exists to reach.
-        assert_eq!(args.last().map(String::as_str), Some("2f1c0b1e-0000-4000-8000-000000000000"));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("2f1c0b1e-0000-4000-8000-000000000000")
+        );
         assert_eq!(args[args.len() - 2], "--resume");
     }
 
@@ -1268,8 +1762,7 @@ mod tests {
 
     #[test]
     fn a_set_model_request_is_a_control_request_the_cli_answers() {
-        let value: Value =
-            serde_json::from_str(&set_model_request("req_1", "opus")).expect("json");
+        let value: Value = serde_json::from_str(&set_model_request("req_1", "opus")).expect("json");
         assert_eq!(value["type"], "control_request");
         assert_eq!(value["request_id"], "req_1");
         assert_eq!(value["request"]["subtype"], "set_model");
@@ -1286,7 +1779,10 @@ mod tests {
             value["message"]["content"][0]["text"],
             "hello \"world\"\nsecond line"
         );
-        assert!(!line.contains('\n'), "one line, or the stream desynchronises");
+        assert!(
+            !line.contains('\n'),
+            "one line, or the stream desynchronises"
+        );
     }
 
     #[test]
@@ -1346,7 +1842,10 @@ mod tests {
             ],
             "metadata": { "source": "test" }
         });
-        let answers = vec![vec!["Brief".into()], vec!["Intro".into(), "Appendix".into()]];
+        let answers = vec![
+            vec!["Brief".into()],
+            vec!["Intro".into(), "Appendix".into()],
+        ];
         let updated = answered_question_input(input.clone(), answers).expect("valid answers");
         assert_eq!(updated["questions"], input["questions"]);
         assert_eq!(updated["metadata"], input["metadata"]);
@@ -1366,17 +1865,14 @@ mod tests {
     fn an_effort_level_that_was_cleared_stops_being_passed_on() {
         // Choosing "your own setting" must remove the flag, not pin whatever was chosen before.
         let id = "test-effort-cleared";
-        choices()
-            .lock()
-            .expect("choices")
-            .insert(
-                id.to_string(),
-                ClaudeOptions {
-                    model: None,
-                    effort: Some("max".to_string()),
-                    permission: None,
-                },
-            );
+        choices().lock().expect("choices").insert(
+            id.to_string(),
+            ClaudeOptions {
+                model: None,
+                effort: Some("max".to_string()),
+                permission: None,
+            },
+        );
         assert!(claude_args(id, &options_of(id)).contains(&"--effort".to_string()));
         let cleared = ClaudeOptions {
             model: None,
@@ -1456,6 +1952,46 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn changing_effort_marks_the_killed_process_as_recently_closed() {
+        let id = "test-effort-restart-close-window";
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn disposable process");
+        let pid = child.id();
+        let stdin = child.stdin.take().expect("stdin");
+        sessions().lock().expect("sessions").insert(
+            id.to_string(),
+            Session {
+                child,
+                stdin,
+                options: ClaudeOptions::default(),
+                pending: Vec::new(),
+                mode: None,
+                turn: true,
+                started_ms: super::super::claude_status::now_ms(),
+            },
+        );
+
+        claude_set_effort(id.to_string(), "high".to_string())
+            .await
+            .expect("change effort");
+        let close_window_active = just_closed(id);
+        kill_tree(pid);
+        choices().lock().expect("choices").remove(id);
+        recently_closed().lock().expect("closed times").remove(id);
+
+        assert!(
+            close_window_active,
+            "state must ignore the killed process's stale busy file"
+        );
     }
 
     #[test]

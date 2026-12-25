@@ -280,7 +280,11 @@ fn read_session(file: &Path, parent: Option<&str>) -> Result<Option<AgentSession
         // The name is the one thing the beginning of a transcript cannot be trusted for: a rename
         // appends its own line, and on a long session that line is at the very end. The end is read
         // only when the prefix stopped short of it, so a small session pays nothing extra.
-        let tail = if truncated { read_tail(file)? } else { String::new() };
+        let tail = if truncated {
+            read_tail(file)?
+        } else {
+            String::new()
+        };
         match parent {
             Some(_) => subagent_title(file, &prefix, &tail).unwrap_or_else(|| id.clone()),
             None => title_from(&prefix, &tail).unwrap_or_else(|| id.clone()),
@@ -488,7 +492,10 @@ fn session_stats(file: &Path) -> SessionStats {
 
 /// When a line happened. The transcript writes ISO-8601 UTC on its conversation events.
 fn stamp_of(value: &Value) -> Option<i64> {
-    value.get("timestamp").and_then(Value::as_str).and_then(iso_ms)
+    value
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(iso_ms)
 }
 
 fn parse_line(line: &str) -> Option<Value> {
@@ -786,8 +793,7 @@ mod tests {
         std::fs::write(&path, body).expect("write");
         let payload = list_at(dir.path()).expect("应能列出");
         assert_eq!(
-            payload.sessions[0].title,
-            "对E:\\GitPro 中项目分析分类打分",
+            payload.sessions[0].title, "对E:\\GitPro 中项目分析分类打分",
             "第一条人话就是名字，<system-reminder> 那条不算"
         );
     }
@@ -815,7 +821,11 @@ mod tests {
             payload.sessions[0].title, "看看这个仓库",
             "只有机器标记时，最后一条 prompt 就是能拿到的最好名字"
         );
-        assert_eq!(payload.sessions[0].stats.turns, Some(0), "跑命令不是用户开的一轮");
+        assert_eq!(
+            payload.sessions[0].stats.turns,
+            Some(0),
+            "跑命令不是用户开的一轮"
+        );
 
         // And with nothing at all to name it, the id is the last resort - never an empty row.
         let dir2 = tempfile::tempdir().expect("temp dir");
@@ -932,7 +942,11 @@ mod tests {
         write_session(&project, "good", "");
         // A transcript with no cwd anywhere: it cannot be placed, and it is said so rather than
         // guessed from the flattened directory name.
-        write_file(&project, "bad.jsonl", "{\"type\":\"mode\",\"sessionId\":\"bad\"}\n");
+        write_file(
+            &project,
+            "bad.jsonl",
+            "{\"type\":\"mode\",\"sessionId\":\"bad\"}\n",
+        );
         // And one that is not JSON at all.
         write_file(&project, "junk.jsonl", "not json at all\n");
         let payload = list_at(dir.path()).expect("应能列出");
@@ -952,7 +966,10 @@ mod tests {
             "{\"type\":\"system\",\"cwd\":\"C:\\\\x\",\"timestamp\":\"2026-11-13T01:05:59.276Z\"}\n",
         );
         let payload = list_at(dir.path()).expect("应能列出");
-        assert_eq!(payload.sessions[0].id, "9f1c2d3e-0000-4000-8000-000000000000");
+        assert_eq!(
+            payload.sessions[0].id,
+            "9f1c2d3e-0000-4000-8000-000000000000"
+        );
     }
 
     #[test]
@@ -963,8 +980,12 @@ mod tests {
         for project in ["C--Users-cxj-Desktop", "C--Users-cxj-Desktop-dsh"] {
             let path = dir.path().join(project);
             write_session(&path, "s1", "");
-            write_file(&path.join("s1/subagents"), "agent-abc.jsonl", "{}
-");
+            write_file(
+                &path.join("s1/subagents"),
+                "agent-abc.jsonl",
+                "{}
+",
+            );
         }
         delete_at(dir.path(), "s1").expect("应能删除");
         for project in ["C--Users-cxj-Desktop", "C--Users-cxj-Desktop-dsh"] {
@@ -980,13 +1001,20 @@ mod tests {
         for project in ["C--Users-cxj-Desktop", "C--Users-cxj-Desktop-dsh"] {
             let path = dir.path().join(project);
             write_session(&path, "s1", "");
-            write_file(&path.join("s1/subagents"), "agent-abc.jsonl", "{}
-");
+            write_file(
+                &path.join("s1/subagents"),
+                "agent-abc.jsonl",
+                "{}
+",
+            );
         }
         delete_at(dir.path(), "abc").expect("应能删除");
         for project in ["C--Users-cxj-Desktop", "C--Users-cxj-Desktop-dsh"] {
             let path = dir.path().join(project);
-            assert!(!path.join("s1/subagents/agent-abc.jsonl").exists(), "{project} 的副本还在");
+            assert!(
+                !path.join("s1/subagents/agent-abc.jsonl").exists(),
+                "{project} 的副本还在"
+            );
             // The session it belonged to is untouched: only the subagent was asked for.
             assert!(path.join("s1.jsonl").exists(), "{project} 的会话被误删");
         }
@@ -1041,7 +1069,9 @@ mod tests {
             "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}
 ",
         );
-        assert!(context_usage_at(dir.path(), "s-empty").expect("should read").is_none());
+        assert!(context_usage_at(dir.path(), "s-empty")
+            .expect("should read")
+            .is_none());
         // An id that is not on disk at all is an error, the same as every other read here: the
         // caller is told its id is wrong rather than handed a zero it could mistake for an answer.
         assert!(context_usage_at(dir.path(), "nope").is_err());
@@ -1098,12 +1128,11 @@ mod tests {
         assert_eq!(report.events[1].model.as_deref(), Some("claude-sonnet-4-5"));
 
         // A range start keeps what is inside it and drops the rest, which is what a window asks for.
-        let ranged =
-            usage_events_at(
-                &[dir.path().to_path_buf()],
-                Some(report.events[1].at_ms),
-                &mut Default::default(),
-            );
+        let ranged = usage_events_at(
+            &[dir.path().to_path_buf()],
+            Some(report.events[1].at_ms),
+            &mut Default::default(),
+        );
         assert_eq!(ranged.events.len(), 1);
         assert_eq!(ranged.events[0].model.as_deref(), Some("claude-sonnet-4-5"));
     }
@@ -1129,7 +1158,11 @@ mod tests {
         assert!(report.failures.is_empty(), "{:?}", report.failures);
         assert_eq!(report.events.len(), 2, "{:?}", report.events);
         assert_eq!(
-            report.events.iter().map(|event| event.tokens.total()).sum::<u64>(),
+            report
+                .events
+                .iter()
+                .map(|event| event.tokens.total())
+                .sum::<u64>(),
             118
         );
     }
@@ -1152,7 +1185,11 @@ mod tests {
         let report = usage_events_at(&[dir.path().to_path_buf()], None, &mut Default::default());
         assert_eq!(report.events.len(), 2, "{:?}", report.events);
         assert_eq!(
-            report.events.iter().map(|event| event.tokens.total()).sum::<u64>(),
+            report
+                .events
+                .iter()
+                .map(|event| event.tokens.total())
+                .sum::<u64>(),
             15
         );
     }

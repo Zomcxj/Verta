@@ -277,11 +277,7 @@ fn inherited_for(
 }
 
 /// What a master states: its theme, its levels of text style, and what it puts behind a slide.
-fn read_master(
-    archive: &Archive,
-    path: &str,
-    images_bytes: &mut u64,
-) -> Result<Inherited, String> {
+fn read_master(archive: &Archive, path: &str, images_bytes: &mut u64) -> Result<Inherited, String> {
     let master_xml = archive
         .text(path, MAX_PART_BYTES, ".pptx")?
         .unwrap_or_default();
@@ -381,7 +377,13 @@ fn read_pptx_sync(path: &Path) -> Result<PptxDocument, String> {
         )?;
         // The first level that states a paper at all is the one that answers, and it answers as a
         // whole: a slide drawn on a photograph does not also take its master's colour.
-        let own_paper = paper_of(&archive, &xml, &slide_rels, &inherited.theme, &mut images_bytes)?;
+        let own_paper = paper_of(
+            &archive,
+            &xml,
+            &slide_rels,
+            &inherited.theme,
+            &mut images_bytes,
+        )?;
         let paper = if !own_paper.is_empty() {
             own_paper
         } else if !inherited.layout_paper.is_empty() {
@@ -389,13 +391,8 @@ fn read_pptx_sync(path: &Path) -> Result<PptxDocument, String> {
         } else {
             inherited.master_paper.clone()
         };
-        let (shapes, cut) = parse_slide(
-            &xml,
-            &archive,
-            &slide_rels,
-            &inherited,
-            &mut images_bytes,
-        )?;
+        let (shapes, cut) =
+            parse_slide(&xml, &archive, &slide_rels, &inherited, &mut images_bytes)?;
         truncated |= cut;
         slides.push(PptxSlide {
             index: index as u32,
@@ -689,8 +686,8 @@ fn parse_slide(
                         }
                     }
                     b"xfrm" => {
-                        shape.rotation = attr_number::<f64>(&element, b"rot")
-                            .map(|rot| (rot / 60_000.0) as f32);
+                        shape.rotation =
+                            attr_number::<f64>(&element, b"rot").map(|rot| (rot / 60_000.0) as f32);
                     }
                     b"off" => {
                         shape.boxed = true;
@@ -814,8 +811,8 @@ fn parse_slide(
                             .unwrap_or(shape.height);
                     }
                     b"xfrm" => {
-                        shape.rotation = attr_number::<f64>(&element, b"rot")
-                            .map(|rot| (rot / 60_000.0) as f32);
+                        shape.rotation =
+                            attr_number::<f64>(&element, b"rot").map(|rot| (rot / 60_000.0) as f32);
                     }
                     b"blip" => shape.embed = attr(&element, b"embed").or(shape.embed.take()),
                     // A run's own properties are written self-closed in every real deck
@@ -838,7 +835,8 @@ fn parse_slide(
                     }
                     b"srgbClr" if where_.in_list_style => {
                         if let Some(style) = level_style.as_mut() {
-                            style.color = attr(&element, b"val").and_then(|value| srgb_color(&value));
+                            style.color =
+                                attr(&element, b"val").and_then(|value| srgb_color(&value));
                         }
                     }
                     b"schemeClr" if where_.in_list_style => {
@@ -1039,7 +1037,8 @@ fn break_line(shape: &mut PendingShape) {
     if let Some(paragraph) = shape.paragraph.as_mut() {
         paragraph.runs.push(PptxRun {
             text: "
-".to_string(),
+"
+            .to_string(),
             ..Default::default()
         });
     }
@@ -1135,11 +1134,7 @@ fn finish_shape(
             }
         }
     }
-    let paragraphs = apply_inheritance(
-        std::mem::take(&mut shape.paragraphs),
-        &shape,
-        inherited,
-    );
+    let paragraphs = apply_inheritance(std::mem::take(&mut shape.paragraphs), &shape, inherited);
     Ok(PptxShape {
         x: shape.x,
         y: shape.y,
@@ -1199,7 +1194,10 @@ fn apply_inheritance(
             // A run that named a theme slot for itself is drawn in the typeface that slot stands
             // for, whether the slot came from the run or from a level above it.
             for run in &mut paragraph.runs {
-                if let Some(font) = run.font.as_deref().map(|font| theme_font(font, &inherited.theme))
+                if let Some(font) = run
+                    .font
+                    .as_deref()
+                    .map(|font| theme_font(font, &inherited.theme))
                 {
                     run.font = (!font.is_empty()).then_some(font);
                 }
@@ -1309,11 +1307,8 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(index, (id, relationship))| {
-                format!(
-                    r#"<p:sldId id="{}" r:id="{relationship}"/>"#,
-                    256 + index
-                )
-                .replace("{}", id)
+                format!(r#"<p:sldId id="{}" r:id="{relationship}"/>"#, 256 + index)
+                    .replace("{}", id)
             })
             .collect();
         format!(
@@ -1370,7 +1365,11 @@ mod tests {
             ),
             ("ppt/slides/slide1.xml", slide.to_string()),
         ];
-        parts.extend(extra.iter().map(|(name, content)| (*name, content.to_string())));
+        parts.extend(
+            extra
+                .iter()
+                .map(|(name, content)| (*name, content.to_string())),
+        );
         let borrowed: Vec<(&str, &str)> = parts
             .iter()
             .map(|(name, content)| (*name, content.as_str()))
@@ -1420,11 +1419,18 @@ mod tests {
         assert_eq!(slide_order(&presentation), vec!["rId2".to_string()]);
         let document = read_deck(
             &presentation,
-            &slide_xml(&text_shape("<a:p><a:r><a:t>hi</a:t></a:r></a:p>", None, None)),
+            &slide_xml(&text_shape(
+                "<a:p><a:r><a:t>hi</a:t></a:r></a:p>",
+                None,
+                None,
+            )),
             &[],
             "order",
         );
-        assert_eq!(document.slides[0].shapes[0].paragraphs[0].runs[0].text, "hi");
+        assert_eq!(
+            document.slides[0].shapes[0].paragraphs[0].runs[0].text,
+            "hi"
+        );
     }
 
     #[test]
@@ -1432,13 +1438,20 @@ mod tests {
         let presentation = r#"<?xml version="1.0"?><p:presentation><p:sldIdLst><p:sldId id="256" r:id="rId9"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/></p:presentation>"#;
         let document = read_deck(
             presentation,
-            &slide_xml(&text_shape("<a:p><a:r><a:t>second</a:t></a:r></a:p>", None, None)),
+            &slide_xml(&text_shape(
+                "<a:p><a:r><a:t>second</a:t></a:r></a:p>",
+                None,
+                None,
+            )),
             &[],
             "hole",
         );
         assert_eq!(document.slides.len(), 2);
         assert!(document.slides[0].shapes.is_empty());
-        assert_eq!(document.slides[1].shapes[0].paragraphs[0].runs[0].text, "second");
+        assert_eq!(
+            document.slides[1].shapes[0].paragraphs[0].runs[0].text,
+            "second"
+        );
     }
 
     #[test]
@@ -1462,7 +1475,10 @@ mod tests {
         );
         let shape = &document.slides[0].shapes[0];
         // EMU to pixels at 96 dpi.
-        assert_eq!((shape.x, shape.y, shape.width, shape.height), (100.0, 50.0, 300.0, 120.0));
+        assert_eq!(
+            (shape.x, shape.y, shape.width, shape.height),
+            (100.0, 50.0, 300.0, 120.0)
+        );
         assert_eq!(shape.kind, ShapeKind::Text);
         assert_eq!(shape.fill.as_deref(), Some("#00ff00"));
         let paragraph = &shape.paragraphs[0];
@@ -1483,7 +1499,12 @@ mod tests {
     #[test]
     fn a_paragraph_with_no_runs_is_still_a_paragraph() {
         let body = r#"<a:p/><a:p><a:r><a:t>after</a:t></a:r></a:p>"#;
-        let document = read_deck(&size(), &slide_xml(&text_shape(body, None, None)), &[], "empty");
+        let document = read_deck(
+            &size(),
+            &slide_xml(&text_shape(body, None, None)),
+            &[],
+            "empty",
+        );
         let shape = &document.slides[0].shapes[0];
         assert_eq!(shape.paragraphs.len(), 2);
         assert!(shape.paragraphs[0].runs.is_empty());
@@ -1493,7 +1514,12 @@ mod tests {
     #[test]
     fn a_line_break_is_kept_and_an_escaped_character_comes_back() {
         let body = r#"<a:p><a:r><a:t>one</a:t></a:r><a:br/><a:r><a:t>a &amp; b</a:t></a:r></a:p>"#;
-        let document = read_deck(&size(), &slide_xml(&text_shape(body, None, None)), &[], "break");
+        let document = read_deck(
+            &size(),
+            &slide_xml(&text_shape(body, None, None)),
+            &[],
+            "break",
+        );
         let runs = &document.slides[0].shapes[0].paragraphs[0].runs;
         let text: String = runs.iter().map(|run| run.text.as_str()).collect();
         assert_eq!(text, "one\na & b");
@@ -1522,7 +1548,10 @@ mod tests {
             px(10)
         );
         let document = read_deck(&size(), &slide_xml(&shape), &[], "outline");
-        assert_eq!(document.slides[0].shapes[0].fill.as_deref(), Some("#ff0000"));
+        assert_eq!(
+            document.slides[0].shapes[0].fill.as_deref(),
+            Some("#ff0000")
+        );
     }
 
     #[test]
@@ -1554,7 +1583,10 @@ mod tests {
         let document = read_deck(&size(), &slide_xml(&frame), &[], "table");
         let shape = &document.slides[0].shapes[0];
         assert_eq!(shape.kind, ShapeKind::Other);
-        assert_eq!((shape.x, shape.y, shape.width, shape.height), (10.0, 20.0, 30.0, 40.0));
+        assert_eq!(
+            (shape.x, shape.y, shape.width, shape.height),
+            (10.0, 20.0, 30.0, 40.0)
+        );
         assert!(shape.paragraphs.is_empty());
     }
 
@@ -1604,7 +1636,10 @@ mod tests {
         let body = r#"<a:p><a:r><a:rPr/><a:t>Title</a:t></a:r></a:p>"#;
         let slide = slide_xml(&format!(
             r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="T"/></p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr><p:spPr><a:xfrm><a:off x="{}" y="{}"/><a:ext cx="{}" cy="{}"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/>{body}</p:txBody></p:sp>"#,
-            px(100), px(50), px(300), px(120)
+            px(100),
+            px(50),
+            px(300),
+            px(120)
         ));
         let document = themed_deck(&slide, "ph-title");
         let run = &document.slides[0].shapes[0].paragraphs[0].runs[0];
@@ -1638,7 +1673,10 @@ mod tests {
         let body = r#"<a:p><a:r><a:rPr/><a:t>x</a:t></a:r></a:p>"#;
         let slide = slide_xml(&format!(
             r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="Box"/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{}" y="{}"/><a:ext cx="{}" cy="{}"/></a:xfrm><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></p:spPr><p:txBody><a:bodyPr/>{body}</p:txBody></p:sp>"#,
-            px(100), px(50), px(300), px(120)
+            px(100),
+            px(50),
+            px(300),
+            px(120)
         ));
         let document = themed_deck(&slide, "theme-fill");
         assert_eq!(
@@ -1652,7 +1690,10 @@ mod tests {
         let body = r#"<a:p><a:r><a:rPr/><a:t>x</a:t></a:r></a:p>"#;
         let slide = slide_xml(&format!(
             r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="Box"/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{}" y="{}"/><a:ext cx="{}" cy="{}"/></a:xfrm><a:solidFill><a:schemeClr val="accent1"><a:lumMod val="20000"/></a:schemeClr></a:solidFill></p:spPr><p:txBody><a:bodyPr/>{body}</p:txBody></p:sp>"#,
-            px(100), px(50), px(300), px(120)
+            px(100),
+            px(50),
+            px(300),
+            px(120)
         ));
         let document = themed_deck(&slide, "theme-modifier");
         // `#4472c4` at a fifth of its lightness, which is the same arithmetic the colour module's
@@ -1668,7 +1709,10 @@ mod tests {
         let body = r#"<a:p><a:r><a:rPr/><a:t>x</a:t></a:r></a:p>"#;
         let slide = slide_xml(&format!(
             r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="Box"/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{}" y="{}"/><a:ext cx="{}" cy="{}"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr sz="2000" b="1"/></a:lvl1pPr></a:lstStyle>{body}</p:txBody></p:sp>"#,
-            px(100), px(50), px(300), px(120)
+            px(100),
+            px(50),
+            px(300),
+            px(120)
         ));
         let document = themed_deck(&slide, "own-list-style");
         let run = &document.slides[0].shapes[0].paragraphs[0].runs[0];
@@ -1678,7 +1722,8 @@ mod tests {
 
     #[test]
     fn the_theme_font_replaces_the_slot_a_run_names() {
-        let body = r#"<a:p><a:r><a:rPr><a:latin typeface="+mj-lt"/></a:rPr><a:t>x</a:t></a:r></a:p>"#;
+        let body =
+            r#"<a:p><a:r><a:rPr><a:latin typeface="+mj-lt"/></a:rPr><a:t>x</a:t></a:r></a:p>"#;
         let document = themed_deck(&text_shape(body, None, None), "theme-font");
         let run = &document.slides[0].shapes[0].paragraphs[0].runs[0];
         assert_eq!(run.font, Some("Calibri Light".to_string()));
@@ -1725,12 +1770,18 @@ mod tests {
                 ])
                 .into_bytes(),
             ),
-            ("ppt/slideLayouts/slideLayout1.xml", layout.as_bytes().to_vec()),
+            (
+                "ppt/slideLayouts/slideLayout1.xml",
+                layout.as_bytes().to_vec(),
+            ),
             (
                 "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
                 rels_xml(&[("rId10", "../slideMasters/slideMaster1.xml")]).into_bytes(),
             ),
-            ("ppt/slideMasters/slideMaster1.xml", master.as_bytes().to_vec()),
+            (
+                "ppt/slideMasters/slideMaster1.xml",
+                master.as_bytes().to_vec(),
+            ),
             ("ppt/media/image1.png", PNG.to_vec()),
         ];
         std::fs::write(&file, write_zip_bytes(&parts)).unwrap();
@@ -1747,7 +1798,11 @@ mod tests {
         let slide = r#"<?xml version="1.0"?><p:sld xmlns:p="p" xmlns:a="a" xmlns:r="r"><p:cSld><p:bg><p:bgPr><a:blipFill rotWithShape="1"><a:blip r:embed="rId3"/></a:blipFill></p:bgPr></p:bg><p:spTree/></p:cSld></p:sld>"#;
         let document = deck_over_a_dark_master(slide, "paper-picture");
         let read = &document.slides[0];
-        assert!(read.background_image.is_some(), "{:?}", read.background_image);
+        assert!(
+            read.background_image.is_some(),
+            "{:?}",
+            read.background_image
+        );
         assert_eq!(read.background, None);
     }
 
@@ -1771,10 +1826,7 @@ mod tests {
     fn a_slide_that_states_no_paper_takes_the_master_s_colour() {
         let slide = r#"<?xml version="1.0"?><p:sld xmlns:p="p" xmlns:a="a" xmlns:r="r"><p:cSld><p:spTree/></p:cSld></p:sld>"#;
         let document = deck_over_a_dark_master(slide, "paper-master");
-        assert_eq!(
-            document.slides[0].background,
-            Some("#1f3864".to_string())
-        );
+        assert_eq!(document.slides[0].background, Some("#1f3864".to_string()));
         assert_eq!(document.slides[0].background_image, None);
     }
 
@@ -1863,7 +1915,10 @@ mod tests {
             ),
             ("ppt/slideLayouts/slideLayout1.xml", layout(400)),
             ("ppt/slideLayouts/slideLayout2.xml", layout(120)),
-            ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", layout_rels.clone()),
+            (
+                "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+                layout_rels.clone(),
+            ),
             ("ppt/slideLayouts/_rels/slideLayout2.xml.rels", layout_rels),
             ("ppt/slideMasters/slideMaster1.xml", master.to_string()),
         ];
@@ -1923,7 +1978,10 @@ mod tests {
         let body = r#"<a:p><a:r><a:rPr/><a:t>x</a:t></a:r></a:p>"#;
         let slide = slide_xml(&format!(
             r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="T"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="{}" y="{}"/><a:ext cx="{}" cy="{}"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/>{body}</p:txBody></p:sp>"#,
-            px(100), px(50), px(300), px(120)
+            px(100),
+            px(50),
+            px(300),
+            px(120)
         ));
         let layout = r#"<?xml version="1.0"?><p:sldLayout xmlns:p="p" xmlns:a="a"><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="T"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="9525" y="19050"/><a:ext cx="95250" cy="28575"/></a:xfrm></p:spPr></p:sp></p:spTree></p:sldLayout>"#;
         let document = deck_with_layout_boxes(&slide, layout, "box-own");
@@ -1974,7 +2032,10 @@ mod tests {
         .concat();
         let document = read_deck(&size(), &slide_xml(&shapes), &[], "order2");
         assert_eq!(document.slides[0].shapes.len(), 2);
-        assert_eq!(document.slides[0].shapes[1].paragraphs[0].runs[0].text, "second");
+        assert_eq!(
+            document.slides[0].shapes[1].paragraphs[0].runs[0].text,
+            "second"
+        );
     }
 
     #[test]
@@ -2065,7 +2126,10 @@ mod tests {
         assert_eq!(shape.kind, ShapeKind::Picture);
         let image = shape.image.as_deref().unwrap();
         assert!(image.starts_with("data:image/png;base64,"), "{image}");
-        assert_eq!((shape.x, shape.y, shape.width, shape.height), (10.0, 20.0, 200.0, 100.0));
+        assert_eq!(
+            (shape.x, shape.y, shape.width, shape.height),
+            (10.0, 20.0, 200.0, 100.0)
+        );
     }
 
     #[test]
@@ -2074,15 +2138,15 @@ mod tests {
         let shape = &document.slides[0].shapes[0];
         assert_eq!(shape.image, None);
         // The place is still known, so the slide keeps its layout.
-        assert_eq!((shape.x, shape.y, shape.width, shape.height), (10.0, 20.0, 200.0, 100.0));
+        assert_eq!(
+            (shape.x, shape.y, shape.width, shape.height),
+            (10.0, 20.0, 200.0, 100.0)
+        );
     }
 
     #[test]
     fn a_media_type_the_pane_does_not_draw_is_not_read() {
-        let document = read_deck_with_png(
-            &slide_xml(&picture_shape("rId3")),
-            "picpng",
-        );
+        let document = read_deck_with_png(&slide_xml(&picture_shape("rId3")), "picpng");
         assert!(document.slides[0].shapes[0].image.is_some());
         // A file whose type is not a picture is skipped rather than sent as a broken data URL.
         assert_eq!(super::super::office::image_mime("clip.mov"), None);
@@ -2115,4 +2179,3 @@ mod tests {
         assert_eq!(document.undrawn_pictures, 1);
     }
 }
-

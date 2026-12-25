@@ -24,7 +24,8 @@ impl PresentationSnapshot {
         self.occluded || self.sleeping || self.hidden
     }
 
-    fn update(&mut self, change: Change) -> Option<Self> {        let occluded = change.occluded.unwrap_or(self.occluded);
+    fn update(&mut self, change: Change) -> Option<Self> {
+        let occluded = change.occluded.unwrap_or(self.occluded);
         let sleeping = change.sleeping.unwrap_or(self.sleeping);
         let hidden = change.hidden.unwrap_or(self.hidden);
         let live_resize = change.live_resize.unwrap_or(self.live_resize);

@@ -112,8 +112,7 @@ fn main() {
             // image protocol a TUI believes it can use, so it is worth making
             // this configurable: setting PROBE_XTVERSION shows what a program
             // does when it is told a different terminal is on the other end.
-            let name = std::env::var("PROBE_XTVERSION")
-                .unwrap_or_else(|_| "verta 0.0".to_string());
+            let name = std::env::var("PROBE_XTVERSION").unwrap_or_else(|_| "verta 0.0".to_string());
             return Some(format!("\x1bP>|{name}\x1b\\").into_bytes());
         }
         // DECRQM for synchronized output and for the alternate screen.

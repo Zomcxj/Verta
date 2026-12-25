@@ -74,8 +74,7 @@ fn replace(
     workspace: &WorkspaceEnv,
     depth: Option<u32>,
 ) -> Result<ReplaceReport, String> {
-    let snapshot =
-        operations::status(registry, repo_root, workspace).map_err(|e| e.to_string())?;
+    let snapshot = operations::status(registry, repo_root, workspace).map_err(|e| e.to_string())?;
     let branch = snapshot.branch.clone();
     let upstream = snapshot
         .upstream
@@ -95,7 +94,12 @@ fn replace(
             let arg = format!("--depth={depth}");
             step(registry, repo_root, workspace, ["fetch", "--prune", &arg])?
         }
-        None => step(registry, repo_root, workspace, ["fetch", "--prune", "--all"])?,
+        None => step(
+            registry,
+            repo_root,
+            workspace,
+            ["fetch", "--prune", "--all"],
+        )?,
     };
 
     let remote_ref = format!("refs/remotes/{upstream}");
@@ -105,7 +109,7 @@ fn replace(
         workspace,
         ["rev-parse", "--verify", &format!("{remote_ref}^{{commit}}")],
     )?
-        .ok_or_else(|| format!("拉不到远程的 {upstream}，不能覆盖"))?;
+    .ok_or_else(|| format!("拉不到远程的 {upstream}，不能覆盖"))?;
     let previous_head = step(registry, repo_root, workspace, ["rev-parse", "HEAD", "--"])?
         .ok_or_else(|| "读不到当前提交，不能覆盖".to_string())?;
 
@@ -195,7 +199,10 @@ mod tests {
                 .contains("Filename too long"),
             "the reason git gave has to reach the user"
         );
-        assert!(Ok::<(), String>(()).is_ok(), "a step that worked stops nothing");
+        assert!(
+            Ok::<(), String>(()).is_ok(),
+            "a step that worked stops nothing"
+        );
     }
 
     #[test]

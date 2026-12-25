@@ -4,12 +4,12 @@ pub mod modules;
 use modules::app_menu;
 use modules::{
     agent_sessions, agent_versions, app_update, control, csv, docx, drag, fonts, fs, git, github,
-    history, lsp, paste, projects, pptx, pty, screenshot, shell, vibrancy, workspace, xlsx,
+    history, lsp, paste, pptx, projects, pty, screenshot, shell, vibrancy, workspace, xlsx,
 };
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri::WindowEvent;
+use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_window_state::StateFlags;
 
 /// Drained on first read so HMR / re-mounts can't replay the launch dir.
@@ -208,15 +208,16 @@ async fn open_settings_window(app: tauri::AppHandle, tab: Option<String>) -> Res
         return Ok(());
     }
 
-    let builder = WebviewWindowBuilder::new(&app, SETTINGS_WINDOW, WebviewUrl::App(url_path.into()))
-        .title("Settings")
-        // 1.3x the 700 this used to ask for: the settings pages have grown since (editor, themes,
-        // shortcuts) and 700 showed roughly one page and a half, so most opens began with a scroll.
-        .inner_size(900.0, 910.0)
-        .min_inner_size(820.0, 620.0)
-        .resizable(true)
-        .visible(false)
-        .always_on_top(settings_always_on_top(cfg!(target_os = "macos")));
+    let builder =
+        WebviewWindowBuilder::new(&app, SETTINGS_WINDOW, WebviewUrl::App(url_path.into()))
+            .title("Settings")
+            // 1.3x the 700 this used to ask for: the settings pages have grown since (editor, themes,
+            // shortcuts) and 700 showed roughly one page and a half, so most opens began with a scroll.
+            .inner_size(900.0, 910.0)
+            .min_inner_size(820.0, 620.0)
+            .resizable(true)
+            .visible(false)
+            .always_on_top(settings_always_on_top(cfg!(target_os = "macos")));
 
     // No shadow, like the main window (`shadow: false` in tauri.windows.conf.json) and the
     // screenshot overlay (its own `.shadow(false)`). tao adds the hidden frame offset back onto the
@@ -299,16 +300,13 @@ async fn open_usage_window(app: tauri::AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
-    let builder = WebviewWindowBuilder::new(
-        &app,
-        USAGE_WINDOW,
-        WebviewUrl::App("usage.html".into()),
-    )
-    .title("Usage")
-    .inner_size(880.0, 720.0)
-    .min_inner_size(560.0, 420.0)
-    .resizable(true)
-    .visible(false);
+    let builder =
+        WebviewWindowBuilder::new(&app, USAGE_WINDOW, WebviewUrl::App("usage.html".into()))
+            .title("Usage")
+            .inner_size(880.0, 720.0)
+            .min_inner_size(560.0, 420.0)
+            .resizable(true)
+            .visible(false);
 
     // No shadow, for the reason spelled out in `open_settings_window`: tao adds the hidden frame
     // offset onto the size it is asked to set, and the window-state plugin then saves the inflated
@@ -379,6 +377,11 @@ pub fn run() {
     let control_for_setup = control_state.clone();
 
     let builder = tauri::Builder::default();
+    let builder = if std::env::var_os("VERTA_FULL_RUN_HARNESS_EXIT_MS").is_some() {
+        builder.any_thread()
+    } else {
+        builder
+    };
     let builder = builder.plugin(tauri_plugin_clipboard_manager::init());
     #[cfg(target_os = "macos")]
     let builder = builder
@@ -406,11 +409,18 @@ pub fn run() {
         )
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_os::init())
-        .plugin(
-            tauri_plugin_log::Builder::new()
-                .level(tauri_plugin_log::log::LevelFilter::Info)
-                .build(),
-        )
+        .plugin({
+            let log = tauri_plugin_log::Builder::new()
+                .level(tauri_plugin_log::log::LevelFilter::Info);
+            let log = if std::env::var_os("VERTA_FULL_RUN_HARNESS_EXIT_MS").is_some() {
+                log.clear_targets().target(tauri_plugin_log::Target::new(
+                    tauri_plugin_log::TargetKind::Stdout,
+                ))
+            } else {
+                log
+            };
+            log.build()
+        })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -424,12 +434,24 @@ pub fn run() {
             }
         })
         .setup(move |_app| {
+            if let Some(milliseconds) = std::env::var_os("VERTA_FULL_RUN_HARNESS_EXIT_MS")
+                .and_then(|value| value.to_string_lossy().parse::<u64>().ok())
+            {
+                let handle = _app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(milliseconds));
+                    handle.exit(0);
+                });
+            }
             #[cfg(feature = "bench")]
             modules::bench::guard(_app.handle())?;
             #[cfg(target_os = "macos")]
             modules::window_presentation::macos::install(_app.handle());
-            if let Err(error) = control::start(_app.handle().clone(), control_for_setup.clone()) {
-                log::warn!("could not start Verta control server: {error}");
+            match control::start(_app.handle().clone(), control_for_setup.clone()) {
+                Ok(()) => {
+                    log::info!("full-run harness control server started");
+                }
+                Err(error) => log::warn!("could not start Verta control server: {error}"),
             }
             // Kept alive by app state; dropping it stops watching. A failure is
             // not fatal: Refresh still works, so warn and keep going.
@@ -511,6 +533,7 @@ pub fn run() {
             pty::pty_diagnostics,
             pty::pty_resize,
             pty::pty_close,
+            pty::pty_codex_handoff,
             pty::pty_close_all,
             pty::pty_has_foreground_process,
             pty::pty_has_foreground_job,
@@ -654,6 +677,12 @@ pub fn run() {
             agent_sessions::conversation::chat_job_view,
             agent_sessions::conversation::conversation_image,
             agent_sessions::pi_chat::pi_state,
+            agent_sessions::codex_chat::codex_state,
+            agent_sessions::codex_chat::codex_send,
+            agent_sessions::codex_chat::codex_interrupt,
+            agent_sessions::codex_chat::codex_close,
+            agent_sessions::codex_chat::codex_set_options,
+            agent_sessions::codex_chat::codex_permission_reply,
             agent_sessions::pi_chat::pi_send,
             agent_sessions::pi_chat::pi_abort,
             agent_sessions::pi_chat::pi_kill_process,
@@ -725,7 +754,15 @@ pub fn run() {
             #[cfg(feature = "bench")]
             modules::bench::bench_exit,
         ])
-        .build(tauri::generate_context!())
+        .build({
+            let mut context = tauri::generate_context!();
+            if let Some(root) = std::env::var_os("VERTA_TEST_APP_DIR") {
+                context.config_mut().app.app_directories_override = Some(
+                    tauri::utils::config::AppDirectoriesOverride::Root(root.into()),
+                );
+            }
+            context
+        })
         .expect("error while building tauri application")
         .run(|app, event| {
             match event {
@@ -752,6 +789,7 @@ pub fn run() {
                     // A claude process left behind would keep spending the reader's quota.
                     agent_sessions::claude_chat::kill_all();
                     agent_sessions::pi_chat::kill_all();
+                    agent_sessions::codex_chat::kill_all();
                 }
                 // macOS delivers "Open With" files here, not as argv (cold and
                 // warm start, several at once). Seed the drain-once state and
@@ -788,8 +826,132 @@ pub fn run() {
         });
 }
 
+// Tauri links its Common Controls v6 manifest into binaries, but Cargo's lib test
+// harness needs it too: otherwise Windows cannot resolve TaskDialogIndirect at startup.
+#[cfg(all(test, windows, target_env = "msvc"))]
+#[link(name = "resource")]
+extern "C" {}
+
+#[cfg(test)]
+mod native_question_harness;
+
+#[cfg(test)]
+mod full_run_harness_tests {
+    #[test]
+    #[ignore = "launches the production Tauri run with an isolated temporary environment"]
+    fn isolated_full_run_harness_starts_and_exits() {
+        let workspace = tempfile::tempdir().expect("full-run temporary workspace");
+        let control = workspace.path().join("control");
+        let home = workspace.path().join("home");
+        let cache = workspace.path().join("cache");
+        let app_dir = workspace.path().join("app");
+        for directory in [&home, &cache, &app_dir] {
+            std::fs::create_dir_all(directory).expect("create full-run isolation directory");
+        }
+        for directory in [
+            home.join(".local/share/opencode"),
+            home.join(".pi/agent/sessions"),
+            home.join(".claude/projects"),
+        ] {
+            std::fs::create_dir_all(directory).expect("create isolated watcher target");
+        }
+        std::fs::create_dir_all(&control).expect("create full-run control directory");
+        std::env::set_var("VERTA_TEST_HOME", &home);
+        std::env::set_var("VERTA_TEST_CACHE_DIR", &cache);
+        std::env::set_var("VERTA_TEST_CONTROL_DIR", &control);
+        std::env::set_var("VERTA_TEST_APP_DIR", &app_dir);
+        std::env::set_var("VERTA_FULL_RUN_HARNESS_EXIT_MS", "3000");
+        super::run();
+    }
+}
+
 #[cfg(test)]
 mod launch_target_tests {
+    use super::modules;
+    use super::{SETTINGS_WINDOW, USAGE_WINDOW};
+    use tauri_plugin_window_state::StateFlags;
+    use tauri::Manager;
+    use std::sync::Mutex as StdMutex;
+    fn application_harness_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<StdMutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| StdMutex::new(())).lock().unwrap()
+    }
+    #[test]
+    fn agent_reply_commands_are_registered_in_the_shipping_handler() {
+        let source = include_str!("lib.rs").split("#[cfg(test)]").next().unwrap();
+        let handler = source.split(".invoke_handler(tauri::generate_handler![").nth(1).expect("shipping handler");
+        let handler = handler.split("])").next().unwrap();
+        for command in [
+            "agent_sessions::codex_chat::codex_permission_reply",
+            "agent_sessions::claude_chat::claude_permission_reply",
+            "agent_sessions::pi_chat::pi_extension_reply",
+            "agent_sessions::pi_chat::pi_answer_ask",
+            "agent_sessions::chat_service::chat_form_reply",
+        ] {
+            assert_eq!(handler.matches(command).count(), 1, "registered exactly once: {command}");
+        }
+    }
+
+    #[test]
+    fn isolated_application_harness_initializes_plugins_and_reply_command_surface() {
+        let _guard = application_harness_lock();
+        // This deliberately uses the same plugin initializers as `run` and the same reply command
+        // symbols. It stops before native WebView creation and never enters the desktop event loop.
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_clipboard_manager::init())
+            .plugin(
+                tauri_plugin_window_state::Builder::new()
+                    .with_state_flags(StateFlags::all() & !StateFlags::VISIBLE)
+                    .skip_initial_state(SETTINGS_WINDOW)
+                    .skip_initial_state(USAGE_WINDOW)
+                    .build(),
+            )
+            .plugin(tauri_plugin_store::Builder::new().build())
+            .plugin(tauri_plugin_os::init())
+            .plugin(tauri_plugin_opener::init())
+            .plugin(tauri_plugin_dialog::init())
+            .plugin(tauri_plugin_notification::init())
+            .invoke_handler(tauri::generate_handler![
+                modules::agent_sessions::codex_chat::codex_permission_reply,
+                modules::agent_sessions::claude_chat::claude_permission_reply,
+                modules::agent_sessions::pi_chat::pi_extension_reply,
+                modules::agent_sessions::pi_chat::pi_answer_ask,
+                modules::agent_sessions::chat_service::chat_form_reply,
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("isolated application command harness must initialize");
+        assert!(app.get_webview_window("main").is_none());
+    }
+
+    #[test]
+    fn isolated_application_harness_enters_and_exits_the_tauri_event_loop() {
+        let _guard = application_harness_lock();
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_clipboard_manager::init())
+            .plugin(tauri_plugin_window_state::Builder::new().build())
+            .plugin(tauri_plugin_store::Builder::new().build())
+            .plugin(tauri_plugin_os::init())
+            .plugin(tauri_plugin_opener::init())
+            .plugin(tauri_plugin_dialog::init())
+            .plugin(tauri_plugin_notification::init())
+            .invoke_handler(tauri::generate_handler![
+                modules::agent_sessions::codex_chat::codex_permission_reply,
+                modules::agent_sessions::claude_chat::claude_permission_reply,
+                modules::agent_sessions::pi_chat::pi_extension_reply,
+                modules::agent_sessions::pi_chat::pi_answer_ask,
+                modules::agent_sessions::chat_service::chat_form_reply,
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("isolated application event-loop harness must initialize");
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("MockRuntime window");
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            window.close().expect("close MockRuntime window");
+        });
+        app.run(|_, _| {});
+    }
     use super::{
         clamp_into, middle_of, resolve_launch_target, settings_always_on_top, LaunchEntry,
         LaunchTarget,
@@ -921,11 +1083,19 @@ mod launch_target_tests {
             ("modules/fs/grep.rs", "run_grep_interactive("),
             ("modules/fs/grep.rs", "run_glob("),
             ("modules/fs/search.rs", "run_list_files("),
-            ("modules/fs/copy.rs", "std::fs::symlink_metadata(dest.join(name))"),
-            ("modules/projects/commands.rs", "discover_git_repos(&path, depth)"),
+            (
+                "modules/fs/copy.rs",
+                "std::fs::symlink_metadata(dest.join(name))",
+            ),
+            (
+                "modules/projects/commands.rs",
+                "discover_git_repos(&path, depth)",
+            ),
         ] {
             let text = std::fs::read_to_string(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file),
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("src")
+                    .join(file),
             )
             .unwrap_or_else(|error| panic!("{file} is unreadable: {error}"));
             let shipping_part = text.split("#[cfg(test)]").next().unwrap_or("");
@@ -936,12 +1106,22 @@ mod launch_target_tests {
             // function: a guard in a different command does not cover this one.
             let before = &shipping_part[..call];
             let function_start = before
-                .rfind("
-pub async fn ")
-                .or_else(|| before.rfind("
-fn "))
-                .or_else(|| before.rfind("
-pub fn "))
+                .rfind(
+                    "
+pub async fn ",
+                )
+                .or_else(|| {
+                    before.rfind(
+                        "
+fn ",
+                    )
+                })
+                .or_else(|| {
+                    before.rfind(
+                        "
+pub fn ",
+                    )
+                })
                 .unwrap_or(0);
             let body = &before[function_start..];
             assert!(
@@ -979,7 +1159,9 @@ pub fn "))
             "the settings window label is written out somewhere besides its definition"
         );
         assert_eq!(
-            shipping.matches("const SETTINGS_WINDOW: &str = \"settings\";").count(),
+            shipping
+                .matches("const SETTINGS_WINDOW: &str = \"settings\";")
+                .count(),
             1
         );
     }

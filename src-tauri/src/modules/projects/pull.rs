@@ -26,7 +26,11 @@ pub fn upstream_branch_name(upstream: &str) -> Option<&str> {
 }
 
 /// Why this project cannot be pulled right now; None means go ahead.
-pub fn pull_blocker(branch: Option<&str>, upstream: Option<&str>, detached: bool) -> Option<String> {
+pub fn pull_blocker(
+    branch: Option<&str>,
+    upstream: Option<&str>,
+    detached: bool,
+) -> Option<String> {
     if detached {
         return Some("当前是 detached HEAD，不在任何分支上，不能拉取".to_string());
     }
@@ -63,7 +67,10 @@ mod tests {
             upstream_branch_name("origin/feature/login"),
             Some("feature/login")
         );
-        assert_eq!(upstream_branch_name("origin/origin/main"), Some("origin/main"));
+        assert_eq!(
+            upstream_branch_name("origin/origin/main"),
+            Some("origin/main")
+        );
     }
 
     #[test]
@@ -85,8 +92,8 @@ mod tests {
 
     #[test]
     fn a_differently_named_upstream_is_refused_and_both_names_are_named() {
-        let reason = pull_blocker(Some("work"), Some("origin/main"), false)
-            .expect("不同名应该被拦下");
+        let reason =
+            pull_blocker(Some("work"), Some("origin/main"), false).expect("不同名应该被拦下");
         assert!(reason.contains("origin/main"), "实际：{reason}");
         assert!(reason.contains("main"), "实际：{reason}");
         assert!(reason.contains("work"), "实际：{reason}");

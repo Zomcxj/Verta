@@ -1126,14 +1126,7 @@ fn working_tree_line_counts(
     let staged = run_git(
         &repo_root.workspace,
         Some(&repo_root.git_path),
-        [
-            "diff",
-            "--no-ext-diff",
-            "--cached",
-            "--numstat",
-            "-z",
-            "--",
-        ],
+        ["diff", "--no-ext-diff", "--cached", "--numstat", "-z", "--"],
         DEFAULT_TIMEOUT_SECS,
     )
     .ok()?;

@@ -8,6 +8,7 @@ import {
   type OpencodeModel,
   type OpencodeSessionModel,
   type PiState,
+  type CodexState,
   native,
 } from "@/lib/native";
 import { cn } from "@/lib/utils";
@@ -23,8 +24,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { contextLabel, contextPercent } from "./lib/context";
-import { readContextUsage, writeContextUsage } from "./lib/settingsCache";
+import { createContextUsageEpoch, readContextUsage, writeContextUsage } from "./lib/settingsCache";
 
 /**
  * The levels the effort bar offers.
@@ -38,13 +44,16 @@ const PI_EFFORT_LEVELS = ["medium", "high", "xhigh", "max"] as const;
 
 type Props = {
   /** Which backend supplies and updates the session settings. */
-  tool: "claude" | "opencode" | "pi";
+  tool: "claude" | "opencode" | "pi" | "codex";
   sessionId: string;
   /** The directory an opencode session lives in; its model catalogue is per directory. */
   cwd?: string;
   /** The model the CLI says it is running, which wins over anything saved. */
   reported: string | undefined;
   piSettings?: ConversationPage["piSettings"];
+  /** A completed recall closed Pi RPC; re-read only after its transcript rewrite finishes. */
+  piStateVersion?: number;
+  codexStateVersion?: number;
   /** Reconnect Pi RPC when a hidden terminal view returns to the transcript. */
   visible: boolean;
   /**
@@ -387,7 +396,7 @@ function AgentPicker({ value, agents, disabled, onPick }: {
 }
 
 /** Shared controls fed by each agent's own protocol. */
-export function SessionSettings({ tool, sessionId, cwd, reported, running, piSettings, visible, onTerminalStale }: Props) {
+export function SessionSettings({ tool, sessionId, cwd, reported, running, piSettings, piStateVersion = 0, codexStateVersion = 0, visible, onTerminalStale }: Props) {
   const t = useT();
   return tool === "claude" ? (
     <ClaudeSettingsControls
@@ -399,7 +408,9 @@ export function SessionSettings({ tool, sessionId, cwd, reported, running, piSet
       t={t}
     />
   ) : tool === "pi" ? (
-    <PiSettings sessionId={sessionId} cwd={cwd} saved={piSettings} visible={visible} t={t} />
+    <PiSettings sessionId={sessionId} cwd={cwd} saved={piSettings} visible={visible} refreshVersion={piStateVersion} t={t} />
+  ) : tool === "codex" ? (
+    <CodexSettings sessionId={sessionId} cwd={cwd} visible={visible} running={running} refreshVersion={codexStateVersion} t={t} />
   ) : (
     <OpencodeSettingsControls
       sessionId={sessionId}
@@ -417,17 +428,19 @@ function piUsage(state: PiState | null): ContextUsage | null {
   return { used: tokens, window: state?.contextUsage?.contextWindow ?? null, model: state?.model?.id ?? null };
 }
 
-function PiSettings({ sessionId, cwd, saved, visible, t }: { sessionId: string; cwd?: string; saved?: ConversationPage["piSettings"]; visible: boolean; t: Labels }) {
+function PiSettings({ sessionId, cwd, saved, visible, refreshVersion, t }: { sessionId: string; cwd?: string; saved?: ConversationPage["piSettings"]; visible: boolean; refreshVersion: number; t: Labels }) {
   const [state, setState] = useState<PiState | null>(null);
   const [usage, setUsage] = useState<ContextUsage | null>(() => readContextUsage("pi", sessionId));
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: A successful recall must refresh RPC state even when the session identity is unchanged.
   useEffect(() => {
     if (!cwd || !visible) return;
     let cancelled = false;
     const accept = (next: PiState) => {
       if (cancelled) return;
       setState(next);
+      setError(null);
       const fresh = piUsage(next);
       if (fresh !== null) {
         writeContextUsage("pi", sessionId, fresh);
@@ -438,7 +451,7 @@ function PiSettings({ sessionId, cwd, saved, visible, t }: { sessionId: string; 
       if (!cancelled) setError(String(failure));
     });
     return () => { cancelled = true; };
-  }, [cwd, sessionId, visible]);
+  }, [cwd, sessionId, visible, refreshVersion]);
   const modelId = state?.model?.id ?? saved?.model ?? "";
   const provider = state?.model?.provider ?? saved?.provider ?? "";
   // The saved choice is enough to make the picker usable while RPC is still starting.
@@ -488,6 +501,65 @@ function PiSettings({ sessionId, cwd, saved, visible, t }: { sessionId: string; 
 }
 
 type Labels = ReturnType<typeof useT>;
+
+function CodexSettings({ sessionId, cwd, visible, running, refreshVersion, t }: { sessionId: string; cwd?: string; visible: boolean; running: boolean; refreshVersion: number; t: Labels }) {
+  const [state, setState] = useState<CodexState | null>(null);
+  const [usage, setUsage] = useState<ContextUsage | null>(() => readContextUsage("codex", sessionId));
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const usageEpoch = useRef(createContextUsageEpoch());
+  const seenRefreshVersion = useRef(refreshVersion);
+  const latestRefreshVersion = useRef(refreshVersion);
+  latestRefreshVersion.current = refreshVersion;
+  useEffect(() => {
+    if (!cwd || !visible) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    if (refreshVersion !== seenRefreshVersion.current) {
+      seenRefreshVersion.current = refreshVersion;
+      usageEpoch.current.invalidate();
+      writeContextUsage("codex", sessionId, null);
+      setUsage(null);
+    }
+    const load = () => {
+      const epoch = usageEpoch.current.capture();
+      void native.codexState(sessionId, cwd).then((next) => {
+        if (cancelled || refreshVersion !== latestRefreshVersion.current || !usageEpoch.current.isCurrent(epoch)) return;
+        setState(next);
+        setError(next.catalogueError);
+        setUsage(next.contextUsage);
+        writeContextUsage("codex", sessionId, next.contextUsage);
+      }).catch((failure: unknown) => { if (!cancelled) setError(String(failure)); })
+        .finally(() => { if (!cancelled && running) timer = window.setTimeout(load, 4_000); });
+    };
+    load();
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [cwd, running, sessionId, visible, refreshVersion]);
+  const model = state?.model ?? "";
+  const selected = state?.models.find((entry) => entry.model === model);
+  const choices = (state?.models ?? []).filter((entry) => !entry.hidden);
+  const models = choices.map((entry) => ({ providerID: "Codex", id: entry.model }));
+  if (model && !models.some((entry) => entry.id === model)) models.unshift({ providerID: "Codex", id: model });
+  const change = async (nextModel: string, nextEffort: string | null) => {
+    setSaving(true);
+    setError(null);
+    try {
+      await native.codexSetOptions(sessionId, nextModel, nextEffort);
+      if (cwd) setState(await native.codexState(sessionId, cwd));
+    } catch (failure) { setError(String(failure)); }
+    finally { setSaving(false); }
+  };
+  return (
+    <>
+      <ModelPicker model={model} provider="Codex" models={models} disabled={saving} label={t("chat.model")}
+        onPick={(_provider, next) => void change(next, choices.find((entry) => entry.model === next)?.defaultReasoningEffort ?? null)} />
+      <EffortPicker value={state?.effort ?? ""} levels={selected?.supportedReasoningEfforts.map((entry) => entry.reasoningEffort) ?? []}
+        disabled={saving} hint={t("chat.codexEffortHint")} onPick={(effort) => void change(model, effort)} />
+      {usage ? <ContextUsageLabel usage={usage} /> : null}
+      {error ? <span role="alert" className="max-w-full break-words text-destructive">{error}</span> : null}
+    </>
+  );
+}
 
 /** claude: the models the reader's picker names, and the CLI's own effort levels. */
 function ClaudeSettingsControls({
@@ -826,7 +898,8 @@ function ContextUsageChip({
  *
  * Asked for as "上下文改成圆环 鼠标放上去显示具体的占用": the number was the widest thing in a row of
  * small controls, and it is read at a glance only for "how close to the limit" - which is a length
- * of arc, not a figure. The figure is one hover away, in the ring's title.
+ * of arc, not a figure. The figure is one hover away in a themed popup, not the browser's native
+ * title bubble, which ignores the app's theme and surface styling.
  */
 function ContextUsageLabel({ usage }: { usage: ContextUsage }) {
   const label = contextLabel(usage);
@@ -842,35 +915,49 @@ function ContextUsageLabel({ usage }: { usage: ContextUsage }) {
         ? "text-amber-400"
         : "text-muted-foreground";
   return (
-    <span
-      data-chat-context={label}
-      data-chat-context-percent={percent}
-      title={label}
-      aria-label={label}
-      role="img"
-      className={cn("grid size-4 shrink-0 place-items-center", tone)}
-    >
-      <svg viewBox="0 0 14 14" className="size-4 -rotate-90" aria-hidden="true">
-        <circle
-          cx="7"
-          cy="7"
-          r={radius}
-          fill="none"
-          stroke="currentColor"
-          strokeOpacity="0.18"
-          strokeWidth="1.6"
-        />
-        <circle
-          cx="7"
-          cy="7"
-          r={radius}
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.6"
-          strokeLinecap="round"
-          strokeDasharray={`${arc} ${circumference}`}
-        />
-      </svg>
-    </span>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          data-chat-context={label}
+          data-chat-context-percent={percent}
+          aria-label={label}
+          className={cn(
+            "grid size-4 shrink-0 place-items-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            tone,
+          )}
+        >
+          <svg viewBox="0 0 14 14" className="size-4 -rotate-90" aria-hidden="true">
+            <circle
+              cx="7"
+              cy="7"
+              r={radius}
+              fill="none"
+              stroke="currentColor"
+              strokeOpacity="0.18"
+              strokeWidth="1.6"
+            />
+            <circle
+              cx="7"
+              cy="7"
+              r={radius}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeDasharray={`${arc} ${circumference}`}
+            />
+          </svg>
+        </button>
+      </TooltipTrigger>
+      <TooltipContent
+        side="top"
+        sideOffset={6}
+        data-chat-context-tooltip
+        className="verta-float verta-float-mask rounded-lg border border-border/70 bg-popover px-2.5 py-1.5 text-[11px] font-medium text-popover-foreground tabular-nums shadow-lg"
+      >
+        {label}
+      </TooltipContent>
+    </Tooltip>
   );
 }

@@ -175,11 +175,7 @@ pub fn should_report(last_written: u64, written: u64, since: Duration) -> bool {
 ///
 /// `temp` owns the file, so abandoning it is a drop: there is nothing to name, and nothing another
 /// download could be writing into.
-pub fn finish_download(
-    temp: tempfile::TempPath,
-    dest: &Path,
-    ok: bool,
-) -> std::io::Result<()> {
+pub fn finish_download(temp: tempfile::TempPath, dest: &Path, ok: bool) -> std::io::Result<()> {
     if !ok {
         return Ok(());
     }
@@ -234,12 +230,7 @@ impl DownloadState {
     }
 
     pub fn cancel(&self, id: &str) {
-        if let Some(flag) = self
-            .inner
-            .lock()
-            .expect("download state poisoned")
-            .get(id)
-        {
+        if let Some(flag) = self.inner.lock().expect("download state poisoned").get(id) {
             flag.store(true, Ordering::SeqCst);
         }
     }
@@ -375,7 +366,8 @@ mod tests {
 
     #[test]
     fn caps_at_the_requested_limit() {
-        let json = r#"[{"id":1,"tag_name":"v1"},{"id":2,"tag_name":"v2"},{"id":3,"tag_name":"v3"}]"#;
+        let json =
+            r#"[{"id":1,"tag_name":"v1"},{"id":2,"tag_name":"v2"},{"id":3,"tag_name":"v3"}]"#;
         assert_eq!(parse_releases(json, 2).expect("parse").len(), 2);
     }
 
@@ -432,11 +424,7 @@ mod tests {
 
     #[test]
     fn stays_quiet_between_small_fast_ticks() {
-        assert!(!should_report(
-            0,
-            1,
-            Duration::from_millis(50)
-        ));
+        assert!(!should_report(0, 1, Duration::from_millis(50)));
     }
 
     #[test]
@@ -496,14 +484,11 @@ mod tests {
         finish_download(a.into_temp_path(), &dest, true).expect("publish A");
         assert_eq!(fs::read(&dest).unwrap(), a_body);
         // A's own temporary file is the destination now; B's is still there, under its own name.
-        assert_eq!(
-            leftovers(&dir),
-            {
-                let mut names = vec!["app.zip".to_string(), b_name.clone()];
-                names.sort();
-                names
-            }
-        );
+        assert_eq!(leftovers(&dir), {
+            let mut names = vec!["app.zip".to_string(), b_name.clone()];
+            names.sort();
+            names
+        });
 
         // A's published file and B's open handle are different files, so B cannot reach the
         // published one however long it keeps writing.

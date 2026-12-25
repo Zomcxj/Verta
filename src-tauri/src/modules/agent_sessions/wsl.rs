@@ -174,8 +174,9 @@ print(json.dumps(ids))
 ///
 /// `None` when there is nothing to ask, in the same sense as the local read.
 pub(crate) fn running_ids(distro: &str) -> Option<Vec<String>> {
-    let out = crate::modules::workspace::wsl_exec_capture(distro, "python3", &["-c", SERVICE_TURNS_PY])
-        .ok()?;
+    let out =
+        crate::modules::workspace::wsl_exec_capture(distro, "python3", &["-c", SERVICE_TURNS_PY])
+            .ok()?;
     serde_json::from_str::<Vec<String>>(out.trim()).ok()
 }
 
@@ -189,8 +190,12 @@ pub(crate) fn list(distro: &str) -> Result<AgentSessionsPayload, String> {
     #[cfg(windows)]
     {
         let script = write_script()?;
-        let inside = wsl_path(&script)
-            .ok_or_else(|| format!("临时查询脚本不在磁盘上，无法让发行版读到：{}", script.display()));
+        let inside = wsl_path(&script).ok_or_else(|| {
+            format!(
+                "临时查询脚本不在磁盘上，无法让发行版读到：{}",
+                script.display()
+            )
+        });
         let stdout = inside.and_then(|path| {
             crate::modules::workspace::wsl_exec_capture(distro, "python3", &[&path])
                 .map_err(|e| format!("在发行版 {distro} 内查询会话失败：{e}"))
@@ -320,12 +325,9 @@ pub(crate) fn exists(distro: &str, id: &str) -> Result<bool, String> {
     #[cfg(windows)]
     {
         crate::modules::workspace::validate_wsl_distro_name(distro)?;
-        let out = crate::modules::workspace::wsl_exec_capture(
-            distro,
-            "python3",
-            &["-c", EXISTS_PY, id],
-        )
-        .map_err(|e| format!("在发行版 {distro} 内查询会话失败：{e}"))?;
+        let out =
+            crate::modules::workspace::wsl_exec_capture(distro, "python3", &["-c", EXISTS_PY, id])
+                .map_err(|e| format!("在发行版 {distro} 内查询会话失败：{e}"))?;
         match out.trim() {
             "1" => Ok(true),
             "0" => Ok(false),
@@ -534,9 +536,18 @@ mod claude_root_tests {
     fn a_home_that_arrives_with_fluff_lands_in_the_same_place() {
         // `$HOME` comes back from `wsl.exe` with whatever the shell printed around it.
         let wanted = PathBuf::from(r"\\wsl.localhost\D\home\me\.claude\projects");
-        assert_eq!(home_share_path("D", "/home/me/", "wsl.localhost", CLAUDE_TAIL), wanted);
-        assert_eq!(home_share_path("D", "home/me", "wsl.localhost", CLAUDE_TAIL), wanted);
-        assert_eq!(home_share_path("D", "/home/me\n", "wsl.localhost", CLAUDE_TAIL), wanted);
+        assert_eq!(
+            home_share_path("D", "/home/me/", "wsl.localhost", CLAUDE_TAIL),
+            wanted
+        );
+        assert_eq!(
+            home_share_path("D", "home/me", "wsl.localhost", CLAUDE_TAIL),
+            wanted
+        );
+        assert_eq!(
+            home_share_path("D", "/home/me\n", "wsl.localhost", CLAUDE_TAIL),
+            wanted
+        );
     }
 }
 
@@ -661,10 +672,7 @@ mod tests {
         let payload = parse_rows(
             r#"{"id":"ses_child","parentId":"ses_parent","title":"task","directory":"/home/cxj","updatedAtMs":5}"#,
         );
-        assert_eq!(
-            payload.sessions[0].parent_id.as_deref(),
-            Some("ses_parent")
-        );
+        assert_eq!(payload.sessions[0].parent_id.as_deref(), Some("ses_parent"));
     }
 
     #[test]
@@ -843,7 +851,8 @@ mod share_acceptance {
         }
         let claude_root =
             store_under(&distro, HOME, CLAUDE_TAIL).expect("claude store is not on the share");
-        let listed = super::super::claude::list_at(&claude_root).expect("claude list through the share");
+        let listed =
+            super::super::claude::list_at(&claude_root).expect("claude list through the share");
         assert!(
             listed.warnings.is_empty(),
             "a fixture should read cleanly: {:?}",
@@ -851,7 +860,9 @@ mod share_acceptance {
         );
         assert!(listed.sessions.iter().any(|s| s.id == "claude-doomed"));
         super::super::claude::delete_at(&claude_root, "claude-doomed").expect("claude delete");
-        assert!(!claude_root.join("-home-x-work/claude-doomed.jsonl").exists());
+        assert!(!claude_root
+            .join("-home-x-work/claude-doomed.jsonl")
+            .exists());
         assert!(claude_root.join("-home-x-work/claude-kept.jsonl").exists());
 
         cleanup(&distro);
@@ -861,7 +872,10 @@ mod share_acceptance {
     fn a_home_with_no_store_is_no_store() {
         // The ordinary "this distro never ran the tool", which must read as nothing to show rather
         // than as a failure of the panel.
-        assert_eq!(store_under("Ubuntu-22.04", "/home/no-such-user", PI_TAIL), None);
+        assert_eq!(
+            store_under("Ubuntu-22.04", "/home/no-such-user", PI_TAIL),
+            None
+        );
         assert_eq!(
             store_under("Ubuntu-22.04", "/home/no-such-user", CLAUDE_TAIL),
             None

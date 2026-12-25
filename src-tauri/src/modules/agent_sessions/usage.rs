@@ -256,8 +256,10 @@ where
     // Day -> (tool, provider, model) -> totals, a `BTreeMap` at every level: two reads of the same
     // events then answer in the same order, so nothing a window draws moves on its own.
     type CellKey = (String, Option<String>, Option<String>);
-    let mut days: std::collections::BTreeMap<i64, std::collections::BTreeMap<CellKey, UsageTotals>> =
-        Default::default();
+    let mut days: std::collections::BTreeMap<
+        i64,
+        std::collections::BTreeMap<CellKey, UsageTotals>,
+    > = Default::default();
     let mut models: std::collections::BTreeMap<(Option<String>, Option<String>), UsageTotals> =
         Default::default();
     let mut tools: std::collections::BTreeMap<String, UsageTotals> = Default::default();
@@ -404,7 +406,10 @@ pub struct UsageReadReport {
 impl UsageReadReport {
     /// Fold what was read into the report shape a window draws.
     pub fn aggregate(&self, offset_minutes: i32) -> UsageReport {
-        aggregate(self.events.iter().map(OwnedUsageEvent::as_event), offset_minutes)
+        aggregate(
+            self.events.iter().map(OwnedUsageEvent::as_event),
+            offset_minutes,
+        )
     }
 }
 
@@ -508,11 +513,11 @@ pub fn opencode_usage_of_message(data: &serde_json::Value) -> Option<LineUsage> 
 pub fn opencode_usage_of_row(data: &serde_json::Value) -> Option<LineUsage> {
     let tokens = opencode_tokens(data.get("tokens")?)?;
     let (provider, model) = match data.get("model") {
-        Some(model) => (
-            text_of(model.get("providerID")),
-            text_of(model.get("id")),
+        Some(model) => (text_of(model.get("providerID")), text_of(model.get("id"))),
+        None => (
+            text_of(data.get("providerID")),
+            text_of(data.get("modelID")),
         ),
-        None => (text_of(data.get("providerID")), text_of(data.get("modelID"))),
     };
     Some(LineUsage {
         tokens,
@@ -640,7 +645,9 @@ pub fn dsh_usage_of_line(value: &serde_json::Value) -> Option<LineUsage> {
         },
         (false, None) => return None,
     };
-    let source = data.get("message").and_then(|message| message.get("source"));
+    let source = data
+        .get("message")
+        .and_then(|message| message.get("source"));
     Some(LineUsage {
         tokens,
         provider: text_of(source.and_then(|source| source.get("provider"))),
@@ -896,7 +903,11 @@ mod tests {
         );
         // The two groupings agree with the total, which is the invariant a window's two views rest
         // on: if they ever disagree, one of the three is lying to the user.
-        let by_days: u64 = report.days.iter().map(|day| day.totals.tokens.total()).sum();
+        let by_days: u64 = report
+            .days
+            .iter()
+            .map(|day| day.totals.tokens.total())
+            .sum();
         let by_models: u64 = report
             .models
             .iter()
@@ -913,11 +924,7 @@ mod tests {
         let report = aggregate(
             [
                 event(at("2026-11-13T02:00:00.000Z"), None, plain(7, 3)),
-                event(
-                    at("2026-11-13T03:00:00.000Z"),
-                    Some("gpt-5"),
-                    plain(50, 5),
-                ),
+                event(at("2026-11-13T03:00:00.000Z"), Some("gpt-5"), plain(50, 5)),
             ],
             0,
         );
@@ -990,7 +997,17 @@ mod tests {
         });
         let usage = claude_usage_of_line(&line).expect("usage");
         let tokens = usage.tokens;
-        assert_eq!(tokens, UsageTokens { input: 100, output: 7, reasoning: 0, cache_read: 3, cache_write: 1, unsplit: 0 });
+        assert_eq!(
+            tokens,
+            UsageTokens {
+                input: 100,
+                output: 7,
+                reasoning: 0,
+                cache_read: 3,
+                cache_write: 1,
+                unsplit: 0
+            }
+        );
         assert_eq!(usage.model.as_deref(), Some("claude-sonnet-4-5-20250929"));
         // Claude Code's transcripts name no provider: the model is the only attribution there is.
         assert_eq!(usage.provider, None);
@@ -1012,7 +1029,9 @@ mod tests {
             None
         );
         assert_eq!(
-            claude_usage_of_line(&json!({ "type": "assistant", "message": { "role": "assistant" } })),
+            claude_usage_of_line(
+                &json!({ "type": "assistant", "message": { "role": "assistant" } })
+            ),
             None
         );
     }
@@ -1029,7 +1048,17 @@ mod tests {
         });
         let usage = pi_usage_of_line(&line).expect("usage");
         let tokens = usage.tokens;
-        assert_eq!(tokens, UsageTokens { input: 100, output: 20, reasoning: 0, cache_read: 5, cache_write: 1, unsplit: 0 });
+        assert_eq!(
+            tokens,
+            UsageTokens {
+                input: 100,
+                output: 20,
+                reasoning: 0,
+                cache_read: 5,
+                cache_write: 1,
+                unsplit: 0
+            }
+        );
         assert_eq!(usage.model.as_deref(), Some("deepseek-v4.1-flash"));
         assert_eq!(
             super::super::stats::pi_tokens_of_message(&line),
@@ -1069,7 +1098,9 @@ mod tests {
         assert_eq!(usage.model, None);
         assert_eq!(pi_usage_of_line(&json!({ "type": "session_info" })), None);
         assert_eq!(
-            pi_usage_of_line(&json!({ "type": "message", "message": { "role": "user", "content": "hi" } })),
+            pi_usage_of_line(
+                &json!({ "type": "message", "message": { "role": "user", "content": "hi" } })
+            ),
             None
         );
     }
@@ -1198,12 +1229,20 @@ mod tests {
         assert_eq!(first.cells[0].model.as_deref(), Some("glm-5.3-flash"));
 
         for day in &report.days {
-            let cells: u64 = day.cells.iter().map(|cell| cell.totals.tokens.total()).sum();
+            let cells: u64 = day
+                .cells
+                .iter()
+                .map(|cell| cell.totals.tokens.total())
+                .sum();
             assert_eq!(cells, day.totals.tokens.total(), "day {}", day.day);
             let events: u32 = day.cells.iter().map(|cell| cell.totals.events).sum();
             assert_eq!(events, day.totals.events, "day {}", day.day);
         }
-        let by_days: u64 = report.days.iter().map(|day| day.totals.tokens.total()).sum();
+        let by_days: u64 = report
+            .days
+            .iter()
+            .map(|day| day.totals.tokens.total())
+            .sum();
         assert_eq!(by_days, report.totals.tokens.total());
 
         // Tools come out biggest first, and they are the three the readers write.
@@ -1235,8 +1274,16 @@ mod tests {
             ],
             0,
         );
-        let by_model: u64 = report.models.iter().map(|row| row.totals.tokens.total()).sum();
-        let by_tool: u64 = report.tools.iter().map(|row| row.totals.tokens.total()).sum();
+        let by_model: u64 = report
+            .models
+            .iter()
+            .map(|row| row.totals.tokens.total())
+            .sum();
+        let by_tool: u64 = report
+            .tools
+            .iter()
+            .map(|row| row.totals.tokens.total())
+            .sum();
         assert_eq!(by_model, 30);
         assert_eq!(by_tool, 30);
         assert_eq!(report.totals.tokens.total(), 30);
@@ -1274,10 +1321,15 @@ mod tests {
 
         // Everything else in the log is bookkeeping, even when it is shaped like a message.
         assert_eq!(
-            dsh_usage_of_line(&json!({ "type": "turn/end", "data": { "usage": { "totalTokens": 5 } } })),
+            dsh_usage_of_line(
+                &json!({ "type": "turn/end", "data": { "usage": { "totalTokens": 5 } } })
+            ),
             None
         );
-        assert_eq!(dsh_usage_of_line(&json!({ "type": "assistant/message" })), None);
+        assert_eq!(
+            dsh_usage_of_line(&json!({ "type": "assistant/message" })),
+            None
+        );
     }
 
     #[test]

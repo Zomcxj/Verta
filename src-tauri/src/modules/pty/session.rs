@@ -46,7 +46,9 @@ pub struct Session {
     // Drop the Windows job before pipe handles. The waiter retains the master
     // and closes ConPTY while the reader drains the final output through EOF.
     #[cfg(windows)]
-    _job: Option<crate::modules::proc::job::ProcessJob>,
+    pub(super) job: Option<crate::modules::proc::job::ProcessJob>,
+    #[cfg(windows)]
+    pub(super) handoff: Arc<super::Handoff>,
     /// PID of the shell process. 0 means unknown; callers must skip checks when 0.
     pub shell_pid: u32,
     /// Label of the webview that opened this PTY and receives its output.
@@ -232,9 +234,7 @@ pub fn spawn(
             pixel_width: 0,
             pixel_height: 0,
         },
-        move || {
-            shell_init::build_command(cwd, workspace, blocks, shell, control, theme_mode)
-        },
+        move || shell_init::build_command(cwd, workspace, blocks, shell, control, theme_mode),
     )
 }
 
@@ -308,7 +308,9 @@ pub(super) fn spawn_with(
         #[cfg(unix)]
         reader_control: reader_control.clone(),
         #[cfg(windows)]
-        _job: job,
+        job,
+        #[cfg(windows)]
+        handoff: Arc::default(),
         shell_pid,
         owner,
         killer: Mutex::new(killer),
@@ -420,6 +422,8 @@ pub(super) fn spawn_with(
     let output_e = output;
     let finished_w = finished;
     #[cfg(windows)]
+    let handoff = session.handoff.clone();
+    #[cfg(windows)]
     let master_e = session.master.clone();
     thread::Builder::new()
         .name("verta-pty-waiter".into())
@@ -446,6 +450,13 @@ pub(super) fn spawn_with(
                 log::error!("pty reader thread panicked: {e:?}");
                 output_e.fail_reading();
                 output_e.finish_reading();
+            }
+            // A checked handoff keeps the PTY id and job for verification retries. The
+            // frontend disposes the leaf (normal pty_close) once it has the proof.
+            #[cfg(windows)]
+            if !handoff.publish_exit() {
+                output_e.close();
+                return;
             }
             // The hub sends the exit frame once the reader drained and every
             // data frame was acknowledged (or the drain deadline passed).

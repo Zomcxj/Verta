@@ -15,6 +15,7 @@ import {
 import { native, type WireScreenshotSaved } from "@/lib/native";
 import { IS_MAC } from "@/lib/platform";
 import { boxDelta, boxLine, takeBox } from "@/modules/chat/lib/composerBridge";
+import { codexHoldsLeaf, codexPanelOwnsWriter, switchCodexToCli, switchCodexToPanel } from "@/modules/chat/lib/codexWriter";
 import { quoteShellArg } from "@/lib/shellQuote";
 import { useZoom } from "@/lib/useZoom";
 import { isMarkdownPath } from "@/lib/utils";
@@ -115,6 +116,7 @@ import {
   leafFrameCount,
   leafScreenTail,
   leafUsesAlternateScreen,
+  ptyIdForLeaf,
   navigateFocusedBlocks,
   type PaneBounds,
   type TerminalPaneHandle,
@@ -1140,6 +1142,7 @@ export default function App() {
   const discoverRepositoriesRef = useRef<
     (folder: string | null, env: WorkspaceEnv) => void
   >(() => {});
+  const switchExistingView = useRef<(tabId: number) => void>(() => {});
   const handleOpenSession = useCallback(
     (session: AgentSession) => {
       // The session decides both env and command: a local session has to run in a
@@ -1152,6 +1155,9 @@ export default function App() {
       if (open) {
         setActiveId(open.id);
         setActiveSessionId(session.id);
+        if (open.kind === "chat" && open.tool === "codex" && open.view !== "terminal") {
+          switchExistingView.current(open.id);
+        }
         // Coming back to a session that is already open still means "show me this project" - the
         // panel may have been left somewhere else, or may never have been placed at all. The folder
         // is asked about once, so a second click on the same row costs nothing.
@@ -1206,7 +1212,7 @@ export default function App() {
         hideSessionOpening(opening, "ui-painted", wait);
       })();
     },
-    [newAgentTab, showSessionOpening, hideSessionOpening, setActiveId],
+    [newAgentTab, showSessionOpening, hideSessionOpening, setActiveId, t],
   );
 
   // Keyed by tab *and* leaf: a tab whose terminal was replaced has a new leaf that was never given
@@ -1299,8 +1305,10 @@ export default function App() {
     (tabId: number) => {
       const tab = tabsRef.current.find((item) => item.id === tabId);
       if (tab?.kind !== "chat" || !tab.cwd || tab.view === "terminal") return;
+      if (tab.tool === "codex" && !codexPanelOwnsWriter(tab.sessionId)) return;
       const leafId = restartChatPaneToTab(tabId, tab.cwd);
       if (leafId === null) return;
+      if (tab.tool === "codex") return;
       startChatTerminal(tabId, tab.tool, tab.sessionId, tab.cwd, leafId, false);
     },
     [restartChatPaneToTab, startChatTerminal],
@@ -1313,6 +1321,12 @@ export default function App() {
   const handleOpenChat = useCallback(
     (session: AgentSession) => {
       if (!isChatTool(session.tool)) return;
+      const existing = openTabForSession(tabsRef.current, session.id);
+      if (existing) {
+        setActiveId(existing.id);
+        if (existing.kind === "terminal" || (existing.kind === "chat" && existing.view === "terminal")) switchExistingView.current(existing.id);
+        return;
+      }
       const tabId = openChatTab(
         session.tool,
         session.id,
@@ -1323,28 +1337,41 @@ export default function App() {
       // is already running behind the transcript, so switching to it shows a session that is
       // ready rather than a shell that is still being handed its command. Nothing is covered
       // here - the transcript is on top, and there is nothing to hide the start from.
-      if (!session.cwd) return;
+      if (!session.cwd || session.tool === "codex") return;
       const leafId = attachChatPaneToTab(tabId, session.cwd);
       if (leafId === null) return;
       startChatTerminal(tabId, session.tool, session.id, session.cwd, leafId, false);
     },
-    [attachChatPaneToTab, openChatTab, startChatTerminal],
+    [attachChatPaneToTab, openChatTab, setActiveId, startChatTerminal],
   );
 
-  /**
-   * Switch one chat tab between its transcript and its own terminal.
-   *
-   * The first switch to the terminal attaches the pane and resumes the session in it, the same
-   * sequence `handleOpenSession` uses; later switches only change which surface is drawn, and the
-   * pane - with whatever is running in it - is left alone.
-   *
-   * The only refusal is opening the terminal over a reply that is still streaming: that reply is
-   * being written into the transcript, and the reader has to be able to watch it arrive. Coming
-   * back to the transcript is never refused, however busy the pane is, because looking away from a
-   * terminal is not closing it.
-   */
+  const returnCodexToPanel = useCallback(
+    async (tab: PaneBearingTab, sessionId: string) => {
+      const { id, activeLeafId: leafId, cwd, kind } = tab;
+      if (!cwd || tab.paneTree.kind !== "leaf" || tab.paneTree.id !== leafId) {
+        throw new Error(t("chat.codexSplitSwitch"));
+      }
+      if (tab.paneTree.workspace?.kind === "wsl") throw new Error(t("chat.resumeFailed"));
+      const ptyId = ptyIdForLeaf(leafId);
+      await switchCodexToPanel({
+        sessionId, kind, leafId, ptyId,
+        stop: native.ptyCodexHandoff,
+        current: () => {
+          const live = tabsRef.current.find((item) => item.id === id);
+          return live?.kind === kind && live.sessionId === sessionId && live.activeLeafId === leafId
+            && live.paneTree?.kind === "leaf" && live.paneTree.id === leafId
+            && ptyIdForLeaf(leafId) === ptyId;
+        },
+        show: () => kind === "terminal" ? showTerminalTabAsChat(id) : updateTab(id, { view: "chat" }),
+        replace: () => restartChatPaneToTab(id, cwd),
+      });
+    },
+    [restartChatPaneToTab, showTerminalTabAsChat, t, updateTab],
+  );
+
+  /** Codex transfers a single writer. Other tools keep their pane and terminal alive together. */
   const toggleChatView = useCallback(
-    (tabId: number) => {
+    async (tabId: number) => {
       const tab = tabsRef.current.find((item) => item.id === tabId);
       if (tab?.kind !== "chat") return;
       const target = nextView(tab.view);
@@ -1354,6 +1381,10 @@ export default function App() {
         return;
       }
       if (target === "chat") {
+        if (tab.tool === "codex") {
+          if (!isPaneBearingTab(tab)) throw new Error(t("chat.resumeFailed"));
+          return returnCodexToPanel(tab, tab.sessionId);
+        }
         updateTab(tabId, { view: "chat" });
         return;
       }
@@ -1361,6 +1392,22 @@ export default function App() {
       if (!cwd) {
         toast.error(t("chat.noCwd"));
         return;
+      }
+      if (tab.tool === "codex") {
+        if (!planSessionResume(tab.tool, tab.sessionId, cwd, { kind: "local" })) throw new Error(t("chat.resumeFailed"));
+        return switchCodexToCli(tab.sessionId, async () => {
+          const live = tabsRef.current.find((item) => item.id === tabId);
+          if (live?.kind === "chat" && live.streaming) throw new Error(t("chat.streamingBlocked"));
+          await native.codexClose(tab.sessionId);
+        }, () => {
+          const live = tabsRef.current.find((item) => item.id === tabId);
+          if (live?.kind !== "chat" || live.view === "terminal" || live.sessionId !== tab.sessionId) return;
+          const leafId = attachChatPaneToTab(tabId, cwd);
+          if (leafId === null) throw new Error(t("chat.resumeFailed"));
+          startChatTerminal(tabId, tab.tool, tab.sessionId, cwd, leafId, !isPaneBearingTab(live));
+          handOverBox(tabId, leafId, true);
+          updateTab(tabId, { view: "terminal" });
+        });
       }
       // The pane's own process is left running: claude and pi keep their background work - shells
       // and subagents - in that process tree, and a view switch is not a reason to end it. The two
@@ -1392,6 +1439,7 @@ export default function App() {
       attachChatPaneToTab,
       handOverBox,
       startChatTerminal,
+      returnCodexToPanel,
       t,
       updateTab,
     ],
@@ -1408,6 +1456,7 @@ export default function App() {
   useEffect(() => {
     const tab = tabsRef.current.find((item) => item.id === activeId);
     if (tab?.kind !== "chat" || tab.view !== "chat") return;
+    if (tab.tool === "codex") return;
     if (!tab.cwd || isPaneBearingTab(tab)) return;
     const leafId = attachChatPaneToTab(tab.id, tab.cwd);
     if (leafId === null) return;
@@ -1416,15 +1465,16 @@ export default function App() {
 
   /** Show a terminal-first session's transcript in the same tab. */
   const openTerminalTabAsChat = useCallback(
-    (tabId: number) => {
+    async (tabId: number) => {
       const tab = tabsRef.current.find((item) => item.id === tabId);
       if (tab?.kind !== "terminal" || !tab.sessionId || !tab.agent || !isChatTool(tab.agent)) return;
+      if (tab.agent === "codex") return returnCodexToPanel(tab, tab.sessionId);
       // That terminal is already running the agent: it was resumed when the tab opened, so this
       // leaf must never be handed a second command.
       chatTerminalStarted.current.add(`${tabId}:${tab.activeLeafId}`);
       showTerminalTabAsChat(tabId);
     },
-    [showTerminalTabAsChat],
+    [returnCodexToPanel, showTerminalTabAsChat],
   );
 
   /**
@@ -1439,13 +1489,14 @@ export default function App() {
       const tab = tabsRef.current.find((item) => item.id === tabId);
       if (tab === undefined) return;
       if (tab.kind === "chat") {
-        toggleChatView(tabId);
+        void toggleChatView(tabId).catch((failure: unknown) => toast.error(String(failure)));
         return;
       }
-      openTerminalTabAsChat(tabId);
+      void openTerminalTabAsChat(tabId).catch((failure: unknown) => toast.error(String(failure)));
     },
     [toggleChatView, openTerminalTabAsChat],
   );
+  switchExistingView.current = switchTabView;
 
   /** The chat pane reports its streaming turn, so the switch can refuse while one is in flight. */
   const setChatStreaming = useCallback(
@@ -1867,14 +1918,15 @@ export default function App() {
   const chatTabTool = chatTab?.tool ?? null;
   const [chatCwd, setChatCwd] = useState<string | null>(null);
   useEffect(() => {
-    // Only opencode keeps its directory on the service; a claude or pi tab carries it, and asking
-    // the service about a session id it never issued is a 400 rather than an answer.
-    if (chatTabSession === null || chatTabTool !== "opencode") {
-      setChatCwd(null);
-      return;
-    }
+    // A claude or pi tab carries its own directory, and so does an opencode tab that has one: the
+    // tab is the answer whenever it has one. Asking the service about a session id it never issued
+    // is a 400, so the service is only asked for opencode - and only when the tab has no directory.
     if (chatTabCwd !== null) {
       setChatCwd(chatTabCwd);
+      return;
+    }
+    if (chatTabSession === null || chatTabTool !== "opencode") {
+      setChatCwd(null);
       return;
     }
     let cancelled = false;
@@ -2006,6 +2058,7 @@ export default function App() {
     (dir: "row" | "col") => {
       const t = tabsRef.current.find((x) => x.id === activeId);
       if (t?.kind !== "terminal") return;
+      if (codexHoldsLeaf(t.activeLeafId)) return;
       splitActivePane(activeId, dir);
     },
     [activeId, splitActivePane],
@@ -2109,7 +2162,7 @@ export default function App() {
       "view.zoomOut": zoomOut,
       "view.zoomReset": zoomReset,
       "view.zenMode": () => setZenMode((v) => !v),
-      "chat.toggleView": () => toggleChatView(activeId),
+      "chat.toggleView": () => switchTabView(activeId),
       "editor.undo": () => editorRefs.current.get(activeId)?.undo(),
       "editor.redo": () => editorRefs.current.get(activeId)?.redo(),
       "editor.save": () => {
@@ -2139,7 +2192,7 @@ export default function App() {
       zoomOut,
       zoomReset,
       startScreenshot,
-      toggleChatView,
+      switchTabView,
     ],
   );
 
@@ -2158,7 +2211,7 @@ export default function App() {
         return activeTab?.kind !== "editor";
       }
       if (id === "chat.toggleView") {
-        return activeTab?.kind !== "chat";
+        return activeTab?.kind !== "chat" && !(activeTab?.kind === "terminal" && activeTab.agent === "codex" && activeTab.sessionId);
       }
       if (id === "terminal.clear") {
         // Only intercept ⌘K while a terminal is focused; elsewhere let the key
@@ -2306,6 +2359,7 @@ export default function App() {
 
   const handleLeafExit = useCallback(
     (leafId: number, _code: number) => {
+      if (codexHoldsLeaf(leafId)) return;
       const all = tabsRef.current;
       const tab = all.find(
         (t): t is PaneBearingTab => isPaneBearingTab(t) && hasLeaf(t.paneTree, leafId),

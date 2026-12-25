@@ -75,6 +75,20 @@ export function rememberWatched(tool: string, sessionId: string, entry: Watched)
   }
 }
 
+export function clearWatched(tool: string, sessionId: string): void {
+  const store = storage();
+  if (store === null) return;
+  try {
+    const raw = store.getItem(KEY);
+    if (raw === null) return;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    delete parsed[keyFor(tool, sessionId)];
+    store.setItem(KEY, JSON.stringify(parsed));
+  } catch {
+    // A disabled store must not stop a successful recall.
+  }
+}
+
 /**
  * Whether this measurement may stand in for the store's figure for its turn.
  *
@@ -117,5 +131,5 @@ export function watchRecord(ms: number | null, basis: "text" | "reasoning", acti
  * clock and may not borrow it.
  */
 export function sameTurn(entry: Watched | null, storeMs: number): entry is Watched {
-  return entry !== null && entry.ms !== null && Math.abs(entry.ms - storeMs) <= 2_000;
+  return entry !== null && entry.ms !== null && entry.ms === storeMs;
 }

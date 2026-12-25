@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 import { canOpenInChat } from "./tools";
 
 describe("canOpenInChat", () => {
+  it("offers local Codex threads and child threads without crossing environments", () => {
+    expect(canOpenInChat({ tool: "codex", distro: null, parentId: null })).toBe(true);
+    expect(canOpenInChat({ tool: "codex", distro: null, parentId: "parent" })).toBe(true);
+    expect(canOpenInChat({ tool: "codex", distro: "Ubuntu", parentId: null })).toBe(false);
+  });
   it("offers a chat pane only for a session this machine can read", () => {
     expect(canOpenInChat({ tool: "opencode", distro: null, parentId: null })).toBe(
       true,

@@ -9,8 +9,8 @@
 //! the session used and what it left running.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use rusqlite::Connection;
 use serde::Serialize;
@@ -33,7 +33,8 @@ pub struct PanelJob {
     /// The child session a subagent runs as, when the store names one.
     pub child_session_id: Option<String>,
     /// How the pane can stop it: `job` (opencode's own job table), `task` (claude's `stop_task`
-    /// control request) or `turn` (the running turn's own stop, which takes the tool with it).
+    /// control request), `turn` (the running turn's own stop, which takes the tool with it) or
+    /// `pid` (a pi shell matching its recorded launch and the session's tracking job).
     /// `None` when there is no way to stop this one on its own.
     pub cancel: Option<String>,
 }
@@ -60,7 +61,6 @@ pub fn opencode_panel(store: &Path, session_id: &str) -> Result<SessionPanel, St
     };
     Ok(panel)
 }
-
 
 /// The jobs this session left running.
 ///
@@ -126,6 +126,8 @@ const PI_SESSION_TAIL: u64 = 2 << 20;
 struct Launched {
     kind: &'static str,
     title: String,
+    /// When the tool call that started it was written, or 0 when the transcript has no timestamp.
+    called_ms: i64,
     at_ms: i64,
 }
 
@@ -190,7 +192,11 @@ pub fn claude_panel(transcript: &Path, own_since: Option<i64>) -> Result<Session
             // `stop_task` names a task in *that* process's table, and the same transcript is
             // written by a terminal's process too. A row that is not ours is still shown - it is
             // running - but it carries no control rather than a button that would stop nothing.
-            cancel: if owned(id) { Some("task".to_string()) } else { None },
+            cancel: if owned(id) {
+                Some("task".to_string())
+            } else {
+                None
+            },
         })
         .take(MAX_JOBS)
         .collect();
@@ -240,7 +246,9 @@ fn claude_tasks(transcript: &Path) -> Result<Tasks, String> {
                                 .to_string()
                         };
                         if name == Some("Bash")
-                            && input.get("run_in_background").and_then(serde_json::Value::as_bool)
+                            && input
+                                .get("run_in_background")
+                                .and_then(serde_json::Value::as_bool)
                                 == Some(true)
                         {
                             let title = text_of("command");
@@ -249,9 +257,12 @@ fn claude_tasks(transcript: &Path) -> Result<Tasks, String> {
                             // timestamp at all: letting one of them overwrite the launch time made
                             // the task look older than this process and dropped a live row.
                             if at > 0 {
-                                started.entry(id.to_string()).or_insert(
-                                    Launched { kind: "shell", title, at_ms: at },
-                                );
+                                started.entry(id.to_string()).or_insert(Launched {
+                                    kind: "shell",
+                                    title,
+                                    called_ms: at,
+                                    at_ms: at,
+                                });
                             }
                         }
                         // A subagent is launched, not awaited: the call returns an id at once and
@@ -262,9 +273,12 @@ fn claude_tasks(transcript: &Path) -> Result<Tasks, String> {
                                 _ => text_of("prompt"),
                             };
                             if at > 0 {
-                                started.entry(id.to_string()).or_insert(
-                                    Launched { kind: "agent", title, at_ms: at },
-                                );
+                                started.entry(id.to_string()).or_insert(Launched {
+                                    kind: "agent",
+                                    title,
+                                    called_ms: at,
+                                    at_ms: at,
+                                });
                             }
                         }
                         // The agent stopping a task it started is the usual end, and it is
@@ -277,9 +291,8 @@ fn claude_tasks(transcript: &Path) -> Result<Tasks, String> {
                         }
                     }
                     Some("tool_result") => {
-                        let Some(call) = item
-                            .get("tool_use_id")
-                            .and_then(serde_json::Value::as_str)
+                        let Some(call) =
+                            item.get("tool_use_id").and_then(serde_json::Value::as_str)
                         else {
                             continue;
                         };
@@ -320,7 +333,9 @@ fn claude_tasks(transcript: &Path) -> Result<Tasks, String> {
 /// its process.
 fn pi_launches(session: &Path) -> Result<Launches, String> {
     let text = read_tail(session, PI_SESSION_TAIL)?;
-    let mut calls: HashMap<String, (String, String)> = HashMap::new();
+    // The call's own timestamp and the result's, kept together: a printed pid is trusted only
+    // when its creation time falls between the two.
+    let mut calls: HashMap<String, (String, String, i64)> = HashMap::new();
     let mut launched: Vec<(String, Launched)> = Vec::new();
     let mut finished: HashSet<String> = HashSet::new();
     for line in text.lines() {
@@ -350,23 +365,40 @@ fn pi_launches(session: &Path) -> Result<Launches, String> {
                     Some(serde_json::Value::String(text)) => text.clone(),
                     _ => String::new(),
                 };
+                let call = message
+                    .get("toolCallId")
+                    .and_then(serde_json::Value::as_str);
+                let call_at = call
+                    .and_then(|call| calls.get(call))
+                    .map(|(_, _, called)| *called)
+                    .unwrap_or(at);
                 if message.get("role").and_then(serde_json::Value::as_str) == Some("toolResult") {
                     if let Some(run) = async_subagent_run(&body) {
                         launched.push((
                             run.0,
-                            Launched { kind: "agent", title: run.1, at_ms: at },
+                            Launched {
+                                kind: "agent",
+                                title: run.1,
+                                called_ms: call_at,
+                                at_ms: at,
+                            },
                         ));
                     }
                     // A shell that printed a pid and came back is still running if that pid is
                     // still there: the agent backgrounds the command itself, because pi has no
                     // other way to leave one going.
-                    if let Some(call) = message.get("toolCallId").and_then(serde_json::Value::as_str) {
-                        if let Some((name, command)) = calls.get(call) {
+                    if let Some(call) = call {
+                        if let Some((name, command, called)) = calls.get(call) {
                             if name == "bash" && backgrounds(command) {
                                 for pid in pids_in(&body) {
                                     launched.push((
                                         format!("pid:{pid}"),
-                                        Launched { kind: "shell", title: command.clone(), at_ms: at },
+                                        Launched {
+                                            kind: "shell",
+                                            title: command.clone(),
+                                            called_ms: *called,
+                                            at_ms: at,
+                                        },
                                     ));
                                 }
                             }
@@ -375,7 +407,8 @@ fn pi_launches(session: &Path) -> Result<Launches, String> {
                 }
                 if let Some(items) = message.get("content").and_then(serde_json::Value::as_array) {
                     for item in items {
-                        if item.get("type").and_then(serde_json::Value::as_str) != Some("toolCall") {
+                        if item.get("type").and_then(serde_json::Value::as_str) != Some("toolCall")
+                        {
                             continue;
                         }
                         let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
@@ -391,7 +424,7 @@ fn pi_launches(session: &Path) -> Result<Launches, String> {
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        calls.insert(id.to_string(), (name, command));
+                        calls.insert(id.to_string(), (name, command, at));
                     }
                 }
             }
@@ -405,6 +438,54 @@ fn pi_launches(session: &Path) -> Result<Launches, String> {
         }
     }
     Ok((launched, finished))
+}
+
+/// The recorded creation window of every pid the session printed from a backgrounding call.
+///
+/// A pid can be printed more than once in a transcript, so every usable window is kept: the row
+/// and the stop both accept the pid when its creation time falls inside any one of them.
+fn pi_launch_windows(
+    launched: &[(String, Launched)],
+    finished: &HashSet<String>,
+) -> HashMap<u32, Vec<super::procs::CreatedWindow>> {
+    let mut windows: HashMap<u32, Vec<super::procs::CreatedWindow>> = HashMap::new();
+    for (id, launch) in launched {
+        if finished.contains(id) {
+            continue;
+        }
+        let Some(pid) = id
+            .strip_prefix("pid:")
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Some(window) = super::procs::CreatedWindow::new(launch.called_ms, launch.at_ms) else {
+            continue;
+        };
+        let entry = windows.entry(pid).or_default();
+        if !entry.contains(&window) {
+            entry.push(window);
+        }
+    }
+    windows
+}
+
+/// The ten-figure pid windows `pid` was printed with in this session, for the stop command.
+pub(crate) fn pi_stop_windows(
+    session: &Path,
+    pid: u32,
+) -> Result<Vec<super::procs::CreatedWindow>, String> {
+    if pid == 0 {
+        return Err("that pid is not a shell the agent started".to_string());
+    }
+    // A stop must not trust a same-size rewrite hidden by the panel's coarse cache stamp.
+    let (launched, finished) = pi_launches(session)?;
+    pi_launch_windows(&launched, &finished)
+        .remove(&pid)
+        .filter(|windows| !windows.is_empty())
+        .ok_or_else(|| {
+            format!("the Pi session has no recorded launch with a usable time for process {pid}")
+        })
 }
 
 /// A cached parse: the file's length, the second it was written, and what was read from it.
@@ -449,11 +530,7 @@ fn cached_tasks(
     let Some(stamp) = stamp(path) else {
         return read();
     };
-    if let Some((len, written, tasks)) = task_cache()
-        .lock()
-        .expect("task cache")
-        .get(path)
-    {
+    if let Some((len, written, tasks)) = task_cache().lock().expect("task cache").get(path) {
         if (*len, *written) == stamp {
             return Ok(tasks.clone());
         }
@@ -482,11 +559,7 @@ fn cached_launches(
     let Some(stamp) = stamp(path) else {
         return read();
     };
-    if let Some((len, written, launches)) = launch_cache()
-        .lock()
-        .expect("launch cache")
-        .get(path)
-    {
+    if let Some((len, written, launches)) = launch_cache().lock().expect("launch cache").get(path) {
         if (*len, *written) == stamp {
             return Ok(launches.clone());
         }
@@ -506,66 +579,84 @@ fn cached_launches(
 /// `Async: <agent> [<id>]` and a later `subagent-notify` entry names the run that finished. Its
 /// shells are the other way round - pi has no background mode, so a shell the agent left running
 /// is an ordinary `bash` call that returned while the process it started kept going. There is no
-/// registry of those, so the pid the command printed is checked against the processes actually
-/// running under pi before it is shown, and that same check is what makes the row honest.
-pub fn pi_panel(session: &Path, root_pid: Option<u32>) -> Result<SessionPanel, String> {
-    let (launched, finished) = cached_launches(session, || pi_launches(session))?;
+/// registry of those, so the pid the command printed is shown only while it is still running and
+/// its creation time falls between the recorded call and its result. Without job membership
+/// (including after a pane close) the row is read-only.
+fn pi_panel(session: &Path, session_id: &str) -> Result<SessionPanel, String> {
+    let job = super::pi_chat::tracking(session_id);
+    let live = super::procs::live_pids();
+    pi_rows(session, &live, |pid, windows| {
+        super::procs::same_process(pid, windows, job.as_ref(), live.get(&pid).copied())
+    })
+}
 
-    // Only the pids that are still running under pi are shells the reader can act on; the check
-    // is also what keeps a stale pid in an old transcript from turning into a row.
-    let live: HashSet<u32> = match root_pid {
-        Some(root) => super::procs::descendants(root)
-            .into_iter()
-            .map(|process| process.pid)
-            .collect(),
-        None => HashSet::new(),
-    };
+fn pi_rows(
+    session: &Path,
+    live: &HashMap<u32, u32>,
+    access: impl Fn(u32, &[super::procs::CreatedWindow]) -> super::procs::ShellAccess,
+) -> Result<SessionPanel, String> {
+    let (launched, finished) = cached_launches(session, || pi_launches(session))?;
+    let windows = pi_launch_windows(&launched, &finished);
+    // One process-table read for the whole panel: both the printed pids and the subagents' status
+    // pids are judged against this same set.
     let mut seen: HashSet<&str> = HashSet::new();
-    let jobs: Vec<PanelJob> = launched
-        .iter()
-        .rev()
-        .filter(|(id, _)| !finished.contains(id) && seen.insert(id.as_str()))
-        .filter(|(id, _)| match id.strip_prefix("pid:") {
-            Some(pid) => {
-                // The pid the command printed is the only handle pi's backgrounded shell has. It
-                // is shown while that process exists at all - measured on this machine, `nohup`
-                // hands the shell to init the moment the call returns, so it is *never* under
-                // pi's own tree and requiring that hid every one of these rows.
-                let alive = pid.parse::<u32>().is_ok_and(super::procs::running);
-                if !alive {
-                    log::debug!("pi shell {pid} is no longer running; row left out");
-                }
-                alive
+    let mut checks = 0usize;
+    let mut jobs = Vec::new();
+    for (id, launched) in launched.iter().rev() {
+        if finished.contains(id) || !seen.insert(id.as_str()) {
+            continue;
+        }
+        let pid = id.strip_prefix("pid:");
+        let mut cancel = None;
+        if let Some(pid) = pid {
+            let Ok(pid) = pid.parse::<u32>() else {
+                continue;
+            };
+            // `nohup` hands a backgrounded shell to init the moment the call returns, so it is
+            // never under pi's own tree. The recorded call/result window is what says the number
+            // still names that shell, and it is the same check the stop recomputes from the file.
+            if !live.contains_key(&pid) {
+                log::debug!("pi shell {pid} is no longer running; row left out");
+                continue;
             }
-            // A subagent's run has its own status file, and it outlives the notification that
-            // should have ended it.
-            None => !pi_run_over(id),
-        })
-        .map(|(id, launched)| {
-            let pid = id.strip_prefix("pid:");
-            PanelJob {
-                // A shell is named by its pid, which is what stopping it needs; a subagent has no
-                // handle outside pi, so its row is a report rather than a control.
-                id: pid.unwrap_or(id).to_string(),
-                kind: launched.kind.to_string(),
-                // One command can leave more than one process behind, so the row says which.
-                title: match pid {
-                    Some(pid) => format!("{} (pid {pid})", launched.title.trim()),
-                    None => launched.title.clone(),
-                },
-                status: "running".to_string(),
-                since_ms: launched.at_ms,
-                child_session_id: None,
-                // Only a process still under this session's pi can be ended through it: `kill_tree`
-                // refuses anything else, and a pid that was handed to init may since belong to
-                // something the agent never started. Such a row is a report, not a control.
-                cancel: pid
-                    .filter(|pid| pid.parse::<u32>().is_ok_and(|pid| live.contains(&pid)))
-                    .map(|_| "pid".to_string()),
+            // Only the first few live candidates pay for a creation-time read. A transcript can
+            // print more pids than the strip shows, and the pane asks every four seconds. Skip the
+            // excess shells, not the loop: a subagent row costs no creation-time read and must
+            // still appear.
+            if checks >= MAX_JOBS {
+                continue;
             }
-        })
-        .take(MAX_JOBS)
-        .collect();
+            checks += 1;
+            let Some(windows) = windows.get(&pid) else {
+                continue;
+            };
+            match access(pid, windows) {
+                super::procs::ShellAccess::Hidden => continue,
+                super::procs::ShellAccess::ReadOnly => (),
+                super::procs::ShellAccess::Stop => cancel = Some("pid".into()),
+            }
+        } else if pi_run_over(id, live) {
+            continue;
+        }
+        jobs.push(PanelJob {
+            // A shell is named by its pid, which is what stopping it needs; a subagent has no
+            // handle outside pi, so its row is a report rather than a control.
+            id: pid.unwrap_or(id).to_string(),
+            kind: launched.kind.to_string(),
+            // One command can leave more than one process behind, so the row says which.
+            title: match pid {
+                Some(pid) => format!("{} (pid {pid})", launched.title.trim()),
+                None => launched.title.clone(),
+            },
+            status: "running".to_string(),
+            since_ms: launched.at_ms,
+            child_session_id: None,
+            cancel,
+        });
+        if jobs.len() >= MAX_JOBS {
+            break;
+        }
+    }
     Ok(SessionPanel { jobs })
 }
 
@@ -575,7 +666,7 @@ pub fn pi_panel(session: &Path, root_pid: Option<u32>) -> Result<SessionPanel, S
 /// (with the app, say) never writes one: measured here, two rows stayed "running" for half an
 /// hour after their processes were gone. The status file is the truth: a terminal state, or a pid
 /// that is no longer there, means nothing is running.
-fn pi_run_over(run: &str) -> bool {
+fn pi_run_over(run: &str, live: &HashMap<u32, u32>) -> bool {
     let Some(dir) = super::pi::run_dir(run) else {
         return false;
     };
@@ -585,9 +676,12 @@ fn pi_run_over(run: &str) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
         return false;
     };
-    let state = value.get("state").and_then(serde_json::Value::as_str).unwrap_or("");
+    let state = value
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
     let pid_alive = match value.get("pid").and_then(serde_json::Value::as_u64) {
-        Some(pid) => super::procs::running(pid as u32),
+        Some(pid) => live.contains_key(&(pid as u32)),
         // Nothing to check the process against: the state alone decides.
         None => true,
     };
@@ -615,7 +709,6 @@ fn run_state_over(state: &str, pid_alive: bool) -> bool {
     !pid_alive
 }
 
-
 /// The id and agent name in `Async: <agent> [<id>]`, which is how pi answers a subagent call.
 fn async_subagent_run(text: &str) -> Option<(String, String)> {
     let rest = text.split("Async:").nth(1)?;
@@ -626,19 +719,33 @@ fn async_subagent_run(text: &str) -> Option<(String, String)> {
         return None;
     }
     let name = name.trim().to_string();
-    Some((id, if name.is_empty() { "subagent".to_string() } else { name }))
+    Some((
+        id,
+        if name.is_empty() {
+            "subagent".to_string()
+        } else {
+            name
+        },
+    ))
 }
 
 /// The runs a `subagent-notify` entry says are over.
 fn subagent_runs(value: &serde_json::Value) -> Vec<String> {
     let mut runs = Vec::new();
-    if let Some(items) = value.pointer("/details/runs").and_then(serde_json::Value::as_array) {
+    if let Some(items) = value
+        .pointer("/details/runs")
+        .and_then(serde_json::Value::as_array)
+    {
         for item in items {
             let dir = item
                 .get("asyncDir")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            if let Some(name) = dir.rsplit(['/', '\\']).next().filter(|name| !name.is_empty()) {
+            if let Some(name) = dir
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|name| !name.is_empty())
+            {
                 runs.push(name.to_string());
             }
         }
@@ -735,7 +842,9 @@ fn tool_result_text(item: &serde_json::Value) -> String {
 
 /// The task id in `Command running in background with ID: <id>.`, if this is that sentence.
 fn background_task_id(result: &str) -> Option<String> {
-    let rest = result.split("Command running in background with ID:").nth(1)?;
+    let rest = result
+        .split("Command running in background with ID:")
+        .nth(1)?;
     let id: String = rest
         .trim_start()
         .chars()
@@ -805,9 +914,8 @@ fn read_tail(path: &Path, limit: u64) -> Result<String, String> {
 pub async fn agent_panel(tool: String, session_id: String) -> Result<SessionPanel, String> {
     match tool.as_str() {
         "opencode" => {
-            let store = super::opencode::default_db_path().ok_or(
-                "cannot locate the home directory, so the opencode store is unknown",
-            )?;
+            let store = super::opencode::default_db_path()
+                .ok_or("cannot locate the home directory, so the opencode store is unknown")?;
             crate::modules::fs::blocking(move || opencode_panel(&store, &session_id)).await
         }
         "claude" => {
@@ -827,20 +935,22 @@ pub async fn agent_panel(tool: String, session_id: String) -> Result<SessionPane
             .await
         }
         // pi writes its asynchronous subagents into the session file, and its shells are ordinary
-        // commands the agent backgrounded itself, so the live ones are checked against pi's own
-        // process tree instead of being taken on trust.
+        // commands the agent backgrounded itself. A printed pid is shown only while its creation
+        // time falls inside the call/result window the session recorded for it, which is the same
+        // check the stop uses.
         "pi" => {
             let root = super::pi::default_root()
                 .ok_or("cannot locate the home directory, so the pi store is unknown")?;
-            let pid = super::pi_chat::child_pid(&session_id);
             crate::modules::fs::blocking(move || {
                 let Ok(session) = super::pi::session_path(&root, &session_id) else {
                     return Ok(SessionPanel::default());
                 };
-                pi_panel(&session, pid)
+                pi_panel(&session, &session_id)
             })
             .await
         }
+        // Codex exposes no per-job stop handle for thread tool calls; do not invent one.
+        "codex" => Ok(SessionPanel::default()),
         other => Err(format!("unsupported tool: {other}")),
     }
 }
@@ -886,8 +996,6 @@ mod tests {
         );
     ";
 
-
-
     #[test]
     fn reads_the_background_work_that_outlived_its_message() {
         // The transcript cannot show these: the tool call that started them already says
@@ -928,7 +1036,6 @@ mod tests {
         assert_eq!(panel, SessionPanel::default());
     }
 
-    
     /// One line of a claude transcript: a background Bash call and the answer that names its task.
     fn background_start(call: &str, task: &str, command: &str, at: &str) -> String {
         format!(
@@ -963,7 +1070,12 @@ mod tests {
         let path = dir.path().join("session.jsonl");
         std::fs::write(
             &path,
-            background_start("call_1", "abc123", "exec sleep 3600", "2026-12-08T16:58:00.000Z"),
+            background_start(
+                "call_1",
+                "abc123",
+                "exec sleep 3600",
+                "2026-12-08T16:58:00.000Z",
+            ),
         )
         .expect("fixture");
 
@@ -1093,8 +1205,18 @@ mod tests {
             &path,
             format!(
                 "{}{}",
-                agent_start("call_1", "a585231e03babb57f", "常驻3分钟代理甲", "2026-12-09T02:19:05.000Z"),
-                agent_start("call_2", "ade3fdd589491531e", "常驻3分钟代理乙", "2026-12-09T02:19:05.000Z"),
+                agent_start(
+                    "call_1",
+                    "a585231e03babb57f",
+                    "常驻3分钟代理甲",
+                    "2026-12-09T02:19:05.000Z"
+                ),
+                agent_start(
+                    "call_2",
+                    "ade3fdd589491531e",
+                    "常驻3分钟代理乙",
+                    "2026-12-09T02:19:05.000Z"
+                ),
             ),
         )
         .expect("fixture");
@@ -1169,15 +1291,29 @@ mod tests {
         let path = dir.path().join("session.jsonl");
         std::fs::write(
             &path,
-            agent_start("call_1", "a585231e03babb57f", "常驻3分钟代理甲", "2026-12-09T02:19:05.000Z"),
+            agent_start(
+                "call_1",
+                "a585231e03babb57f",
+                "常驻3分钟代理甲",
+                "2026-12-09T02:19:05.000Z",
+            ),
         )
         .expect("fixture");
         let launched = super::super::stats::iso_ms("2026-12-09T02:19:05.000Z").expect("iso");
 
         // Started before the task, with nothing having ended it: it is the pane's own work.
-        assert_eq!(claude_panel(&path, Some(launched - 1_000)).expect("panel").jobs.len(), 1);
+        assert_eq!(
+            claude_panel(&path, Some(launched - 1_000))
+                .expect("panel")
+                .jobs
+                .len(),
+            1
+        );
         // Started after it: that agent belonged to the process that is gone.
-        assert!(claude_panel(&path, Some(launched + 1_000)).expect("panel").jobs.is_empty());
+        assert!(claude_panel(&path, Some(launched + 1_000))
+            .expect("panel")
+            .jobs
+            .is_empty());
     }
 
     /// One line of a pi session: a `subagent` call and the answer that names its run.
@@ -1210,7 +1346,10 @@ mod tests {
         // Measured on this machine: two runners killed with the app left `state: running` behind,
         // and their rows stayed in the strip for half an hour after the pids were gone. The
         // session file never learns about it, because the notification is written by the runner.
-        assert!(run_state_over("running", false), "the process is what runs it");
+        assert!(
+            run_state_over("running", false),
+            "the process is what runs it"
+        );
         assert!(!run_state_over("running", true));
         assert!(run_state_over("complete", true));
         assert!(run_state_over("failed", false));
@@ -1224,10 +1363,13 @@ mod tests {
         // `subagent-notify` entry naming the run; nothing else in its store mentions either.
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("session.jsonl");
-        std::fs::write(&path, pi_agent_start("c1", "delegate", "2026-12-09T01:15:33.000Z"))
-            .expect("fixture");
+        std::fs::write(
+            &path,
+            pi_agent_start("c1", "delegate", "2026-12-09T01:15:33.000Z"),
+        )
+        .expect("fixture");
 
-        let panel = pi_panel(&path, None).expect("panel");
+        let panel = pi_panel(&path, "fixture").expect("panel");
         assert_eq!(panel.jobs.len(), 1);
         assert_eq!(panel.jobs[0].kind, "agent");
         assert_eq!(panel.jobs[0].title, "delegate");
@@ -1240,14 +1382,10 @@ mod tests {
         );
         text.push('\n');
         std::fs::write(&path, text).expect("write");
-        assert!(pi_panel(&path, None).expect("panel").jobs.is_empty());
+        assert!(pi_panel(&path, "fixture").expect("panel").jobs.is_empty());
     }
 
-    #[test]
-    fn a_pi_shell_is_only_a_job_while_its_process_runs_under_pi() {
-        // pi has no background mode: the agent backgrounds the command itself and the call
-        // returns, so the pid the command printed is the only handle - and it is checked against
-        // pi's own process tree before it is shown.
+    fn pi_shell_fixture(call_at: &str, result_at: &str, pid: u32) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("session.jsonl");
         std::fs::write(
@@ -1256,26 +1394,63 @@ mod tests {
                 "{}\n{}\n",
                 serde_json::json!({
                     "type": "message",
-                    "timestamp": "2026-12-09T02:18:17.000Z",
+                    "timestamp": call_at,
                     "message": { "role": "assistant", "content": [{
                         "type": "toolCall",
                         "id": "c1",
                         "name": "bash",
-                        "arguments": { "command": "start_timer_shell A &" },
+                        "arguments": { "command": "nohup start_timer_shell A &\necho \"shell PID=$!\"" },
                     }]},
                 }),
                 serde_json::json!({
                     "type": "message",
-                    "timestamp": "2026-12-09T02:18:21.000Z",
+                    "timestamp": result_at,
                     "message": { "role": "toolResult", "toolCallId": "c1", "content": [{
                         "type": "text",
-                        "text": "A: PID 15010 | FIFO /tmp/a-in\nB: PID 15015 | FIFO /tmp/b-in",
+                        "text": format!("A: PID {pid} | FIFO /tmp/a-in"),
                     }]},
                 }),
             ),
         )
         .expect("fixture");
+        (dir, path)
+    }
 
+    /// A harmless child of this test, killed when it goes out of scope.
+    #[cfg(windows)]
+    struct IdleChild(std::process::Child);
+
+    #[cfg(windows)]
+    impl IdleChild {
+        fn spawn() -> Self {
+            let mut command = std::process::Command::new("ping");
+            command
+                .args(["-n", "120", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            crate::modules::proc::hide_console(&mut command);
+            Self(command.spawn().expect("spawn idle child"))
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+
+        fn running(&mut self) -> bool {
+            self.0.try_wait().expect("try_wait").is_none()
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for IdleChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn the_shell_text_helpers_read_commands_and_pids_as_before() {
         assert_eq!(pids_in("A: PID 15010 | FIFO /tmp/a-in"), vec![15010]);
         // The word has to start: `rapid` and `torpid` are not processes.
         assert!(pids_in("a rapid 12 rise").is_empty());
@@ -1292,7 +1467,199 @@ mod tests {
         // A redirect that ends the line is not a background operator either.
         assert!(!backgrounds("cargo test > log 2>&"));
         assert!(!backgrounds("echo done 2>&1"));
-        // No pi process is running for this fixture, so nothing can be shown as alive.
-        assert!(pi_panel(&path, None).expect("panel").jobs.is_empty());
+    }
+
+    #[test]
+    fn a_pi_launch_without_a_usable_window_produces_no_row() {
+        let launched = vec![
+            (
+                "pid:42".to_string(),
+                Launched {
+                    kind: "shell",
+                    title: "nohup sleep 300 &".to_string(),
+                    called_ms: 1_000,
+                    at_ms: 2_000,
+                },
+            ),
+            (
+                "pid:43".to_string(),
+                Launched {
+                    kind: "shell",
+                    title: "nohup sleep 300 &".to_string(),
+                    called_ms: 0,
+                    at_ms: 0,
+                },
+            ),
+        ];
+        let mut finished = HashSet::new();
+        let windows = pi_launch_windows(&launched, &finished);
+        assert_eq!(windows.get(&42).map(Vec::len), Some(1));
+        assert!(!windows.contains_key(&43));
+        finished.insert("pid:42".to_string());
+        assert!(pi_launch_windows(&launched, &finished).is_empty());
+    }
+
+    #[test]
+    fn wave_a_pi_shell_row_and_stop_require_the_same_window_and_membership() {
+        use super::super::procs::{shell_access, ShellAccess};
+        let pid = 15015;
+        let (_dir, path) =
+            pi_shell_fixture("2000-01-01T00:00:00.000Z", "2030-01-01T00:00:00.000Z", pid);
+        for member in [true, false] {
+            let access = |pid, windows: &[_]| {
+                shell_access(pid, windows, &member, |_| Some(1_700_000_000_000), |h| *h)
+            };
+            let panel = pi_rows(&path, &HashMap::from([(pid, 0)]), access).unwrap();
+            assert_eq!(panel.jobs.len(), 1);
+            assert_eq!(panel.jobs[0].kind, "shell");
+            assert_eq!(panel.jobs[0].id, pid.to_string());
+            assert_eq!(panel.jobs[0].cancel.as_deref(), member.then_some("pid"));
+            let windows = pi_stop_windows(&path, pid).unwrap();
+            assert_eq!(access(pid, &windows) == ShellAccess::Stop, member);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pi_shell_created_after_the_recorded_window_is_not_shown_or_stopped() {
+        // The same printed pid, in a window that closed before it started. The row is a memory
+        // rather than a control, and the stop refuses instead of taking an unrelated process.
+        let mut child = IdleChild::spawn();
+        let pid = child.pid();
+        let (_dir, path) =
+            pi_shell_fixture("2000-01-01T00:00:00.000Z", "2001-01-01T00:00:00.000Z", pid);
+
+        assert!(pi_panel(&path, "fixture").expect("panel").jobs.is_empty());
+        let windows = pi_stop_windows(&path, pid).expect("the launch is recorded");
+        assert!(super::super::procs::kill_own_tree(pid, &windows, None).is_err());
+        assert!(child.running(), "a refused stop leaves the process alone");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pi_shell_created_before_a_future_launch_window_is_not_shown_or_stopped() {
+        // The mirror of the case above: the process already existed when the recorded call began,
+        // so the lower bound refuses it. This is the bound the review found covered only by the
+        // pure window test.
+        let mut child = IdleChild::spawn();
+        let pid = child.pid();
+        let (_dir, path) =
+            pi_shell_fixture("2030-01-01T00:00:00.000Z", "2031-01-01T00:00:00.000Z", pid);
+
+        assert!(pi_panel(&path, "fixture").expect("panel").jobs.is_empty());
+        let windows = pi_stop_windows(&path, pid).expect("the launch is recorded");
+        assert!(super::super::procs::kill_own_tree(pid, &windows, None).is_err());
+        assert!(child.running(), "a refused stop leaves the process alone");
+    }
+
+    fn pi_shell_lines(call: &str, pid: u32, call_at: &str, result_at: &str) -> String {
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "message",
+                "timestamp": call_at,
+                "message": { "role": "assistant", "content": [{
+                    "type": "toolCall",
+                    "id": call,
+                    "name": "bash",
+                    "arguments": { "command": "nohup start_timer_shell &" },
+                }]},
+            }),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": result_at,
+                "message": { "role": "toolResult", "toolCallId": call, "content": [{
+                    "type": "text",
+                    "text": format!("shell PID {pid}"),
+                }]},
+            }),
+        )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_creation_check_budget_does_not_hide_subagent_rows() {
+        let children: Vec<IdleChild> = (0..=MAX_JOBS).map(|_| IdleChild::spawn()).collect();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("session.jsonl");
+        let mut text = pi_agent_start("c0", "delegate", "2025-12-09T01:15:33.000Z");
+        for (index, child) in children.iter().enumerate() {
+            text.push_str(&pi_shell_lines(
+                &format!("s{index}"),
+                child.pid(),
+                "2000-01-01T00:00:00.000Z",
+                "2001-01-01T00:00:00.000Z",
+            ));
+        }
+        std::fs::write(&path, text).expect("fixture");
+
+        let panel = pi_panel(&path, "fixture").expect("panel");
+        // Every shell fails the window on a creation check, so the check budget runs out before
+        // the older subagent row is reached. The budget must skip the excess shells, not stop.
+        assert_eq!(panel.jobs.len(), 1);
+        assert_eq!(panel.jobs[0].kind, "agent");
+        assert_eq!(panel.jobs[0].title, "delegate");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_app_process_named_by_a_transcript_is_never_a_stoppable_row() {
+        // A tool result can name any number, and this is the one process a stop must never take
+        // down. It is live and inside the window, so the self refusal is what has to hold.
+        let mine = std::process::id();
+        let (_dir, path) =
+            pi_shell_fixture("2000-01-01T00:00:00.000Z", "2030-01-01T00:00:00.000Z", mine);
+        assert!(pi_panel(&path, "fixture").expect("panel").jobs.is_empty());
+        let windows = pi_stop_windows(&path, mine).expect("the launch is recorded");
+        assert!(super::super::procs::kill_own_tree(mine, &windows, None).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pi_shell_without_recorded_timestamps_is_not_stoppable() {
+        let child = IdleChild::spawn();
+        let pid = child.pid();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "message",
+                    "message": { "role": "assistant", "content": [{
+                        "type": "toolCall",
+                        "id": "c1",
+                        "name": "bash",
+                        "arguments": { "command": "nohup start_timer_shell A &" },
+                    }]},
+                }),
+                serde_json::json!({
+                    "type": "message",
+                    "message": { "role": "toolResult", "toolCallId": "c1", "content": [{
+                        "type": "text",
+                        "text": format!("A: PID {pid}"),
+                    }]},
+                }),
+            ),
+        )
+        .expect("fixture");
+        assert!(pi_panel(&path, "fixture").expect("panel").jobs.is_empty());
+        assert!(pi_stop_windows(&path, pid).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pid_this_session_never_printed_has_no_stop_window() {
+        // Cross-session evidence is not evidence: the requested session's own file has to name
+        // the pid, or the stop is refused without touching anything.
+        let child = IdleChild::spawn();
+        let pid = child.pid();
+        let (_dir, path) = pi_shell_fixture(
+            "2000-01-01T00:00:00.000Z",
+            "2030-01-01T00:00:00.000Z",
+            15015,
+        );
+        assert!(pi_stop_windows(&path, pid).is_err());
     }
 }

@@ -136,7 +136,9 @@ pub(crate) fn list_at(db: &Path, home: Option<&Path>) -> Result<AgentSessionsPay
     for row in rows {
         match row {
             Ok((id, title, cwd, updated_at, tokens_used, spawn_parent, attached_parent)) => {
-                let cwd = cwd.map(|value| strip_windows_prefix(&value)).unwrap_or_default();
+                let cwd = cwd
+                    .map(|value| strip_windows_prefix(&value))
+                    .unwrap_or_default();
                 let title = title
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty())
@@ -190,7 +192,7 @@ fn turns_of(history: &Connection, id: &str) -> (Option<u32>, Option<i64>) {
 /// Measured on a real row: `cwd` was `\\?\F:\VibeCoding_workspace\Verta-zcode`. The terminal and the
 /// project list want `F:\VibeCoding_workspace\Verta-zcode`, and an unexploded prefix shows up in the
 /// UI as a path that does not exist.
-fn strip_windows_prefix(path: &str) -> String {
+pub(crate) fn strip_windows_prefix(path: &str) -> String {
     path.strip_prefix(r"\\?\")
         .or_else(|| path.strip_prefix(r"\\.\"))
         .unwrap_or(path)
@@ -208,13 +210,14 @@ fn directory_name(directory: &str, fallback: &str) -> String {
 }
 
 /// Read-only and with a busy timeout, because codex writes this database while it runs.
-fn open_read_only(path: &Path) -> Result<Connection, String> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| {
-        format!(
-            "无法只读打开 codex 数据库 {}：{e}。若 codex 正在写入，请稍后重试。",
-            path.display()
-        )
-    })?;
+pub(crate) fn open_read_only(path: &Path) -> Result<Connection, String> {
+    let conn =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| {
+            format!(
+                "无法只读打开 codex 数据库 {}：{e}。若 codex 正在写入，请稍后重试。",
+                path.display()
+            )
+        })?;
     conn.busy_timeout(BUSY_TIMEOUT)
         .map_err(|e| format!("设置 codex 数据库超时失败：{e}"))?;
     Ok(conn)
@@ -461,12 +464,13 @@ mod tests {
         )
         .expect("insert");
         let hconn = Connection::open(&history).expect("open");
-        hconn.execute(
-            "INSERT INTO thread_turns (thread_id, turn_id, started_at, completed_at)
+        hconn
+            .execute(
+                "INSERT INTO thread_turns (thread_id, turn_id, started_at, completed_at)
              VALUES ('thread-a', 't1', 1796997618, 1796997620)",
-            [],
-        )
-        .expect("insert turn");
+                [],
+            )
+            .expect("insert turn");
 
         let payload = list_at(&db, Some(home.path())).expect("list");
         assert_eq!(payload.sessions.len(), 1, "{:?}", payload.warnings);
@@ -501,10 +505,12 @@ mod tests {
             .expect("list")
             .sessions
             .is_empty());
-        assert!(list_at(&home.path().join("state_9.sqlite"), Some(home.path()))
-            .expect("missing store")
-            .sessions
-            .is_empty());
+        assert!(
+            list_at(&home.path().join("state_9.sqlite"), Some(home.path()))
+                .expect("missing store")
+                .sessions
+                .is_empty()
+        );
         drop(home);
     }
 
@@ -542,7 +548,10 @@ mod tests {
             std::fs::write(home.path().join(name), b"").expect("write");
         }
         let found = newest_store(home.path(), "state_").expect("a store");
-        assert_eq!(found.file_name().and_then(|n| n.to_str()), Some("state_5.sqlite"));
+        assert_eq!(
+            found.file_name().and_then(|n| n.to_str()),
+            Some("state_5.sqlite")
+        );
         drop(home);
     }
 
@@ -588,11 +597,7 @@ mod tests {
     #[test]
     fn a_store_that_is_not_there_has_no_events_and_nothing_to_report() {
         let home = temp_home();
-        let report = usage_events_at(
-            &home.path().join("nope"),
-            None,
-            &mut Default::default(),
-        );
+        let report = usage_events_at(&home.path().join("nope"), None, &mut Default::default());
         assert!(report.events.is_empty());
         assert!(report.failures.is_empty());
         drop(home);

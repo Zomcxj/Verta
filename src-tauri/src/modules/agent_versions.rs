@@ -32,10 +32,10 @@
 //! The registry reads are the slow part and are done in parallel, because `npm view` takes about a
 //! second each and there can be eight of them; the git packages run beside them.
 
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-use serde::Serialize;
 
 use crate::modules::proc::capture::{self, Limits};
 
@@ -452,7 +452,10 @@ fn opencode_plugins_upgrade(
 ///
 /// The installed side is named first: a machine where the tool itself is missing is the more
 /// useful thing to say, whatever the source then answered.
-fn answer_error(current: &Result<String, String>, latest: &Result<String, String>) -> Option<String> {
+fn answer_error(
+    current: &Result<String, String>,
+    latest: &Result<String, String>,
+) -> Option<String> {
     match (current, latest) {
         (Err(current_error), _) => Some(current_error.clone()),
         (_, Err(latest_error)) => Some(latest_error.clone()),
@@ -560,13 +563,14 @@ impl Http {
             // Only a read that was never sent is worth a second try: the host answering badly would
             // answer badly again, and the retry would only be another request.
             Err(Unread::Answered(message)) => Err(Unread::Answered(message)),
-            Err(Unread::Transport(proxied)) => match fetch_json(&self.direct, url, label, accept).await
-            {
-                Ok(json) => Ok(json),
-                // The proxy's failure is the one reported: it is the path this machine is configured
-                // for, and its message says more about what is wrong than the fallback's would.
-                Err(_) => Err(Unread::Transport(proxied)),
-            },
+            Err(Unread::Transport(proxied)) => {
+                match fetch_json(&self.direct, url, label, accept).await {
+                    Ok(json) => Ok(json),
+                    // The proxy's failure is the one reported: it is the path this machine is configured
+                    // for, and its message says more about what is wrong than the fallback's would.
+                    Err(_) => Err(Unread::Transport(proxied)),
+                }
+            }
         }
     }
 
@@ -575,7 +579,10 @@ impl Http {
         // Scoped packages keep their `@` and their slash in the path; the registry accepts the
         // unescaped form, which is what `npm view` sends.
         let url = format!("{}/{package}/latest", self.base);
-        let json = self.get(&url, package, "application/json").await.map_err(Unread::message)?;
+        let json = self
+            .get(&url, package, "application/json")
+            .await
+            .map_err(Unread::message)?;
         json.get("version")
             .and_then(|value| value.as_str())
             .map(str::to_string)
@@ -662,8 +669,9 @@ fn tag_order(tag: &str) -> Vec<u64> {
 /// found the update was there. An upgrade with no check behind it knows no tag and names the
 /// plugin's own spec, which is where it would have stayed anyway.
 fn newest_tags() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
-    static NEWEST: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
-        std::sync::OnceLock::new();
+    static NEWEST: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, String>>,
+    > = std::sync::OnceLock::new();
     NEWEST.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -1295,10 +1303,7 @@ fn opencode_plugin_row(
 }
 
 /// The newest version a plugin's own source publishes.
-async fn opencode_plugin_remote(
-    http: &Http,
-    plugin: &OpencodePlugin,
-) -> Result<String, String> {
+async fn opencode_plugin_remote(http: &Http, plugin: &OpencodePlugin) -> Result<String, String> {
     match plugin_upstream(&plugin.spec) {
         PluginUpstream::Registry => http.published_version(&plugin.name).await,
         PluginUpstream::Github { repo, .. } => {
@@ -1334,7 +1339,11 @@ pub async fn check() -> AgentVersions {
                 }
             }
             for plugin in &plugins {
-                components.push(opencode_plugin_row(plugin, failed(), plugin_upgrade.clone()));
+                components.push(opencode_plugin_row(
+                    plugin,
+                    failed(),
+                    plugin_upgrade.clone(),
+                ));
             }
             return AgentVersions { components };
         }
@@ -1471,7 +1480,14 @@ pub fn upgrade_many(ids: &[String]) -> Vec<ComponentUpgrade> {
             Ok(said) => (true, said),
             Err(said) => (false, said),
         };
-        results.insert(id.clone(), ComponentUpgrade { id: id.clone(), ok, message });
+        results.insert(
+            id.clone(),
+            ComponentUpgrade {
+                id: id.clone(),
+                ok,
+                message,
+            },
+        );
     }
 
     ids.iter()
@@ -1550,10 +1566,7 @@ fn upgrade_label(upgrade: &AgentUpgrade) -> String {
     format!("{} {}", upgrade.program, upgrade.args.join(" "))
 }
 
-fn run_upgrade_with(
-    upgrade: &AgentUpgrade,
-    timeout: Duration,
-) -> Result<String, String> {
+fn run_upgrade_with(upgrade: &AgentUpgrade, timeout: Duration) -> Result<String, String> {
     let args: Vec<&str> = upgrade.args.iter().map(String::as_str).collect();
     let label = upgrade_label(upgrade);
     log::info!("agent upgrade: {label}");
@@ -1580,16 +1593,16 @@ fn run_upgrade_with(
     if captured.timed_out {
         // Named, so the next report of this is diagnosable: which command, how long, and that it was
         // the clock rather than a refusal.
-        log::warn!(
-            "agent upgrade timed out after {:?}: {label}",
-            timeout
-        );
+        log::warn!("agent upgrade timed out after {:?}: {label}", timeout);
         return Err(format!("升级命令超时（{label}）"));
     }
     if captured.exit_code != Some(0) {
         let detail = if stderr.is_empty() { stdout } else { stderr };
         let said = if detail.is_empty() {
-            format!("升级命令以 {} 退出（{label}）", captured.exit_code.unwrap_or(-1))
+            format!(
+                "升级命令以 {} 退出（{label}）",
+                captured.exit_code.unwrap_or(-1)
+            )
         } else {
             detail
         };
@@ -1623,7 +1636,9 @@ pub async fn agent_versions_upgrade(id: String) -> Result<String, String> {
 /// a single npm project, so they are one install, while `pi` and opencode's own updater are separate
 /// programs that still run one after another.
 #[tauri::command]
-pub async fn agent_versions_upgrade_many(ids: Vec<String>) -> Result<Vec<ComponentUpgrade>, String> {
+pub async fn agent_versions_upgrade_many(
+    ids: Vec<String>,
+) -> Result<Vec<ComponentUpgrade>, String> {
     crate::modules::fs::blocking(move || Ok(upgrade_many(&ids))).await
 }
 
@@ -1655,9 +1670,8 @@ mod tests {
     fn a_registry_url_has_no_double_slash() {
         // A trailing slash in `.npmrc` would produce `<base>//<package>/latest`, which some mirrors
         // 404. The trim is what keeps the joined URL well formed.
-        let join = |base: &str, package: &str| {
-            format!("{}/{package}/latest", base.trim_end_matches('/'))
-        };
+        let join =
+            |base: &str, package: &str| format!("{}/{package}/latest", base.trim_end_matches('/'));
         assert_eq!(
             join("https://registry.npmmirror.com/", "pi-lens"),
             "https://registry.npmmirror.com/pi-lens/latest"
@@ -1792,7 +1806,10 @@ mod tests {
     fn a_tools_colour_escapes_are_gone_before_a_version_is_read() {
         // `opencode --version` colours its answer even through a pipe, which was measured here as
         // `ESC[2mvESC[0mESC[1m2.2.5ESC[0m`; the row would otherwise show the escapes as its version.
-        assert_eq!(strip_ansi("\u{1b}[2mv\u{1b}[0m\u{1b}[1m2.2.5\u{1b}[0m"), "v2.2.5");
+        assert_eq!(
+            strip_ansi("\u{1b}[2mv\u{1b}[0m\u{1b}[1m2.2.5\u{1b}[0m"),
+            "v2.2.5"
+        );
         assert_eq!(strip_ansi("2.2.5"), "2.2.5");
         assert_eq!(strip_ansi(""), "");
         // An escape with nothing after it, or one that is not a control sequence, must not eat text.
@@ -1973,7 +1990,12 @@ mod tests {
         // every plugin used to get - an install must not fail over the pin.
         let none_installed = std::collections::HashMap::new();
         assert_eq!(
-            opencode_install_specs(&plugins, &none_installed, Some(&set(&["@a/asked"])), &no_tags()),
+            opencode_install_specs(
+                &plugins,
+                &none_installed,
+                Some(&set(&["@a/asked"])),
+                &no_tags()
+            ),
             vec!["@a/asked@latest", "@b/other@latest"]
         );
     }
@@ -2004,12 +2026,7 @@ mod tests {
             ("@a/other".to_string(), "1.4.0".to_string()),
         ]);
         assert_eq!(
-            opencode_install_specs(
-                &plugins,
-                &installed,
-                Some(&set(&["@a/other"])),
-                &no_tags(),
-            ),
+            opencode_install_specs(&plugins, &installed, Some(&set(&["@a/other"])), &no_tags(),),
             vec!["superpowers@github:obra/superpowers", "@a/other@latest"]
         );
     }
@@ -2032,12 +2049,7 @@ mod tests {
             "v7.0.2".to_string(),
         )]);
         assert_eq!(
-            opencode_install_specs(
-                &plugins,
-                &installed,
-                Some(&set(&["superpowers"])),
-                &tags,
-            ),
+            opencode_install_specs(&plugins, &installed, Some(&set(&["superpowers"])), &tags,),
             vec![
                 "superpowers@github:obra/superpowers#v7.0.2",
                 "@a/other@1.4.0"
@@ -2045,12 +2057,7 @@ mod tests {
         );
         // Asked about the other row, the pinned one is left at the pin it has.
         assert_eq!(
-            opencode_install_specs(
-                &plugins,
-                &installed,
-                Some(&set(&["@a/other"])),
-                &tags,
-            ),
+            opencode_install_specs(&plugins, &installed, Some(&set(&["@a/other"])), &tags,),
             vec![
                 "superpowers@github:obra/superpowers#v7.0.0",
                 "@a/other@latest"
@@ -2068,7 +2075,10 @@ mod tests {
         assert!(http_failure("obra/superpowers", 429).contains("配额"));
         // Any other refusal is reported as what it is, with the source still named.
         let other = http_failure("some-package", 500);
-        assert!(other.contains("some-package") && other.contains("500"), "{other}");
+        assert!(
+            other.contains("some-package") && other.contains("500"),
+            "{other}"
+        );
         assert!(!other.contains("配额"), "{other}");
     }
 
@@ -2139,15 +2149,28 @@ https-proxy=http://127.0.0.1:7890
         );
         // A later line overrides an earlier one, and a switched-off value is not a proxy.
         assert_eq!(
-            proxy_from_npmrc("proxy=http://a:1
+            proxy_from_npmrc(
+                "proxy=http://a:1
 proxy=http://b:2
-").as_deref(),
+"
+            )
+            .as_deref(),
             Some("http://b:2")
         );
-        assert_eq!(proxy_from_npmrc("proxy=false
-"), None);
-        assert_eq!(proxy_from_npmrc("registry=https://example.test
-"), None);
+        assert_eq!(
+            proxy_from_npmrc(
+                "proxy=false
+"
+            ),
+            None
+        );
+        assert_eq!(
+            proxy_from_npmrc(
+                "registry=https://example.test
+"
+            ),
+            None
+        );
     }
 
     #[test]

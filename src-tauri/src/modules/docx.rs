@@ -315,7 +315,12 @@ fn parts(bytes: &[u8]) -> Result<Package, String> {
         let mut entry = archive
             .by_index(index)
             .map_err(|error| format!("读取 .docx 内条目失败：{error}"))?;
-        let name = entry.name().rsplit(['/', '\\']).next().unwrap_or("").to_string();
+        let name = entry
+            .name()
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_string();
         let path = entry.name().replace('\\', "/");
         let in_media = path.contains("/media/");
         let wanted = if name.eq_ignore_ascii_case("document.xml") {
@@ -384,8 +389,8 @@ fn parts(bytes: &[u8]) -> Result<Package, String> {
             numbering = Some(text);
         }
     }
-    let document = document
-        .ok_or_else(|| "这个 .docx 里没有 word/document.xml，无法读取内容".to_string())?;
+    let document =
+        document.ok_or_else(|| "这个 .docx 里没有 word/document.xml，无法读取内容".to_string())?;
     // The relationship table names which picture each `r:embed` points at.
     let images = match (rels.as_deref(), media.is_empty()) {
         (Some(rels), false) => image_relationships(rels, &media),
@@ -903,14 +908,18 @@ fn vml_size(style: &str) -> (Option<f32>, Option<f32>) {
     let mut width = None;
     let mut height = None;
     for part in style.split(';') {
-        let Some((name, value)) = part.split_once(':') else { continue };
+        let Some((name, value)) = part.split_once(':') else {
+            continue;
+        };
         let value = value.trim();
         let (number, unit) = value.split_at(
             value
                 .find(|character: char| !character.is_ascii_digit() && character != '.')
                 .unwrap_or(value.len()),
         );
-        let Ok(number) = number.parse::<f32>() else { continue };
+        let Ok(number) = number.parse::<f32>() else {
+            continue;
+        };
         let px = match unit.trim() {
             "pt" => number * 4.0 / 3.0,
             "in" => number * 96.0,
@@ -949,7 +958,8 @@ fn read_notes(xml: &str, kind: &[u8]) -> std::collections::HashMap<String, NoteT
             Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
                 let name = element.name();
                 if is_w(name, kind) {
-                    let reserved = attribute(&element, b"type").is_some_and(|kind| kind != "normal");
+                    let reserved =
+                        attribute(&element, b"type").is_some_and(|kind| kind != "normal");
                     note = attribute(&element, b"id")
                         .filter(|_| !reserved)
                         .map(|id| (id, attribute(&element, b"author"), Vec::new()));
@@ -1248,7 +1258,6 @@ fn run_is_otherwise_empty(
     }
     rest.trim().is_empty()
 }
-
 
 /// The byte range of each paragraph's fallback copy, by the ordinal of the copy that is read.
 ///
@@ -1593,11 +1602,7 @@ fn carried_edits(
             if out.get(at..stop) != Some(&xml[*from..*to]) {
                 continue;
             }
-            writes.push((
-                at,
-                stop,
-                rewrite_paragraph(&xml[*from..*to], &edit.text)?,
-            ));
+            writes.push((at, stop, rewrite_paragraph(&xml[*from..*to], &edit.text)?));
         }
     }
     writes.sort_by_key(|write| std::cmp::Reverse(write.0));
@@ -1622,8 +1627,8 @@ static DOCX_HISTORY: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Vec<String>>>,
 > = std::sync::OnceLock::new();
 
-fn docx_history() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Vec<String>>>
-{
+fn docx_history(
+) -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Vec<String>>> {
     DOCX_HISTORY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -1932,13 +1937,10 @@ struct Paragraph {
 impl Paragraph {
     fn close_run(&mut self) {
         let text = std::mem::take(&mut self.text);
-        let image = self.image_rid.take().map(|rid| {
-            (
-                rid,
-                self.image_width.take(),
-                self.image_height.take(),
-            )
-        });
+        let image = self
+            .image_rid
+            .take()
+            .map(|rid| (rid, self.image_width.take(), self.image_height.take()));
         let image_at = self.image_at.take();
         if !text.is_empty() || image.is_some() {
             self.runs.push(PendingRun {
@@ -1979,7 +1981,9 @@ impl Paragraph {
             let rest = style
                 .strip_prefix("Heading")
                 .or_else(|| style.strip_prefix("heading"))?;
-            rest.parse::<u8>().ok().filter(|level| (1..=6).contains(level))
+            rest.parse::<u8>()
+                .ok()
+                .filter(|level| (1..=6).contains(level))
         });
         from_style.or(self.outline.map(|level| level.saturating_add(1)))
     }
@@ -2129,7 +2133,8 @@ fn parse_styles(xml: &str) -> Styles {
                         current = Some((style_type == "paragraph", id, StyleDef::default()));
                     }
                 } else if is_w(name, b"basedOn") {
-                    if let (Some((_, _, definition)), Some(value)) = (current.as_mut(), val(&element))
+                    if let (Some((_, _, definition)), Some(value)) =
+                        (current.as_mut(), val(&element))
                     {
                         definition.based_on = Some(value);
                     }
@@ -2221,13 +2226,12 @@ fn read_box(props: &mut ParaProps, name: QName<'_>, element: &BytesStart<'_>) {
         props.align = val(element);
     } else if is_w(name, b"ind") {
         props.left = attribute(element, b"left").and_then(|value| value.parse().ok());
-        props.first_line = match attribute(element, b"hanging")
-            .and_then(|value| value.parse::<i32>().ok())
-        {
-            // A hanging indent is a first line that starts outdented.
-            Some(hanging) => Some(-hanging),
-            None => attribute(element, b"firstLine").and_then(|value| value.parse().ok()),
-        };
+        props.first_line =
+            match attribute(element, b"hanging").and_then(|value| value.parse::<i32>().ok()) {
+                // A hanging indent is a first line that starts outdented.
+                Some(hanging) => Some(-hanging),
+                None => attribute(element, b"firstLine").and_then(|value| value.parse().ok()),
+            };
     } else if is_w(name, b"spacing") {
         props.before = attribute(element, b"before").and_then(|value| value.parse().ok());
         props.after = attribute(element, b"after").and_then(|value| value.parse().ok());
@@ -2293,7 +2297,8 @@ fn theme_fonts(xml: &str) -> (Option<String>, Option<String>) {
 /// anything else Word writes (`decimal`, `lowerLetter`, `roman`, …) is numbered.
 fn ordered_number_ids(numbering_xml: &str) -> std::collections::HashSet<String> {
     let mut formats: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut abstract_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut abstract_of: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     let mut current_abstract: Option<String> = None;
     let mut pending_num: Option<String> = None;
     let mut ordered = std::collections::HashSet::new();
@@ -2307,7 +2312,8 @@ fn ordered_number_ids(numbering_xml: &str) -> std::collections::HashSet<String> 
                 } else if is_w(name, b"lvl") {
                     // levels are listed in order, so the first format seen is level 0's
                 } else if is_w(name, b"numFmt") {
-                    if let (Some(abstract_id), Some(format)) = (current_abstract.clone(), val(&element))
+                    if let (Some(abstract_id), Some(format)) =
+                        (current_abstract.clone(), val(&element))
                     {
                         formats.entry(abstract_id).or_insert(format);
                     }
@@ -2362,12 +2368,7 @@ fn toggled(element: &BytesStart<'_>) -> bool {
  * `<w:b/>`. Reading them only from a start tag left every heading a plain paragraph and every list
  * flat and unnumbered.
  */
-fn read_property(
-    current: &mut Paragraph,
-    name: QName<'_>,
-    element: &BytesStart<'_>,
-    at: usize,
-) {
+fn read_property(current: &mut Paragraph, name: QName<'_>, element: &BytesStart<'_>, at: usize) {
     if is_w(name, b"pStyle") {
         current.style = val(element);
     } else if is_w(name, b"outlineLvl") {
@@ -2805,7 +2806,8 @@ fn parse_document(
                                 // The picture is named inside its own drawing, so the count of
                                 // drawings that start before it includes itself.
                                 image_index: pending.image_at.map(|at| {
-                                    (drawings.iter().take_while(|start| **start < at).count() as u32)
+                                    (drawings.iter().take_while(|start| **start < at).count()
+                                        as u32)
                                         .saturating_sub(1)
                                 }),
                             }
@@ -2839,12 +2841,11 @@ fn parse_document(
                             runs,
                             align: placed.align,
                             size: inherited_run.size,
-                            indent: (placed.left.is_some() || placed.first_line.is_some()).then_some(
-                                Indent {
+                            indent: (placed.left.is_some() || placed.first_line.is_some())
+                                .then_some(Indent {
                                     left: placed.left,
                                     first_line: placed.first_line,
-                                },
-                            ),
+                                }),
                             shade,
                             spacing: (placed.before.is_some()
                                 || placed.after.is_some()
@@ -2906,7 +2907,8 @@ fn read_page(document_xml: &str) -> Option<Page> {
                     page.height = attribute(&element, b"h").and_then(|value| value.parse().ok());
                     seen = true;
                 } else if is_w(name, b"pgMar") {
-                    page.margin_top = attribute(&element, b"top").and_then(|value| value.parse().ok());
+                    page.margin_top =
+                        attribute(&element, b"top").and_then(|value| value.parse().ok());
                     page.margin_right =
                         attribute(&element, b"right").and_then(|value| value.parse().ok());
                     page.margin_bottom =
@@ -2968,7 +2970,9 @@ mod tests {
         blocks
             .iter()
             .filter_map(|block| match block {
-                Block::Paragraph { runs, .. } => Some(runs.iter().map(|run| run.text.as_str()).collect()),
+                Block::Paragraph { runs, .. } => {
+                    Some(runs.iter().map(|run| run.text.as_str()).collect())
+                }
                 _ => None,
             })
             .collect()
@@ -3027,7 +3031,11 @@ mod tests {
                 index: last,
                 text: "changed".into(),
             }],
-            &[], &[], &[], &[])
+            &[],
+            &[],
+            &[],
+            &[],
+        )
         .expect("the last paragraph is editable");
         assert!(written.contains("<w:t>changed</w:t>"), "{written}");
         assert!(!written.contains("<w:t>two</w:t>"), "{written}");
@@ -3060,7 +3068,11 @@ mod tests {
                 index: boxed,
                 text: "boxed again".into(),
             }],
-            &[], &[], &[], &[])
+            &[],
+            &[],
+            &[],
+            &[],
+        )
         .expect("a box's text is editable");
         assert_eq!(
             text_nodes(&written),
@@ -3087,7 +3099,11 @@ mod tests {
                 index: first,
                 text: "before again".into(),
             }],
-            &[], &[], &[], &[])
+            &[],
+            &[],
+            &[],
+            &[],
+        )
         .expect("the first paragraph is editable");
         assert_eq!(
             text_nodes(&written),
@@ -3110,7 +3126,10 @@ mod tests {
     }
 
     fn paragraphs(blocks: &[Block]) -> Vec<&Block> {
-        blocks.iter().filter(|b| matches!(b, Block::Paragraph { .. })).collect()
+        blocks
+            .iter()
+            .filter(|b| matches!(b, Block::Paragraph { .. }))
+            .collect()
     }
 
     #[test]
@@ -3127,9 +3146,21 @@ mod tests {
                 heading: None,
                 list: None,
                 runs: vec![
-                    Run { text: "bold".into(), bold: true, ..Default::default() },
-                    Run { text: " then ".into(), ..Default::default() },
-                    Run { text: "both".into(), italic: true, underline: true, ..Default::default() },
+                    Run {
+                        text: "bold".into(),
+                        bold: true,
+                        ..Default::default()
+                    },
+                    Run {
+                        text: " then ".into(),
+                        ..Default::default()
+                    },
+                    Run {
+                        text: "both".into(),
+                        italic: true,
+                        underline: true,
+                        ..Default::default()
+                    },
                 ],
                 align: None,
                 size: None,
@@ -3210,8 +3241,22 @@ mod tests {
         let xml = document(
             r#"<w:p><w:pPr><w:pStyle w:val="Tight"/><w:jc w:val="center"/></w:pPr><w:r><w:t>centred</w:t></w:r></w:p>"#,
         );
-        let (blocks, _, _, _) = parse_document(&xml, None, &styles_part(), &Default::default(), &Default::default()).unwrap();
-        let Block::Paragraph { align, indent, spacing, runs, .. } = paragraph_of(&blocks) else {
+        let (blocks, _, _, _) = parse_document(
+            &xml,
+            None,
+            &styles_part(),
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        let Block::Paragraph {
+            align,
+            indent,
+            spacing,
+            runs,
+            ..
+        } = paragraph_of(&blocks)
+        else {
             unreachable!()
         };
         // Its own `w:jc` wins; the indent and the spacing come from the style, and the style's
@@ -3230,7 +3275,14 @@ mod tests {
         let xml = document(
             r#"<w:p><w:pPr><w:pStyle w:val="Tight"/></w:pPr><w:r><w:rPr><w:sz w:val="18"/><w:b w:val="0"/></w:rPr><w:t>small</w:t></w:r></w:p>"#,
         );
-        let (blocks, _, _, _) = parse_document(&xml, None, &styles_part(), &Default::default(), &Default::default()).unwrap();
+        let (blocks, _, _, _) = parse_document(
+            &xml,
+            None,
+            &styles_part(),
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
         let Block::Paragraph { runs, .. } = paragraph_of(&blocks) else {
             unreachable!()
         };
@@ -3244,13 +3296,27 @@ mod tests {
         let xml = document(
             r#"<w:p><w:r><w:t>a</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1417" w:right="1701" w:bottom="1134" w:left="1701"/></w:sectPr>"#,
         );
-        let (_, _, page, _) = parse_document(&xml, None, &Styles::default(), &Default::default(), &Default::default()).unwrap();
+        let (_, _, page, _) = parse_document(
+            &xml,
+            None,
+            &Styles::default(),
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
         let page = page.expect("A4 in twips");
         assert_eq!(page.width, Some(11906));
         assert_eq!(page.height, Some(16838));
         assert_eq!(page.margin_left, Some(1701));
         // A document that names no section is drawn on the pane's own paper, not a wrong one.
-        let (_, _, none, _) = parse_document(&document("<w:p/>"), None, &Styles::default(), &Default::default(), &Default::default()).unwrap();
+        let (_, _, none, _) = parse_document(
+            &document("<w:p/>"),
+            None,
+            &Styles::default(),
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
         assert!(none.is_none());
     }
 
@@ -3271,7 +3337,10 @@ mod tests {
             ("word/media/image2.png", "the preview bytes"),
         ]);
         let package = parts(&bytes).unwrap();
-        let image = package.images.get("rId5").expect("the preview is a picture");
+        let image = package
+            .images
+            .get("rId5")
+            .expect("the preview is a picture");
         let (blocks, _, _, _) = parse_document(
             &package.document,
             None,
@@ -3359,7 +3428,10 @@ mod tests {
         let from_style = parse_blocks(&styled, None).unwrap().0;
         assert!(matches!(
             paragraphs(&from_style)[0],
-            Block::Paragraph { heading: Some(2), .. }
+            Block::Paragraph {
+                heading: Some(2),
+                ..
+            }
         ));
 
         let outlined = document(
@@ -3368,7 +3440,10 @@ mod tests {
         let from_outline = parse_blocks(&outlined, None).unwrap().0;
         assert!(matches!(
             paragraphs(&from_outline)[0],
-            Block::Paragraph { heading: Some(1), .. }
+            Block::Paragraph {
+                heading: Some(1),
+                ..
+            }
         ));
 
         // A style that merely starts with the same letters is not a heading.
@@ -3398,8 +3473,15 @@ mod tests {
             vec![Block::Paragraph {
                 index: 0,
                 heading: None,
-                list: Some(ListItem { ordered: true, level: 1, num_id: 5 }),
-                runs: vec![Run { text: "item".into(), ..Default::default() }],
+                list: Some(ListItem {
+                    ordered: true,
+                    level: 1,
+                    num_id: 5
+                }),
+                runs: vec![Run {
+                    text: "item".into(),
+                    ..Default::default()
+                }],
                 align: None,
                 size: None,
                 indent: None,
@@ -3413,13 +3495,19 @@ mod tests {
         let unordered = parse_blocks(&xml, None).unwrap().0;
         assert!(matches!(
             paragraphs(&unordered)[0],
-            Block::Paragraph { list: Some(ListItem { ordered: false, .. }), .. }
+            Block::Paragraph {
+                list: Some(ListItem { ordered: false, .. }),
+                ..
+            }
         ));
 
         let bulleted = xml.replace("w:numId w:val=\"5\"", "w:numId w:val=\"6\"");
         assert!(matches!(
             paragraphs(&parse_blocks(&bulleted, Some(numbering)).unwrap().0)[0],
-            Block::Paragraph { list: Some(ListItem { ordered: false, .. }), .. }
+            Block::Paragraph {
+                list: Some(ListItem { ordered: false, .. }),
+                ..
+            }
         ));
     }
 
@@ -3435,7 +3523,9 @@ mod tests {
         let ids: Vec<u32> = paragraphs(&blocks)
             .iter()
             .filter_map(|block| match block {
-                Block::Paragraph { list: Some(item), .. } => Some(item.num_id),
+                Block::Paragraph {
+                    list: Some(item), ..
+                } => Some(item.num_id),
                 _ => None,
             })
             .collect();
@@ -3540,9 +3630,14 @@ mod tests {
             (none, None),
             (nonsense, None),
             (r#"<w:shd w:val="clear" w:fill="b5cc82"/>"#, Some("#b5cc82")),
-            (r##"<w:shd w:val="clear" w:fill="#ADD3A5"/>"##, Some("#add3a5")),
+            (
+                r##"<w:shd w:val="clear" w:fill="#ADD3A5"/>"##,
+                Some("#add3a5"),
+            ),
         ] {
-            let document = document(&format!("<w:p><w:pPr>{xml}</w:pPr><w:r><w:t>x</w:t></w:r></w:p>"));
+            let document = document(&format!(
+                "<w:p><w:pPr>{xml}</w:pPr><w:r><w:t>x</w:t></w:r></w:p>"
+            ));
             let blocks = parse_blocks(&document, None).unwrap().0;
             let Block::Paragraph { shade, .. } = &blocks[0] else {
                 panic!("expected a paragraph");
@@ -3677,13 +3772,19 @@ mod tests {
         // The part holds the rule above the notes as footnotes of their own, marked by `w:type`. They
         // are not notes, and a note of two paragraphs is one note, not two.
         let notes = read_notes(&footnotes_part(), b"footnote");
-        assert_eq!(notes.get("1").map(|note| note.text.as_str()), Some("a note"));
+        assert_eq!(
+            notes.get("1").map(|note| note.text.as_str()),
+            Some("a note")
+        );
         assert_eq!(
             notes.get("2").map(|note| note.text.as_str()),
             Some("line one line two")
         );
         assert!(!notes.contains_key("-1"), "the separator is not a note");
-        assert!(!notes.contains_key("0"), "the continuation separator is not a note");
+        assert!(
+            !notes.contains_key("0"),
+            "the continuation separator is not a note"
+        );
     }
 
     #[test]
@@ -3705,7 +3806,12 @@ mod tests {
         assert_eq!(blocks.len(), 3, "{blocks:?}");
         assert_eq!(block_texts(&blocks), vec!["cited", "after"]);
         assert!(matches!(&blocks[0], Block::Paragraph { index: 0, .. }));
-        let Block::Note { text, source, author } = &blocks[1] else {
+        let Block::Note {
+            text,
+            source,
+            author,
+        } = &blocks[1]
+        else {
             panic!("expected a note between the two paragraphs: {blocks:?}");
         };
         assert_eq!(text, "a note");
@@ -3765,7 +3871,12 @@ mod tests {
             parse_document(&xml, None, &Styles::default(), &Default::default(), &notes).unwrap();
         assert_eq!(blocks.len(), 3, "{blocks:?}");
         assert_eq!(block_texts(&blocks), vec!["cited", "after"]);
-        let Block::Note { text, source, author } = &blocks[1] else {
+        let Block::Note {
+            text,
+            source,
+            author,
+        } = &blocks[1]
+        else {
             panic!("expected a comment between the two paragraphs: {blocks:?}");
         };
         assert_eq!(text, "check this number");
@@ -3778,15 +3889,27 @@ mod tests {
         // A comment is someone talking about the text, so which someone matters. The part states it
         // in `w:author`, and reading past it left every comment unattributed.
         let comments = read_notes(&comments_part(), b"comment");
-        assert_eq!(comments.get("1").and_then(|note| note.author.as_deref()), Some("A. Reviewer"));
+        assert_eq!(
+            comments.get("1").and_then(|note| note.author.as_deref()),
+            Some("A. Reviewer")
+        );
         // A blank author is no author: some writers state the attribute empty.
         let blank = r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="1" w:author=""><w:p><w:r><w:t>nameless</w:t></w:r></w:p></w:comment><w:comment w:id="2" w:author="  "><w:p><w:r><w:t>spaces</w:t></w:r></w:p></w:comment></w:comments>"#;
         let comments = read_notes(blank, b"comment");
-        assert_eq!(comments.get("1").and_then(|note| note.author.as_deref()), None);
-        assert_eq!(comments.get("2").and_then(|note| note.author.as_deref()), None);
+        assert_eq!(
+            comments.get("1").and_then(|note| note.author.as_deref()),
+            None
+        );
+        assert_eq!(
+            comments.get("2").and_then(|note| note.author.as_deref()),
+            None
+        );
         // A footnote has none of its own.
         let footnotes = read_notes(&footnotes_part(), b"footnote");
-        assert_eq!(footnotes.get("1").and_then(|note| note.author.as_deref()), None);
+        assert_eq!(
+            footnotes.get("1").and_then(|note| note.author.as_deref()),
+            None
+        );
     }
 
     #[test]
@@ -3884,7 +4007,9 @@ mod tests {
     fn a_paragraph_of_only_whitespace_is_still_a_block() {
         // It draws as a blank line, and the editor has to see it: its text may be a space the user
         // typed, and the line has to keep its place in the document either way.
-        let xml = document(r#"<w:p><w:r><w:t>   </w:t></w:r></w:p><w:p><w:r><w:t>real</w:t></w:r></w:p>"#);
+        let xml = document(
+            r#"<w:p><w:r><w:t>   </w:t></w:r></w:p><w:p><w:r><w:t>real</w:t></w:r></w:p>"#,
+        );
         let blocks = parse_blocks(&xml, None).unwrap().0;
         assert_eq!(paragraphs(&blocks).len(), 2);
         assert!(matches!(&blocks[0], Block::Paragraph { index: 0, .. }));
@@ -3904,7 +4029,10 @@ mod tests {
                 text: "typed".into(),
             }],
             &[],
-            &[], &[], &[])
+            &[],
+            &[],
+            &[],
+        )
         .expect("writing into an empty paragraph should land");
         assert!(
             written.contains("<w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:t>typed</w:t></w:r>"),
@@ -3928,7 +4056,10 @@ mod tests {
                 text: "changed".into(),
             }],
             &[],
-            &[], &[], &[])
+            &[],
+            &[],
+            &[],
+        )
         .expect("a mixed paragraph is still editable");
         assert!(
             written.contains("<w:rPr><w:b/></w:rPr><w:t>changed</w:t>"),
@@ -3951,7 +4082,10 @@ mod tests {
                 text: "b".into(),
             }],
             &[],
-            &[], &[], &[])
+            &[],
+            &[],
+            &[],
+        )
         .expect("a paragraph with tab stops is still editable");
         assert!(written.contains("<w:tabs>"), "{written}");
         assert!(written.contains("<w:t>b</w:t>"), "{written}");
@@ -3971,7 +4105,10 @@ mod tests {
                 text: "a	c".into(),
             }],
             &[],
-            &[], &[], &[])
+            &[],
+            &[],
+            &[],
+        )
         .expect("a paragraph with a tab is still editable");
         assert!(written.contains("<w:tab/>"), "{written}");
         assert!(written.contains("<w:t>a	c</w:t>"), "{written}");
@@ -3980,7 +4117,8 @@ mod tests {
     #[test]
     fn an_empty_paragraph_round_trips_untouched() {
         let xml = document("<w:p/><w:p><w:r><w:t>x</w:t></w:r></w:p>");
-        let written = rewrite_document_xml(&xml, &[], &[], &[], &[], &[]).expect("nothing to change");
+        let written =
+            rewrite_document_xml(&xml, &[], &[], &[], &[], &[]).expect("nothing to change");
         assert_eq!(written, xml);
     }
 
@@ -3996,10 +4134,17 @@ mod tests {
             &[DocxInsert {
                 after: None,
                 text: "first".into(),
-            }], &[], &[])
+            }],
+            &[],
+            &[],
+        )
         .expect("an insert before the first paragraph should land");
-        let first = written.find("first").expect("the new paragraph is in the part");
-        let second = written.find("second").expect("the old paragraph is in the part");
+        let first = written
+            .find("first")
+            .expect("the new paragraph is in the part");
+        let second = written
+            .find("second")
+            .expect("the old paragraph is in the part");
         assert!(first < second, "{written}");
     }
 
@@ -4019,17 +4164,33 @@ mod tests {
             &[DocxInsert {
                 after: None,
                 text: "first".into(),
-            }], &[], &[])
+            }],
+            &[],
+            &[],
+        )
         .expect("an insert at the top should land");
-        let new_line = written.find("<w:t>first</w:t>").expect("the new line is in the part");
+        let new_line = written
+            .find("<w:t>first</w:t>")
+            .expect("the new line is in the part");
         let table_end = written.find("</w:tbl>").expect("the table is in the part");
-        let old_line = written.find("<w:t>after</w:t>").expect("the old line is in the part");
-        assert!(new_line > table_end, "the new line went inside the table: {written}");
-        assert!(new_line < old_line, "the new line is not in front of the body's text: {written}");
+        let old_line = written
+            .find("<w:t>after</w:t>")
+            .expect("the old line is in the part");
+        assert!(
+            new_line > table_end,
+            "the new line went inside the table: {written}"
+        );
+        assert!(
+            new_line < old_line,
+            "the new line is not in front of the body's text: {written}"
+        );
         // And it takes the style of a body paragraph, not of a cell.
         let created = &written[..new_line];
         let created = &created[created.rfind("<w:p>").expect("the new paragraph starts")..];
-        assert!(!created.contains("<w:jc"), "the new line took the cell's alignment: {written}");
+        assert!(
+            !created.contains("<w:jc"),
+            "the new line took the cell's alignment: {written}"
+        );
     }
 
     #[test]
@@ -4042,7 +4203,10 @@ mod tests {
             &[DocxInsert {
                 after: None,
                 text: "only".into(),
-            }], &[], &[])
+            }],
+            &[],
+            &[],
+        )
         .expect("an insert into an empty body should land");
         assert!(written.contains("<w:t>only</w:t>"), "{written}");
         assert!(written.contains("<w:body>"), "{written}");
@@ -4057,7 +4221,10 @@ mod tests {
                 text: text.to_string(),
             }],
             &[],
-            &[], &[], &[])
+            &[],
+            &[],
+            &[],
+        )
         .expect("the edit should apply")
     }
 
@@ -4098,7 +4265,10 @@ mod tests {
             rewrite_document_xml(xml, &[], &[0], &[], &[], &[]).expect("the deletion should apply");
         assert!(!out.contains("gone"));
         assert!(out.contains("stays"));
-        assert_eq!(out, xml.replace("<w:p><w:r><w:t>gone</w:t></w:r></w:p>", ""));
+        assert_eq!(
+            out,
+            xml.replace("<w:p><w:r><w:t>gone</w:t></w:r></w:p>", "")
+        );
     }
 
     #[test]
@@ -4124,7 +4294,10 @@ mod tests {
                 text: "x".into(),
             }],
             &[],
-            &[], &[], &[])
+            &[],
+            &[],
+            &[],
+        )
         .expect("a line holding an image can still be typed on");
         assert!(written.contains("<w:drawing/>"), "{written}");
         assert!(written.contains("<w:t>x</w:t>"), "{written}");
@@ -4140,7 +4313,10 @@ mod tests {
                 text: "x".into(),
             }],
             &[],
-            &[], &[], &[])
+            &[],
+            &[],
+            &[]
+        )
         .is_err());
         assert!(rewrite_document_xml(xml, &[], &[9], &[], &[], &[]).is_err());
     }
@@ -4199,12 +4375,19 @@ mod tests {
             &[DocxInsert {
                 after: Some(0),
                 text: "added".into(),
-            }], &[], &[])
+            }],
+            &[],
+            &[],
+        )
         .expect("the insert should apply");
         // The properties of the paragraph it follows are copied, which is what keeps a new line under
         // a heading a heading and one under a list item in the list.
-        let addition = "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:t>added</w:t></w:r></w:p>";
-        let expected = xml.replace("<w:p><w:r><w:t>second</w:t></w:r></w:p>", &format!("{addition}<w:p><w:r><w:t>second</w:t></w:r></w:p>"));
+        let addition =
+            "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:t>added</w:t></w:r></w:p>";
+        let expected = xml.replace(
+            "<w:p><w:r><w:t>second</w:t></w:r></w:p>",
+            &format!("{addition}<w:p><w:r><w:t>second</w:t></w:r></w:p>"),
+        );
         assert_eq!(out, expected);
     }
 
@@ -4218,7 +4401,10 @@ mod tests {
             &[DocxInsert {
                 after: Some(0),
                 text: "".into(),
-            }], &[], &[])
+            }],
+            &[],
+            &[],
+        )
         .expect("the insert should apply");
         assert_eq!(
             out,
@@ -4236,7 +4422,10 @@ mod tests {
             &[DocxInsert {
                 after: Some(0),
                 text: " b & c".into(),
-            }], &[], &[])
+            }],
+            &[],
+            &[],
+        )
         .expect("the insert should apply");
         assert!(out.contains("xml:space=\"preserve\""), "{out}");
         assert!(out.contains("b &amp; c"), "{out}");
@@ -4252,7 +4441,10 @@ mod tests {
             &[DocxInsert {
                 after: Some(4),
                 text: "x".into(),
-            }], &[], &[])
+            }],
+            &[],
+            &[]
+        )
         .is_err());
         // And an insertion after a paragraph being deleted at the same time would land nowhere.
         assert!(rewrite_document_xml(
@@ -4262,7 +4454,10 @@ mod tests {
             &[DocxInsert {
                 after: Some(0),
                 text: "x".into(),
-            }], &[], &[])
+            }],
+            &[],
+            &[]
+        )
         .is_err());
     }
 
@@ -4282,8 +4477,14 @@ mod tests {
             drawing("rId5"),
             drawing("rId6")
         );
-        let (blocks, _, _, _) =
-            parse_document(&document(&body), None, &Styles::default(), &Default::default(), &Default::default()).unwrap();
+        let (blocks, _, _, _) = parse_document(
+            &document(&body),
+            None,
+            &Styles::default(),
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
         let Block::Paragraph { runs, .. } = paragraph_of(&blocks) else {
             unreachable!()
         };
@@ -4336,8 +4537,14 @@ mod tests {
             "<w:p><w:r><w:t>body</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>cell</w:t></w:r>{}</w:p></w:tc></w:tr></w:tbl>",
             drawing("rId5")
         );
-        let (blocks, _, _, _) =
-            parse_document(&document(&body), None, &Styles::default(), &picture_map(), &Default::default()).unwrap();
+        let (blocks, _, _, _) = parse_document(
+            &document(&body),
+            None,
+            &Styles::default(),
+            &picture_map(),
+            &Default::default(),
+        )
+        .unwrap();
         let Block::Table { rows } = &blocks[1] else {
             panic!("expected a table");
         };
@@ -4362,8 +4569,10 @@ mod tests {
             &[],
             &[],
             &[],
-            &[DocxImageRemoval { drawing: 0 }], &[],
-            &guard)
+            &[DocxImageRemoval { drawing: 0 }],
+            &[],
+            &guard,
+        )
         .expect("removing a picture inside a table should land");
 
         let part = part_of(&path);
@@ -4385,8 +4594,14 @@ mod tests {
             drawing("rId5"),
             drawing("rId6")
         );
-        let (blocks, _, _, _) =
-            parse_document(&document(&body), None, &Styles::default(), &picture_map(), &Default::default()).unwrap();
+        let (blocks, _, _, _) = parse_document(
+            &document(&body),
+            None,
+            &Styles::default(),
+            &picture_map(),
+            &Default::default(),
+        )
+        .unwrap();
         let Block::Table { rows } = &blocks[0] else {
             panic!("expected a table");
         };
@@ -4434,8 +4649,10 @@ mod tests {
             &[],
             &[],
             &[],
-            &[DocxImageRemoval { drawing: 0 }], &[],
-            &guard)
+            &[DocxImageRemoval { drawing: 0 }],
+            &[],
+            &guard,
+        )
         .expect("removing the picture should land");
 
         let part = part_of(&path);
@@ -4448,15 +4665,16 @@ mod tests {
             .blocks
             .iter()
             .filter_map(|block| match block {
-                Block::Paragraph { runs, .. } => Some(
-                    runs.iter()
-                        .map(|run| run.text.as_str())
-                        .collect::<String>(),
-                ),
+                Block::Paragraph { runs, .. } => {
+                    Some(runs.iter().map(|run| run.text.as_str()).collect::<String>())
+                }
                 _ => None,
             })
             .collect();
-        assert_eq!(texts, vec!["keep me".to_string(), "second line".to_string()]);
+        assert_eq!(
+            texts,
+            vec!["keep me".to_string(), "second line".to_string()]
+        );
         // The picture is gone from what the pane would draw, too.
         let pictures: usize = read_back
             .blocks
@@ -4500,8 +4718,16 @@ mod tests {
         // The paragraph it left is the text it was beside, and nothing else.
         assert_eq!(paragraphs[0], "<w:r><w:t>first</w:t></w:r>");
         // The one it arrived in keeps its own text and takes the picture after it.
-        assert!(paragraphs[1].contains("<w:t>second</w:t>"), "{}", paragraphs[1]);
-        assert!(paragraphs[1].contains(r#"r:embed="rId5""#), "{}", paragraphs[1]);
+        assert!(
+            paragraphs[1].contains("<w:t>second</w:t>"),
+            "{}",
+            paragraphs[1]
+        );
+        assert!(
+            paragraphs[1].contains(r#"r:embed="rId5""#),
+            "{}",
+            paragraphs[1]
+        );
         // One drawing still, and the run around it went with it.
         assert_eq!(part.matches("<w:drawing").count(), 1);
         assert!(!part.contains("<w:r></w:r>"), "{part}");
@@ -4529,19 +4755,24 @@ mod tests {
             .skip(1)
             .map(|rest| &rest[..rest.find("</w:p>").unwrap()])
             .collect();
-        assert!(paragraphs[0].contains("<w:t>caption</w:t>"), "{}", paragraphs[0]);
+        assert!(
+            paragraphs[0].contains("<w:t>caption</w:t>"),
+            "{}",
+            paragraphs[0]
+        );
         assert!(!paragraphs[0].contains("<w:drawing"), "{}", paragraphs[0]);
         assert!(paragraphs[1].contains("<w:drawing"), "{}", paragraphs[1]);
         // A drawing is only valid inside a run, so the one that arrived is wrapped in its own.
-        assert!(paragraphs[1].contains("<w:r><w:drawing"), "{}", paragraphs[1]);
+        assert!(
+            paragraphs[1].contains("<w:r><w:drawing"),
+            "{}",
+            paragraphs[1]
+        );
     }
 
     #[test]
     fn moving_a_picture_within_its_own_paragraph_writes_nothing() {
-        let body = format!(
-            "<w:p><w:r><w:t>only</w:t></w:r>{}</w:p>",
-            drawing("rId5")
-        );
+        let body = format!("<w:p><w:r><w:t>only</w:t></w:r>{}</w:p>", drawing("rId5"));
         let (path, guard) = archive_with(&document(&body));
         let before = part_of(&path);
         let written = write_docx_sync(
@@ -4561,9 +4792,7 @@ mod tests {
 
     #[test]
     fn a_move_to_a_paragraph_the_document_does_not_have_is_refused() {
-        let (path, guard) = archive_with(&document(
-            "<w:p><w:r><w:t>x</w:t></w:r></w:p>",
-        ));
+        let (path, guard) = archive_with(&document("<w:p><w:r><w:t>x</w:t></w:r></w:p>"));
         let error = write_docx_sync(
             &path,
             &[],
@@ -4575,7 +4804,10 @@ mod tests {
         )
         .expect_err("there is no picture and no paragraph nine");
         // The picture is the first thing missing, and it says so.
-        assert!(error.contains("没有第 1 张图") || error.contains("序号 9"), "{error}");
+        assert!(
+            error.contains("没有第 1 张图") || error.contains("序号 9"),
+            "{error}"
+        );
         assert!(part_of(&path).contains("<w:t>x</w:t>"));
     }
 
@@ -4613,8 +4845,10 @@ mod tests {
             &[],
             &[],
             &[],
-            &[DocxImageRemoval { drawing: 0 }], &[],
-            &guard)
+            &[DocxImageRemoval { drawing: 0 }],
+            &[],
+            &guard,
+        )
         .expect_err("there is no picture to remove");
         assert!(error.contains("没有第 1 张图"), "{error}");
         // Refused means nothing was written, so the part is exactly as it arrived.
@@ -4633,13 +4867,18 @@ mod tests {
             &[],
             &[],
             &[],
-            &[DocxImageRemoval { drawing: 0 }], &[],
-            &guard)
+            &[DocxImageRemoval { drawing: 0 }],
+            &[],
+            &guard,
+        )
         .expect("removing the picture should land");
         assert!(!part_of(&path).contains("<w:drawing"));
 
         let restored = undo_docx_sync(&path, &written).expect("undo should land");
-        assert!(part_of(&path).contains("<w:drawing"), "the picture should be back");
+        assert!(
+            part_of(&path).contains("<w:drawing"),
+            "the picture should be back"
+        );
         assert_ne!(restored, guard);
     }
 
@@ -4647,7 +4886,8 @@ mod tests {
     fn a_split_paragraph_reads_back_as_two() {
         // What Enter does: the paragraph is rewritten to what came before the caret, and a new one is
         // added after it holding what came after.
-        let document = "<w:document><w:body><w:p><w:r><w:t>Keep me</w:t></w:r></w:p></w:body></w:document>";
+        let document =
+            "<w:document><w:body><w:p><w:r><w:t>Keep me</w:t></w:r></w:p></w:body></w:document>";
         let (path, guard) = archive_with(document);
         write_docx_sync(
             &path,
@@ -4660,7 +4900,10 @@ mod tests {
                 after: Some(0),
                 text: " me".into(),
             }],
-            &[], &[], &guard)
+            &[],
+            &[],
+            &guard,
+        )
         .expect("the split should land");
 
         let read_back = read_docx_sync(&path).expect("the reader should read it back");
@@ -4709,7 +4952,10 @@ mod tests {
             }],
             &[],
             &[],
-            &[], &[], &guard)
+            &[],
+            &[],
+            &guard,
+        )
         .expect("the first edit should land");
         let first = part_of(&path);
         assert_ne!(first, original);
@@ -4722,7 +4968,10 @@ mod tests {
             }],
             &[],
             &[],
-            &[], &[], &after_first)
+            &[],
+            &[],
+            &after_first,
+        )
         .expect("the second edit should land");
         assert_ne!(part_of(&path), first);
 
@@ -4745,7 +4994,8 @@ mod tests {
         let (path, guard) = archive_with(document);
         let original = part_of(&path);
 
-        let after_delete = write_docx_sync(&path, &[], &[1], &[], &[], &[], &guard).expect("delete should land");
+        let after_delete =
+            write_docx_sync(&path, &[], &[1], &[], &[], &[], &guard).expect("delete should land");
         assert!(!part_of(&path).contains("drop"));
 
         undo_docx_sync(&path, &after_delete).expect("undo should land");
@@ -4756,7 +5006,8 @@ mod tests {
 
     #[test]
     fn the_same_part_is_not_remembered_twice() {
-        let document = "<w:document><w:body><w:p><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>";
+        let document =
+            "<w:document><w:body><w:p><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>";
         let (path, guard) = archive_with(document);
         let original = part_of(&path);
 
@@ -4770,7 +5021,10 @@ mod tests {
             }],
             &[],
             &[],
-            &[], &[], &guard)
+            &[],
+            &[],
+            &guard,
+        )
         .expect("the first save lands");
         let after_first = part_of(&path);
         let second = write_docx_sync(
@@ -4781,7 +5035,10 @@ mod tests {
             }],
             &[],
             &[],
-            &[], &[], &first)
+            &[],
+            &[],
+            &first,
+        )
         .expect("the second save lands");
         assert_eq!(part_of(&path), after_first);
 
@@ -4796,7 +5053,8 @@ mod tests {
 
     #[test]
     fn undo_with_nothing_to_take_back_says_so() {
-        let document = "<w:document><w:body><w:p><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>";
+        let document =
+            "<w:document><w:body><w:p><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>";
         let (path, guard) = archive_with(document);
         let error = undo_docx_sync(&path, &guard).unwrap_err();
         assert!(error.contains("没有可撤销"), "{error}");
@@ -4805,7 +5063,8 @@ mod tests {
 
     #[test]
     fn undo_refuses_a_stale_guard_and_leaves_the_file_alone() {
-        let document = "<w:document><w:body><w:p><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>";
+        let document =
+            "<w:document><w:body><w:p><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>";
         let (path, guard) = archive_with(document);
         let after = write_docx_sync(
             &path,
@@ -4815,7 +5074,10 @@ mod tests {
             }],
             &[],
             &[],
-            &[], &[], &guard)
+            &[],
+            &[],
+            &guard,
+        )
         .expect("the edit should land");
         let before_undo = std::fs::read(&path).unwrap();
         let stale = DocxGuard {
@@ -4829,7 +5091,8 @@ mod tests {
 
     #[test]
     fn a_stale_guard_is_refused_and_the_file_is_left_alone() {
-        let document = "<w:document><w:body><w:p><w:r><w:t>old</w:t></w:r></w:p></w:body></w:document>";
+        let document =
+            "<w:document><w:body><w:p><w:r><w:t>old</w:t></w:r></w:p></w:body></w:document>";
         let (path, guard) = archive_with(document);
         let before = std::fs::read(&path).unwrap();
         let stale = DocxGuard {
@@ -4844,7 +5107,10 @@ mod tests {
             }],
             &[],
             &[],
-            &[], &[], &stale)
+            &[],
+            &[],
+            &stale,
+        )
         .unwrap_err();
         assert!(error.contains("磁盘"), "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -4866,7 +5132,10 @@ mod tests {
             }],
             &[1],
             &[],
-            &[], &[], &guard)
+            &[],
+            &[],
+            &guard,
+        )
         .expect("the write should land");
         // A new identity comes back, so the next edit in the same session is not refused as stale.
         assert_ne!(next, guard);
@@ -4882,8 +5151,11 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
         let mut styles = String::new();
-        std::io::Read::read_to_string(&mut archive.by_name("word/styles.xml").unwrap(), &mut styles)
-            .unwrap();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("word/styles.xml").unwrap(),
+            &mut styles,
+        )
+        .unwrap();
         assert_eq!(styles, "<w:styles>keep me</w:styles>");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -5094,7 +5366,10 @@ mod tests {
                 "word/_rels/document.xml.rels",
                 picture_relationship("media/image1.wmf").as_bytes(),
             ),
-            ("word/media/image1.wmf", b"a metafile this pane has no decoder for"),
+            (
+                "word/media/image1.wmf",
+                b"a metafile this pane has no decoder for",
+            ),
         ]);
         let package = parts(&bytes).unwrap();
         // Nothing was turned into a `data:` URL, so there is nothing to put on the page...

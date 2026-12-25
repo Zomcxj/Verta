@@ -28,12 +28,18 @@ const SETTLE: Duration = Duration::from_millis(400);
 /// Where each tool keeps its session data. A missing directory is fine: the tool
 /// may not be installed, and the watcher simply has less to watch.
 fn watch_targets() -> Vec<(PathBuf, RecursiveMode)> {
-    let Some(home) = dirs::home_dir() else {
+    let home = std::env::var_os("VERTA_TEST_HOME")
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
+    let Some(home) = home else {
         return Vec::new();
     };
     vec![
         // The database file itself: a commit rewrites it and its WAL.
-        (home.join(".local/share/opencode"), RecursiveMode::NonRecursive),
+        (
+            home.join(".local/share/opencode"),
+            RecursiveMode::NonRecursive,
+        ),
         // One directory per project, so this one is recursive.
         (home.join(".pi/agent/sessions"), RecursiveMode::Recursive),
         // A project directory per project here too, and each transcript is written inside its own

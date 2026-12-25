@@ -567,6 +567,12 @@ fn generate_token() -> Result<String, String> {
 }
 
 fn descriptor_path() -> Result<PathBuf, String> {
+    if let Some(directory) = std::env::var_os("VERTA_TEST_CONTROL_DIR") {
+        let directory = PathBuf::from(directory);
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| format!("create test control directory {}: {error}", directory.display()))?;
+        return Ok(directory.join("control.json"));
+    }
     let cache =
         dirs::cache_dir().ok_or_else(|| "could not resolve user cache directory".to_string())?;
     let dir = cache.join("verta");

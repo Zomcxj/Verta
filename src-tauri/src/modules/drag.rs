@@ -35,8 +35,8 @@ pub async fn fs_start_drag(window: WebviewWindow, paths: Vec<String>) -> Result<
     let mut items = Vec::with_capacity(paths.len());
     for path in paths {
         let path = std::path::PathBuf::from(&path);
-        let canonical = std::fs::canonicalize(&path)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let canonical =
+            std::fs::canonicalize(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         items.push(canonical);
     }
     let preview = items

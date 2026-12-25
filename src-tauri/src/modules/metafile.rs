@@ -52,7 +52,11 @@ fn kind(bytes: &[u8]) -> Option<Kind> {
     {
         return Some(Kind::Emf);
     }
-    let header = if u32_at(bytes, 0)? == PLACEABLE_MAGIC { 22 } else { 0 };
+    let header = if u32_at(bytes, 0)? == PLACEABLE_MAGIC {
+        22
+    } else {
+        0
+    };
     if bytes.len() < header + 18 {
         return None;
     }
@@ -114,8 +118,13 @@ fn color_ref(value: u32) -> String {
 /// A pen, a brush or a font, as `SELECTOBJECT` addresses them.
 #[derive(Debug, Clone, PartialEq)]
 enum Object {
-    Pen { color: String, width: f32 },
-    Brush { color: String },
+    Pen {
+        color: String,
+        width: f32,
+    },
+    Brush {
+        color: String,
+    },
     Font(Font),
     /// A stock object this reader has no use for: a palette, a region, a font it does not draw with.
     Other,
@@ -146,7 +155,8 @@ impl Default for Font {
 fn stock(index: u32) -> Object {
     match index {
         0..=4 => Object::Brush {
-            color: ["#ffffff", "#c0c0c0", "#808080", "#404040", "#000000"][index as usize].to_string(),
+            color: ["#ffffff", "#c0c0c0", "#808080", "#404040", "#000000"][index as usize]
+                .to_string(),
         },
         5 | 6 => Object::Brush {
             color: "none".to_string(),
@@ -234,8 +244,16 @@ impl Painter {
         let (x, y) = (a * x + c * y + e, b * x + d * y + f);
         let window = self.window_ext;
         let viewport = self.viewport_ext;
-        let scale_x = if window.0 != 0.0 { viewport.0 / window.0 } else { 1.0 };
-        let scale_y = if window.1 != 0.0 { viewport.1 / window.1 } else { 1.0 };
+        let scale_x = if window.0 != 0.0 {
+            viewport.0 / window.0
+        } else {
+            1.0
+        };
+        let scale_y = if window.1 != 0.0 {
+            viewport.1 / window.1
+        } else {
+            1.0
+        };
         (
             (x - self.window_org.0) * scale_x + self.viewport_org.0,
             (y - self.window_org.1) * scale_y + self.viewport_org.1,
@@ -288,9 +306,10 @@ impl Painter {
     fn note_ink(&mut self, points: &[(f32, f32)], pen: f32) {
         for (x, y) in points {
             let half = pen / 2.0;
-            let (min_x, min_y, max_x, max_y) = *self
-                .ink
-                .get_or_insert((x - half, y - half, x + half, y + half));
+            let (min_x, min_y, max_x, max_y) =
+                *self
+                    .ink
+                    .get_or_insert((x - half, y - half, x + half, y + half));
             self.ink = Some((
                 min_x.min(x - half),
                 min_y.min(y - half),
@@ -362,10 +381,7 @@ impl Painter {
         let rx = ((right - left).abs() / 2.0) * self.scale_x();
         let ry = ((bottom - top).abs() / 2.0) * self.scale_y();
         let paint = self.paint();
-        self.note_ink(
-            &[(cx - rx, cy - ry), (cx + rx, cy + ry)],
-            self.pen_width(),
-        );
+        self.note_ink(&[(cx - rx, cy - ry), (cx + rx, cy + ry)], self.pen_width());
         self.drawn();
         if self.path.is_some() {
             // A path bracket holding an ellipse is filled by the same brush the ellipse itself would
@@ -458,8 +474,8 @@ impl Painter {
         let width = text.chars().count() as f32 * size * 0.52;
         // `ExTextOut` may align the text on the point rather than start it there.
         match align {
-            Some(1) => x -= width,        // TA_RIGHT
-            Some(2) => x -= width / 2.0,  // TA_CENTER
+            Some(1) => x -= width,       // TA_RIGHT
+            Some(2) => x -= width / 2.0, // TA_CENTER
             _ => {}
         }
         let escaped = escape(text, true);
@@ -539,7 +555,8 @@ impl Painter {
             | 0x0035 | 0x0034 | 0x01F9 | 0x02FF | 0x02FE | 0x0105 => {} // state this reader ignores
             0x0320 => {
                 // SETPIXEL: a colour, then the point as y and x.
-                if let (Some(color), Some(y), Some(x)) = (u32_at(p, 0), i16_at(p, 4), i16_at(p, 6)) {
+                if let (Some(color), Some(y), Some(x)) = (u32_at(p, 0), i16_at(p, 4), i16_at(p, 6))
+                {
                     self.pixel(x as f32, y as f32, color_ref(color));
                 }
             }
@@ -611,11 +628,13 @@ impl Painter {
                 } else {
                     color_ref(u32_at(p, 2).unwrap_or(0))
                 };
-                self.objects.insert(self.wmf_object_slot(), Object::Brush { color });
+                self.objects
+                    .insert(self.wmf_object_slot(), Object::Brush { color });
             }
             0x02FB => {
                 let font = self.wmf_font(p);
-                self.objects.insert(self.wmf_object_slot(), Object::Font(font));
+                self.objects
+                    .insert(self.wmf_object_slot(), Object::Font(font));
             }
             0x012D => {
                 let index = u16_at(p, 0).unwrap_or(0) as u32;
@@ -763,13 +782,29 @@ impl Painter {
             18 | 20 | 21 | 98 | 13 | 16 | 22 | 28 | 33 | 40 | 58 => {} // state, read where it matters
             24 => self.text_color = color_ref(u32_at(p, 0).unwrap_or(0)),
             25 => {}
-            9 => self.window_ext = (i32_at(p, 0).unwrap_or(1) as f32, i32_at(p, 4).unwrap_or(1) as f32),
-            10 => self.window_org = (i32_at(p, 0).unwrap_or(0) as f32, i32_at(p, 4).unwrap_or(0) as f32),
+            9 => {
+                self.window_ext = (
+                    i32_at(p, 0).unwrap_or(1) as f32,
+                    i32_at(p, 4).unwrap_or(1) as f32,
+                )
+            }
+            10 => {
+                self.window_org = (
+                    i32_at(p, 0).unwrap_or(0) as f32,
+                    i32_at(p, 4).unwrap_or(0) as f32,
+                )
+            }
             11 => {
-                self.viewport_ext = (i32_at(p, 0).unwrap_or(1) as f32, i32_at(p, 4).unwrap_or(1) as f32)
+                self.viewport_ext = (
+                    i32_at(p, 0).unwrap_or(1) as f32,
+                    i32_at(p, 4).unwrap_or(1) as f32,
+                )
             }
             12 => {
-                self.viewport_org = (i32_at(p, 0).unwrap_or(0) as f32, i32_at(p, 4).unwrap_or(0) as f32)
+                self.viewport_org = (
+                    i32_at(p, 0).unwrap_or(0) as f32,
+                    i32_at(p, 4).unwrap_or(0) as f32,
+                )
             }
             35 | 36 => {
                 // SETWORLDTRANSFORM / MODIFYWORLDTRANSFORM: a 2x2 and a translation, in `FLOAT`s.
@@ -881,8 +916,13 @@ impl Painter {
                 } else {
                     color_ref(u32_at(p, 16).unwrap_or(0))
                 };
-                self.objects
-                    .insert(handle, Object::Pen { color, width: width.max(1.0) });
+                self.objects.insert(
+                    handle,
+                    Object::Pen {
+                        color,
+                        width: width.max(1.0),
+                    },
+                );
             }
             95 => {
                 // EXTCREATEPEN: a header this reader reads the width and the colour out of.
@@ -1023,7 +1063,9 @@ impl Painter {
         let Some(count) = u32_at(p, 36).map(|value| value as usize) else {
             return;
         };
-        let Some(offset) = u32_at(p, 40).map(|value| value as usize).filter(|value| *value >= 8)
+        let Some(offset) = u32_at(p, 40)
+            .map(|value| value as usize)
+            .filter(|value| *value >= 8)
         else {
             return;
         };
@@ -1318,7 +1360,11 @@ fn dib_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                     let at = source + column * 4;
                     let value = u32_at(dib, at)?;
                     let (r, g, b) = if compression == 3 {
-                        (shifted(value, mask_r), shifted(value, mask_g), shifted(value, mask_b))
+                        (
+                            shifted(value, mask_r),
+                            shifted(value, mask_g),
+                            shifted(value, mask_b),
+                        )
                     } else {
                         (
                             (value & 0xFF) as u8,
@@ -1330,12 +1376,7 @@ fn dib_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                 }
                 24 => {
                     let at = source + column * 3;
-                    [
-                        *dib.get(at + 2)?,
-                        *dib.get(at + 1)?,
-                        *dib.get(at)?,
-                        255,
-                    ]
+                    [*dib.get(at + 2)?, *dib.get(at + 1)?, *dib.get(at)?, 255]
                 }
                 16 => {
                     let at = source + column * 2;
@@ -1373,11 +1414,7 @@ fn dib_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                         }
                     };
                     let at = palette_at + index * palette_entry;
-                    let (r, g, b) = (
-                        *dib.get(at + 2)?,
-                        *dib.get(at + 1)?,
-                        *dib.get(at)?,
-                    );
+                    let (r, g, b) = (*dib.get(at + 2)?, *dib.get(at + 1)?, *dib.get(at)?);
                     [r, g, b, 255]
                 }
                 _ => return None,
@@ -1437,13 +1474,25 @@ mod tests {
             // A rectangle-shaped record states bottom, right, top, left - not the other way round.
             record(0x041B, &i16s(&[70, 130, 10, 10])),
             record(0x0418, &i16s(&[170, 90, 100, 10])),
-            record(0x0325, &join(&[&i16s(&[3]), &i16s(&[0, 200, 50, 240, 100, 200])])),
+            record(
+                0x0325,
+                &join(&[&i16s(&[3]), &i16s(&[0, 200, 50, 240, 100, 200])]),
+            ),
         ]);
         let url = data_url(&bytes).expect("a WMF with shapes draws");
         let svg = decode_svg(&url);
-        assert!(svg.contains("<rect x=\"10.00\" y=\"10.00\" width=\"120.00\" height=\"60.00\""), "{svg}");
-        assert!(svg.contains("<ellipse cx=\"50.00\" cy=\"135.00\" rx=\"40.00\" ry=\"35.00\""), "{svg}");
-        assert!(svg.contains("<polyline points=\"0.00,200.00 50.00,240.00 100.00,200.00\""), "{svg}");
+        assert!(
+            svg.contains("<rect x=\"10.00\" y=\"10.00\" width=\"120.00\" height=\"60.00\""),
+            "{svg}"
+        );
+        assert!(
+            svg.contains("<ellipse cx=\"50.00\" cy=\"135.00\" rx=\"40.00\" ry=\"35.00\""),
+            "{svg}"
+        );
+        assert!(
+            svg.contains("<polyline points=\"0.00,200.00 50.00,240.00 100.00,200.00\""),
+            "{svg}"
+        );
     }
 
     #[test]
@@ -1490,7 +1539,10 @@ mod tests {
             ),
             record(0x012D, &i16s(&[0])),
             // TEXTOUT: the count, the string padded to a word, then the corner as y and x.
-            record(0x0521, &join(&[&[9u8, 0], b"Hello 42!", &[0u8], &i16s(&[200, 10])])),
+            record(
+                0x0521,
+                &join(&[&[9u8, 0], b"Hello 42!", &[0u8], &i16s(&[200, 10])]),
+            ),
         ]);
         let svg = decode_svg(&data_url(&bytes).expect("text draws"));
         assert!(svg.contains(">Hello 42!</text>"), "{svg}");
@@ -1503,16 +1555,25 @@ mod tests {
     #[test]
     fn an_emf_draws_the_records_a_windows_writer_emits() {
         let bytes = emf(&[
-            (43, i32s(&[0, 0, 100, 60])),          // RECTANGLE
-            (42, i32s(&[0, 80, 80, 160])),         // ELLIPSE
-            (86, emf_points16(&[0, 0, 10, 10], &[(0, 0), (100, 0), (50, 60)])),
+            (43, i32s(&[0, 0, 100, 60])),  // RECTANGLE
+            (42, i32s(&[0, 80, 80, 160])), // ELLIPSE
+            (
+                86,
+                emf_points16(&[0, 0, 10, 10], &[(0, 0), (100, 0), (50, 60)]),
+            ),
             (37, 0x80000004u32.to_le_bytes().to_vec()), // SELECTOBJECT: the black stock brush
             (43, i32s(&[0, 0, 20, 20])),
         ]);
         let svg = decode_svg(&data_url(&bytes).expect("an EMF with shapes draws"));
-        assert!(svg.contains("<rect x=\"0.00\" y=\"0.00\" width=\"100.00\" height=\"60.00\""), "{svg}");
+        assert!(
+            svg.contains("<rect x=\"0.00\" y=\"0.00\" width=\"100.00\" height=\"60.00\""),
+            "{svg}"
+        );
         assert!(svg.contains("<ellipse"), "{svg}");
-        assert!(svg.contains("<polygon points=\"0.00,0.00 100.00,0.00 50.00,60.00\""), "{svg}");
+        assert!(
+            svg.contains("<polygon points=\"0.00,0.00 100.00,0.00 50.00,60.00\""),
+            "{svg}"
+        );
         assert!(svg.contains("fill=\"#000000\""), "{svg}");
     }
 
@@ -1549,7 +1610,10 @@ mod tests {
         ]);
         let svg = decode_svg(&data_url(&bytes).expect("both draw"));
         assert!(svg.contains("<rect"), "{svg}");
-        assert!(svg.contains("<image x=\"50.00\" y=\"50.00\" width=\"24.00\" height=\"16.00\""), "{svg}");
+        assert!(
+            svg.contains("<image x=\"50.00\" y=\"50.00\" width=\"24.00\" height=\"16.00\""),
+            "{svg}"
+        );
         assert!(svg.contains("href=\"data:image/png;base64,"), "{svg}");
     }
 

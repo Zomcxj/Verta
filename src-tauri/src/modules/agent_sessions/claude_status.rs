@@ -128,7 +128,7 @@ pub(crate) fn now_ms() -> i64 {
 #[cfg(windows)]
 fn liveness(pid: u32, expected: Option<u64>) -> Liveness {
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, GetLastError,
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME,
     };
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -159,7 +159,8 @@ fn liveness(pid: u32, expected: Option<u64>) -> Liveness {
         if ok == 0 {
             return Liveness::Unknown;
         }
-        let created = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+        let created =
+            (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
         match expected {
             // The pid is alive but belongs to a different process than the one that wrote the file.
             Some(expected) if expected != created => Liveness::Dead,
@@ -258,7 +259,11 @@ mod tests {
     fn the_peer_keyfiles_are_not_registry_files() {
         let dir = tempfile::tempdir().expect("temp dir");
         let me = std::process::id();
-        write(dir.path(), &format!("{me}.json"), &entry(me, "s1", "busy", None));
+        write(
+            dir.path(),
+            &format!("{me}.json"),
+            &entry(me, "s1", "busy", None),
+        );
         // The real directory holds one of these beside each registry file; it is a secret, and it is
         // not JSON either, so a reader that parsed every file would report a session called nothing.
         write(dir.path(), &format!("{me}.deadbeef.key"), "not json at all");
@@ -269,7 +274,11 @@ mod tests {
     fn two_processes_on_one_session_say_it_once() {
         let dir = tempfile::tempdir().expect("temp dir");
         let me = std::process::id();
-        write(dir.path(), &format!("{me}.json"), &entry(me, "s1", "busy", None));
+        write(
+            dir.path(),
+            &format!("{me}.json"),
+            &entry(me, "s1", "busy", None),
+        );
         write(
             dir.path(),
             &format!("{me}-b.json"),
@@ -283,7 +292,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let me = std::process::id();
         write(dir.path(), "broken.json", "{ this is not json");
-        write(dir.path(), &format!("{me}.json"), &entry(me, "s1", "busy", None));
+        write(
+            dir.path(),
+            &format!("{me}.json"),
+            &entry(me, "s1", "busy", None),
+        );
         assert_eq!(busy_session_ids(dir.path()), Some(vec!["s1".to_string()]));
     }
 

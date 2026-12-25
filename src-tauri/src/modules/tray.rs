@@ -11,9 +11,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
-    AppHandle, Emitter, Manager,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager,
 };
 
 /// Tray id, so a later call can find and relabel the same icon.
@@ -191,8 +191,7 @@ pub fn tray_set_labels(
     screenshot: String,
     quit: String,
 ) -> Result<(), String> {
-    let menu =
-        build_menu(&app, &show, &usage, &screenshot, &quit).map_err(|e| e.to_string())?;
+    let menu = build_menu(&app, &show, &usage, &screenshot, &quit).map_err(|e| e.to_string())?;
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         return tray.set_menu(Some(menu)).map_err(|e| e.to_string());
     }

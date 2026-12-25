@@ -23,6 +23,8 @@ export type LiveState = {
    * not know is echoed back as itself, and a fallback model is announced here too.
    */
   model?: string;
+  error?: string;
+  codexTurn?: string;
 };
 
 /** A transcript that has just been read, with nothing running and nothing to approve. */

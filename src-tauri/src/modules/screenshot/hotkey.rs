@@ -19,8 +19,8 @@
 //! binding for `screenshot.capture` changes, including at startup and when it is cleared.
 
 use serde::Deserialize;
+use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
-use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
 /// A `KeyBinding` as the page spells it.
@@ -81,7 +81,10 @@ fn virtual_key(key: &str) -> Option<u32> {
     if bytes.len() == 1 && (bytes[0].is_ascii_uppercase() || bytes[0].is_ascii_digit()) {
         return Some(bytes[0] as u32);
     }
-    if let Some(number) = upper.strip_prefix('F').and_then(|rest| rest.parse::<u32>().ok()) {
+    if let Some(number) = upper
+        .strip_prefix('F')
+        .and_then(|rest| rest.parse::<u32>().ok())
+    {
         if (1..=24).contains(&number) {
             // The function keys are contiguous from F1.
             return Some(0x70 + number - 1);
@@ -126,7 +129,7 @@ mod worker {
     use std::time::Duration;
     use tauri::AppHandle;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY};
 
     /// Which hotkey this process holds. Any value will do, as long as it is ours.
     const HOTKEY_ID: i32 = 0x5645;
@@ -149,10 +152,7 @@ mod worker {
             return Ok(());
         };
         let Some((modifiers, key)) = chord.parts() else {
-            return Err(format!(
-                "这个键位无法注册为全局快捷键：{}",
-                chord.key
-            ));
+            return Err(format!("这个键位无法注册为全局快捷键：{}", chord.key));
         };
         let registered = unsafe { RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, modifiers, key) };
         if registered == 0 {
@@ -178,7 +178,8 @@ mod worker {
                 }
             }
             let mut message: MSG = unsafe { std::mem::zeroed() };
-            while unsafe { PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            while unsafe { PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0
+            {
                 if message.message != WM_HOTKEY {
                     continue;
                 }
@@ -234,7 +235,10 @@ pub fn set(app: &tauri::AppHandle, chord: Option<HotkeyChord>) -> Result<(), Str
                 .map_err(|e| format!("无法启动全局快捷键线程：{e}"))?;
             *worker = Some(requests);
         }
-        worker.as_ref().cloned().ok_or_else(|| "全局快捷键线程没了".to_string())?
+        worker
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "全局快捷键线程没了".to_string())?
     };
 
     let (reply, answer) = channel();

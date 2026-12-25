@@ -173,12 +173,13 @@ fn directory_name(directory: &str) -> String {
 
 /// Read-only and with a busy timeout, because zcode writes this database while it runs.
 fn open_read_only(path: &Path) -> Result<Connection, String> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| {
-        format!(
-            "无法只读打开 zcode 数据库 {}：{e}。若 zcode 正在写入，请稍后重试。",
-            path.display()
-        )
-    })?;
+    let conn =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| {
+            format!(
+                "无法只读打开 zcode 数据库 {}：{e}。若 zcode 正在写入，请稍后重试。",
+                path.display()
+            )
+        })?;
     conn.busy_timeout(BUSY_TIMEOUT)
         .map_err(|e| format!("设置 zcode 数据库超时失败：{e}"))?;
     Ok(conn)
@@ -205,12 +206,10 @@ pub(crate) fn exists_at(path: &Path, id: &str) -> Result<bool, String> {
 /// gone. The subtree is walked in SQL through a recursive CTE so a grandchild is stamped too.
 pub(crate) fn delete_at(path: &Path, id: &str) -> Result<(), String> {
     if !path.is_file() {
-        return Err(format!(
-            "这台机器上没有 zcode 数据库：{}。",
-            path.display()
-        ));
+        return Err(format!("这台机器上没有 zcode 数据库：{}。", path.display()));
     }
-    let conn = Connection::open(path).map_err(|e| format!("无法打开 zcode 数据库 {}：{e}", path.display()))?;
+    let conn = Connection::open(path)
+        .map_err(|e| format!("无法打开 zcode 数据库 {}：{e}", path.display()))?;
     conn.busy_timeout(BUSY_TIMEOUT)
         .map_err(|e| format!("设置 zcode 数据库超时失败：{e}"))?;
     let now = std::time::SystemTime::now()
@@ -276,7 +275,11 @@ pub(crate) fn usage_events_at(path: &Path, since_ms: Option<i64>) -> super::usag
 /// the cached part, so `reclassify` moves the cache into its own class first - adding the columns as
 /// they stand would count those tokens twice. Measured on a real row: 273,641 input + 99 output =
 /// 273,740 total, with 273,088 of that input served from cache.
-fn ledger_events(conn: &Connection, since_ms: Option<i64>, report: &mut super::usage::UsageReadReport) {
+fn ledger_events(
+    conn: &Connection,
+    since_ms: Option<i64>,
+    report: &mut super::usage::UsageReadReport,
+) {
     let mut statement = match conn.prepare(
         r"select started_at, provider_id, model_id, input_tokens, output_tokens,
                  reasoning_tokens, cache_creation_input_tokens, cache_read_input_tokens,
@@ -318,7 +321,8 @@ fn ledger_events(conn: &Connection, since_ms: Option<i64>, report: &mut super::u
         }
     };
     for row in rows {
-        let Ok((at_ms, provider, model, input, output, reasoning, cache_write, cache_read, total)) = row
+        let Ok((at_ms, provider, model, input, output, reasoning, cache_write, cache_read, total)) =
+            row
         else {
             continue;
         };
@@ -351,7 +355,11 @@ fn ledger_events(conn: &Connection, since_ms: Option<i64>, report: &mut super::u
 /// The role and the tokens live inside the JSON, so both filters are `json_extract` with a
 /// `json_valid` guard in a `CASE` (SQLite does not promise `AND` term order, and one malformed row
 /// would otherwise fail the whole query).
-fn message_events(conn: &Connection, since_ms: Option<i64>, report: &mut super::usage::UsageReadReport) {
+fn message_events(
+    conn: &Connection,
+    since_ms: Option<i64>,
+    report: &mut super::usage::UsageReadReport,
+) {
     let mut statement = match conn.prepare(
         r"select time_created, data
           from message
@@ -362,7 +370,9 @@ fn message_events(conn: &Connection, since_ms: Option<i64>, report: &mut super::
         Ok(statement) => statement,
         Err(error) => {
             if !error.to_string().contains("no such table") {
-                report.failures.push(format!("无法查询 zcode 消息：{error}"));
+                report
+                    .failures
+                    .push(format!("无法查询 zcode 消息：{error}"));
             }
             return;
         }
@@ -372,7 +382,9 @@ fn message_events(conn: &Connection, since_ms: Option<i64>, report: &mut super::
     }) {
         Ok(rows) => rows,
         Err(error) => {
-            report.failures.push(format!("无法读取 zcode 消息：{error}"));
+            report
+                .failures
+                .push(format!("无法读取 zcode 消息：{error}"));
             return;
         }
     };

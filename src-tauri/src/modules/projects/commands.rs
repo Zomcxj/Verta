@@ -213,8 +213,7 @@ fn status_for(registry: &WorkspaceRegistry, target: &ProjectTarget, fetch: bool)
                     // claim about a history it could not look at.
                     row.shallow = operations::is_shallow_repository(
                         &workspace,
-                        &resolve_path(&repo.repo_root, &workspace)
-                            .to_string_lossy(),
+                        &resolve_path(&repo.repo_root, &workspace).to_string_lossy(),
                     )
                     .unwrap_or_default();
                 }
@@ -256,7 +255,10 @@ mod tests {
     #[test]
     fn basename_keeps_the_last_segment_whichever_separator() {
         assert_eq!(basename("F:\\work\\Verta"), "Verta");
-        assert_eq!(basename("/home/cxj/workspace/token-monitor"), "token-monitor");
+        assert_eq!(
+            basename("/home/cxj/workspace/token-monitor"),
+            "token-monitor"
+        );
         assert_eq!(basename("F:\\work\\Verta\\"), "Verta");
         assert_eq!(basename("C:\\"), "C:");
     }

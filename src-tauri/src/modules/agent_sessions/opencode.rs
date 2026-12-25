@@ -79,9 +79,9 @@ pub(crate) fn list_at(path: &Path) -> Result<AgentSessionsPayload, String> {
         None => "NULL".to_string(),
     };
     let last_expr = match messages {
-        Some((tbl, _)) => format!(
-            "(SELECT MAX(m.time_created) FROM {tbl} m WHERE m.session_id = {table}.id)"
-        ),
+        Some((tbl, _)) => {
+            format!("(SELECT MAX(m.time_created) FROM {tbl} m WHERE m.session_id = {table}.id)")
+        }
         None => "NULL".to_string(),
     };
     let sql = format!(
@@ -503,12 +503,13 @@ fn read_legacy_messages(
 /// A WAL database can only be opened read-only when its `-shm` sidecar stays/// A WAL database can only be opened read-only when its `-shm` sidecar stays
 /// writable, so a failure here is a real error to show, never an empty list.
 pub(crate) fn open_read_only(path: &Path) -> Result<Connection, String> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| {
-        format!(
-            "无法只读打开 opencode 数据库 {}：{e}。若 opencode 正在写入，请稍后重试。",
-            path.display()
-        )
-    })?;
+    let conn =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| {
+            format!(
+                "无法只读打开 opencode 数据库 {}：{e}。若 opencode 正在写入，请稍后重试。",
+                path.display()
+            )
+        })?;
     conn.busy_timeout(BUSY_TIMEOUT)
         .map_err(|e| format!("设置 opencode 数据库超时失败：{e}"))?;
     Ok(conn)
@@ -809,7 +810,10 @@ mod tests {
         assert_eq!(report.events.len(), 1, "{:?}", report.events);
         assert_eq!(report.events[0].tokens.total(), 126);
         assert_eq!(report.events[0].provider.as_deref(), Some("workbuddy"));
-        assert_eq!(report.events[0].model.as_deref(), Some("deepseek-v4.1-flash"));
+        assert_eq!(
+            report.events[0].model.as_deref(),
+            Some("deepseek-v4.1-flash")
+        );
         assert_eq!(report.events[0].at_ms, 1794500000000);
         drop(dir);
     }
@@ -965,13 +969,19 @@ mod tests {
         assert!(report.failures.is_empty(), "{:?}", report.failures);
         assert_eq!(report.events.len(), 2, "{:?}", report.events);
         assert_eq!(report.events[0].provider.as_deref(), Some("workbuddy"));
-        assert_eq!(report.events[0].model.as_deref(), Some("deepseek-v4.1-flash"));
+        assert_eq!(
+            report.events[0].model.as_deref(),
+            Some("deepseek-v4.1-flash")
+        );
         assert_eq!(report.events[0].tokens.total(), 126);
         // The orphaned part counts, with no attribution invented for it.
         assert_eq!(report.events[1].model, None);
         assert_eq!(report.events[1].tokens.total(), 40);
         // And the stale number never appears.
-        assert!(report.events.iter().all(|event| event.tokens.total() != 999_999));
+        assert!(report
+            .events
+            .iter()
+            .all(|event| event.tokens.total() != 999_999));
         drop(dir);
     }
 
@@ -1082,8 +1092,15 @@ mod tests {
         )
         .expect("update");
         let payload = list_at(&path).expect("应能读");
-        assert_eq!(payload.sessions[0].stats.turns, Some(4), "80 万 tokens / 20 万");
-        assert_eq!(payload.sessions[0].stats.last_at_ms, None, "没有消息就没有对话时间");
+        assert_eq!(
+            payload.sessions[0].stats.turns,
+            Some(4),
+            "80 万 tokens / 20 万"
+        );
+        assert_eq!(
+            payload.sessions[0].stats.last_at_ms, None,
+            "没有消息就没有对话时间"
+        );
     }
 
     #[test]
@@ -1101,7 +1118,8 @@ mod tests {
         let (_dir, path) = temp_db("session");
         // An old store has no token columns, and "unknown" must not be written as 0.
         let conn = Connection::open(&path).expect("open");
-        conn.execute_batch("ALTER TABLE session DROP COLUMN tokens_input").ok();
+        conn.execute_batch("ALTER TABLE session DROP COLUMN tokens_input")
+            .ok();
         insert(&path, "session", "ses_1", None, Some("t"), "F:/x", 10);
         insert_message(&path, "m1", "ses_1", "user", 100);
         let payload = list_at(&path).expect("应能读");
@@ -1145,7 +1163,15 @@ mod tests {
     #[test]
     fn falls_back_to_the_legacy_session_table() {
         let (_dir, path) = temp_db("session");
-        insert(&path, "session", "ses_old", None, Some("旧会话"), "F:/old", 10);
+        insert(
+            &path,
+            "session",
+            "ses_old",
+            None,
+            Some("旧会话"),
+            "F:/old",
+            10,
+        );
         assert_eq!(session_table(&path).expect("table"), "session");
         let payload = list_at(&path).expect("list");
         assert_eq!(payload.sessions.len(), 1);
@@ -1168,7 +1194,15 @@ mod tests {
         )
         .expect("create");
         drop(conn);
-        insert(&path, "session_v2", "ses_new", None, Some("new"), "F:/new", 20);
+        insert(
+            &path,
+            "session_v2",
+            "ses_new",
+            None,
+            Some("new"),
+            "F:/new",
+            20,
+        );
         let payload = list_at(&path).expect("list");
         assert_eq!(payload.sessions.len(), 1);
         assert_eq!(payload.sessions[0].id, "ses_new");
@@ -1178,7 +1212,15 @@ mod tests {
     fn orders_by_time_updated_desc_and_keeps_children() {
         let (_dir, path) = temp_db("session_v2");
         insert(&path, "session_v2", "ses_a", None, Some("A"), "F:/a", 10);
-        insert(&path, "session_v2", "ses_b", Some("ses_a"), Some("B"), "F:/b", 30);
+        insert(
+            &path,
+            "session_v2",
+            "ses_b",
+            Some("ses_a"),
+            Some("B"),
+            "F:/b",
+            30,
+        );
         let payload = list_at(&path).expect("list");
         let ids: Vec<&str> = payload.sessions.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["ses_b", "ses_a"]);
@@ -1206,7 +1248,10 @@ mod tests {
 
     #[test]
     fn builds_the_delete_arguments_it_documents() {
-        assert_eq!(delete_arguments("ses_1"), vec!["session", "delete", "ses_1"]);
+        assert_eq!(
+            delete_arguments("ses_1"),
+            vec!["session", "delete", "ses_1"]
+        );
     }
 
     /// A session stays listed after its project directory was deleted (the reported "The
@@ -1230,8 +1275,7 @@ mod tests {
         // invariant.
         let error = delete_at(&db, "ses_gone").expect_err("no CLI in the test env");
         assert!(
-            !error.contains("目录名称无效")
-                && !error.contains("The directory name is invalid"),
+            !error.contains("目录名称无效") && !error.contains("The directory name is invalid"),
             "still launched in the deleted directory: {error}"
         );
         drop(dir);
@@ -1317,6 +1361,10 @@ mod tests {
             exit_code: Some(2),
             ..Default::default()
         };
-        assert!(cli_failure(&captured).contains('2'), "{}", cli_failure(&captured));
+        assert!(
+            cli_failure(&captured).contains('2'),
+            "{}",
+            cli_failure(&captured)
+        );
     }
 }

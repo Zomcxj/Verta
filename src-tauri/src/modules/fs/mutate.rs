@@ -1,8 +1,6 @@
 use super::blocking;
 use super::index::FileIndexState;
-use crate::modules::workspace::{
-    authorize_parent, resolve_path, WorkspaceEnv, WorkspaceRegistry,
-};
+use crate::modules::workspace::{authorize_parent, resolve_path, WorkspaceEnv, WorkspaceRegistry};
 use serde::Serialize;
 use std::io;
 use std::path::Path;

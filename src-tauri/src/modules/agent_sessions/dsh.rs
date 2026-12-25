@@ -122,9 +122,12 @@ fn newest_log(directory: &Path) -> Option<PathBuf> {
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |since| since.as_millis());
-        if best.as_ref().is_none_or(|(seen_version, seen_modified, _)| {
-            (version, modified) > (*seen_version, *seen_modified)
-        }) {
+        if best
+            .as_ref()
+            .is_none_or(|(seen_version, seen_modified, _)| {
+                (version, modified) > (*seen_version, *seen_modified)
+            })
+        {
             best = Some((version, modified, path));
         }
     }
@@ -358,16 +361,17 @@ struct Summary {
 fn read_summary(log: &Path) -> Result<Option<Summary>, String> {
     let file = std::fs::File::open(log)
         .map_err(|error| format!("无法打开 dsh 会话 {}：{error}", log.display()))?;
-    let mut reader: Box<dyn BufRead> = if log.extension().and_then(|ext| ext.to_str()) == Some("zstd") {
-        match zstd::stream::read::Decoder::new(file) {
-            Ok(decoder) => Box::new(BufReader::new(decoder)),
-            Err(error) => {
-                return Err(format!("无法解开 dsh 会话 {}：{error}", log.display()));
+    let mut reader: Box<dyn BufRead> =
+        if log.extension().and_then(|ext| ext.to_str()) == Some("zstd") {
+            match zstd::stream::read::Decoder::new(file) {
+                Ok(decoder) => Box::new(BufReader::new(decoder)),
+                Err(error) => {
+                    return Err(format!("无法解开 dsh 会话 {}：{error}", log.display()));
+                }
             }
-        }
-    } else {
-        Box::new(BufReader::new(file))
-    };
+        } else {
+            Box::new(BufReader::new(file))
+        };
 
     let mut header: Option<serde_json::Value> = None;
     // Two names, in priority order: what the user called the session, and what dsh's own titler fell
@@ -407,7 +411,10 @@ fn read_summary(log: &Path) -> Result<Option<Summary>, String> {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim_end()) else {
             continue;
         };
-        let kind = value.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+        let kind = value
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
         match kind {
             "session/title" => {
                 let data = value.get("data");
@@ -542,7 +549,10 @@ fn read_summary_quiet(directory: &Path) -> Option<String> {
     if header.get("type").and_then(serde_json::Value::as_str) != Some("session") {
         return None;
     }
-    header.get("id").and_then(serde_json::Value::as_str).map(str::to_string)
+    header
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
 }
 
 /// The first line of a log, decompressed just far enough to read it.
@@ -640,7 +650,10 @@ mod tests {
         assert_eq!(report.events[0].tokens.cache_read, 9_088);
         assert_eq!(report.events[0].tokens.input, 306);
         assert_eq!(report.events[0].model.as_deref(), Some("deepseek-flash"));
-        assert_eq!(report.events[0].provider.as_deref(), Some("deepseek-account"));
+        assert_eq!(
+            report.events[0].provider.as_deref(),
+            Some("deepseek-account")
+        );
         assert_eq!(report.events[1].tokens.total(), 26_439);
         drop(dir);
     }
@@ -670,7 +683,10 @@ mod tests {
         assert_eq!(report.events[0].tokens.total(), 221_154);
         assert_eq!(report.events[0].tokens.cache_read, 216_576);
         assert_eq!(report.events[0].model.as_deref(), Some("deepseek-flash"));
-        assert_eq!(report.events[0].provider.as_deref(), Some("deepseek-account"));
+        assert_eq!(
+            report.events[0].provider.as_deref(),
+            Some("deepseek-account")
+        );
         drop(dir);
     }
 
@@ -681,7 +697,10 @@ mod tests {
         let session = root.join("--F-proj--").join("session-1");
         write(
             &session.join("session.jsonl.zstd"),
-            &two_frames(&format!("{}\n", answer(1, 1_791_083_553_999, 100, 0, 0)), ""),
+            &two_frames(
+                &format!("{}\n", answer(1, 1_791_083_553_999, 100, 0, 0)),
+                "",
+            ),
         );
         write(
             &session.join("session.v4.jsonl.zstd"),
@@ -700,7 +719,10 @@ mod tests {
     fn an_inherited_prefix_belongs_to_the_session_it_was_forked_from() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path().join("sessions");
-        let log = root.join("--F-proj--").join("session-2").join("session.v4.jsonl.zstd");
+        let log = root
+            .join("--F-proj--")
+            .join("session-2")
+            .join("session.v4.jsonl.zstd");
         let bytes = two_frames(
             &([
                 r#"{"type":"session","seq":1,"time":1791083494686,"isSeeded":true}"#.to_string(),
@@ -725,7 +747,10 @@ mod tests {
     fn a_range_start_keeps_only_what_is_inside_it() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path().join("sessions");
-        let log = root.join("--F-proj--").join("session-1").join("session.jsonl.zstd");
+        let log = root
+            .join("--F-proj--")
+            .join("session-1")
+            .join("session.jsonl.zstd");
         write(
             &log,
             &two_frames(
@@ -793,11 +818,8 @@ mod tests {
             .join("session.v4.jsonl.zstd");
         write(
             &log,
-            &zstd::stream::encode_all(
-                session_body("session-1", "F:\\proj", None).as_bytes(),
-                3,
-            )
-            .expect("frame"),
+            &zstd::stream::encode_all(session_body("session-1", "F:\\proj", None).as_bytes(), 3)
+                .expect("frame"),
         );
 
         let payload = list_at(&root).expect("list");
@@ -852,7 +874,9 @@ mod tests {
         std::fs::create_dir_all(root.join("--F-proj--").join("empty")).expect("dir");
         std::fs::create_dir_all(root.join("--F-proj--").join("onlymeta")).expect("dir");
         std::fs::write(
-            root.join("--F-proj--").join("onlymeta").join("session.meta.json"),
+            root.join("--F-proj--")
+                .join("onlymeta")
+                .join("session.meta.json"),
             b"{}",
         )
         .expect("write");

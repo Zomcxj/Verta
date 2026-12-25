@@ -221,7 +221,10 @@ fn read_workbook_sync(path: &Path) -> Result<XlsxWorkbook, String> {
 /// One sheet's cells.
 fn read_sheet_sync(path: &Path, name: &str) -> Result<XlsxSheet, String> {
     let bytes = std::fs::read(path).map_err(|error| {
-        log::debug!("fs_read_xlsx_sheet read({}) failed: {error}", path.display());
+        log::debug!(
+            "fs_read_xlsx_sheet read({}) failed: {error}",
+            path.display()
+        );
         error.to_string()
     })?;
     let archive = Archive::open(bytes, ".xlsx")?;
@@ -274,14 +277,20 @@ fn sheet_names(workbook_xml: &str) -> Vec<String> {
 /// The sheet's own `r:id` names a relationship, and that relationship carries the path - a workbook
 /// written by another tool puts the sheets anywhere it likes, so the path is never guessed from the
 /// sheet's position.
-fn sheet_target(workbook_xml: &str, rels_xml: &str, wanted: &str) -> Result<Option<String>, String> {
+fn sheet_target(
+    workbook_xml: &str,
+    rels_xml: &str,
+    wanted: &str,
+) -> Result<Option<String>, String> {
     let mut relationship_id = None;
     let mut reader = Reader::from_str(workbook_xml);
     reader.config_mut().trim_text(false);
     loop {
         match reader.read_event() {
             Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
-                if local(element.name()) == b"sheet" && attr(&element, b"name").as_deref() == Some(wanted) {
+                if local(element.name()) == b"sheet"
+                    && attr(&element, b"name").as_deref() == Some(wanted)
+                {
                     relationship_id = attr(&element, b"id");
                     break;
                 }
@@ -967,7 +976,10 @@ fn parse_sheet(
                         let index = row_index.take().unwrap_or(0);
                         if !row_cells.is_empty() {
                             if let Some(height) = row_height {
-                                row_heights.push(TrackSize { index, size: height });
+                                row_heights.push(TrackSize {
+                                    index,
+                                    size: height,
+                                });
                             }
                             rows.push(XlsxRow {
                                 index,
@@ -1065,7 +1077,15 @@ fn col_run_of(element: &BytesStart<'_>) -> (u32, u32, f32) {
     let width = attr(element, b"width")
         .and_then(|value| value.parse::<f32>().ok())
         .unwrap_or(0.0);
-    (min, max, if hidden { 0.0 } else { character_width_to_px(width) })
+    (
+        min,
+        max,
+        if hidden {
+            0.0
+        } else {
+            character_width_to_px(width)
+        },
+    )
 }
 
 /// The columns a `<col>` run covers, zero-based. A run wider than the sheet has columns is bounded
@@ -1125,13 +1145,22 @@ fn finish_cell(cell: PendingCell, shared: &[String], styles: &Styles) -> XlsxCel
     let (text, kind, raw) = match cell.kind.as_deref() {
         Some("s") => {
             let index = cell.value.trim().parse::<usize>().unwrap_or(usize::MAX);
-            (shared.get(index).cloned().unwrap_or_default(), CellKind::Text, None)
+            (
+                shared.get(index).cloned().unwrap_or_default(),
+                CellKind::Text,
+                None,
+            )
         }
         Some("inlineStr") => (cell.inline.clone(), CellKind::Text, None),
         // `str` is a formula whose cached result is text rather than a number.
         Some("str") => (cell.value.clone(), CellKind::Text, None),
         Some("b") => (
-            if cell.value.trim() == "1" { "TRUE" } else { "FALSE" }.to_string(),
+            if cell.value.trim() == "1" {
+                "TRUE"
+            } else {
+                "FALSE"
+            }
+            .to_string(),
             CellKind::Boolean,
             None,
         ),
@@ -1442,8 +1471,7 @@ fn tokenize(code: &str) -> Vec<Token> {
                         // `[Red]`, `[$-409]`, `[$￥-804]`, `[>=100]`: a colour, a locale block that
                         // carries a currency symbol, or a condition. The symbol is drawn.
                         if let Some(rest) = inner.strip_prefix('$') {
-                            let symbol: String =
-                                rest.chars().take_while(|c| *c != '-').collect();
+                            let symbol: String = rest.chars().take_while(|c| *c != '-').collect();
                             if !symbol.is_empty() {
                                 tokens.push(Token::Literal(symbol));
                             }
@@ -1467,9 +1495,7 @@ fn tokenize(code: &str) -> Vec<Token> {
             // literal text, and the two are told apart by what follows: `E+00` is not text.
             'e' | 'E' if spells(index, "+") || spells(index, "-") => {
                 tokens.push(Token::Literal(character.to_ascii_uppercase().to_string()));
-                tokens.push(Token::Literal(
-                    characters[index].to_string(),
-                ));
+                tokens.push(Token::Literal(characters[index].to_string()));
                 index += 1;
             }
             other => tokens.push(Token::Literal(other.to_string())),
@@ -1501,9 +1527,9 @@ struct NumericShape {
 /// Reads the shape of a numeric format out of its tokens.
 fn numeric_shape(tokens: &[Token]) -> NumericShape {
     // A scientific code is two numbers: the mantissa before its `E`, and the exponent after.
-    let exponent_at = tokens.iter().position(
-        |token| matches!(token, Token::Literal(text) if text.eq_ignore_ascii_case("E")),
-    );
+    let exponent_at = tokens
+        .iter()
+        .position(|token| matches!(token, Token::Literal(text) if text.eq_ignore_ascii_case("E")));
     let mantissa_end = exponent_at.unwrap_or(tokens.len());
     // `#` and `?` are positions a digit may go in, not digits the format insists on; only `0`
     // forces a place, which is why `#,##0` writes 3 as `3` and not as `003`.
@@ -1611,7 +1637,11 @@ fn render_number(value: f64, tokens: &[Token]) -> String {
             width = exponent_digits
         );
     }
-    let digits = format!("{:.*}", shape.decimals, round_half_away(scaled, shape.decimals));
+    let digits = format!(
+        "{:.*}",
+        shape.decimals,
+        round_half_away(scaled, shape.decimals)
+    );
     let (integer, fraction) = match digits.split_once('.') {
         Some((integer, fraction)) => (integer.to_string(), Some(fraction.to_string())),
         None => (digits, None),
@@ -1802,7 +1832,11 @@ fn render_date(value: f64, tokens: &[Token]) -> String {
                     'h' => {
                         let hour = if am_pm {
                             let hour = hours % 12;
-                            if hour == 0 { 12 } else { hour }
+                            if hour == 0 {
+                                12
+                            } else {
+                                hour
+                            }
                         } else {
                             hours
                         };
@@ -1910,7 +1944,9 @@ mod tests {
             let reference = row_ref.map(|r| format!(r#" r="{r}""#)).unwrap_or_default();
             body.push_str(&format!("<row{reference}>"));
             for (column_ref, kind, value) in cells {
-                let reference = column_ref.map(|c| format!(r#" r="{c}""#)).unwrap_or_default();
+                let reference = column_ref
+                    .map(|c| format!(r#" r="{c}""#))
+                    .unwrap_or_default();
                 let kind = kind.map(|t| format!(r#" t="{t}""#)).unwrap_or_default();
                 body.push_str(&format!("<c{reference}{kind}><v>{value}</v></c>"));
             }
@@ -1933,8 +1969,7 @@ mod tests {
             ("xl/workbook.xml", workbook_xml(&[("S", "rId1")])),
             (
                 "xl/_rels/workbook.xml.rels",
-                rels
-                    .map(str::to_string)
+                rels.map(str::to_string)
                     .unwrap_or_else(|| rels_xml(&[("rId1", "worksheets/sheet1.xml")])),
             ),
             ("xl/worksheets/sheet1.xml", sheet.to_string()),
@@ -2123,7 +2158,11 @@ mod tests {
         );
         // An absolute target, and one written from the part's own folder.
         assert_eq!(
-            relationship_target(&rels_xml(&[("rId1", "/xl/worksheets/sheet1.xml")]), "rId1", "xl"),
+            relationship_target(
+                &rels_xml(&[("rId1", "/xl/worksheets/sheet1.xml")]),
+                "rId1",
+                "xl"
+            ),
             Some("xl/worksheets/sheet1.xml".to_string())
         );
         assert_eq!(
@@ -2188,10 +2227,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("slashes.xlsx");
         let bytes = write_zip(&[
-            (
-                "XL\\Workbook.XML",
-                &workbook_xml(&[("S", "rId1")]),
-            ),
+            ("XL\\Workbook.XML", &workbook_xml(&[("S", "rId1")])),
             ("xl/worksheets/sheet1.xml", &sheet_xml(&[])),
         ]);
         std::fs::write(&file, bytes).unwrap();
@@ -2243,7 +2279,13 @@ mod tests {
     #[test]
     fn a_shared_string_index_that_is_not_there_is_empty_not_a_panic() {
         let sheet = sheet_xml(&[(None, vec![(None, Some("s"), "99")])]);
-        let parts = book(&sheet, Some("<sst><si><t>only</t></si></sst>"), None, None, None);
+        let parts = book(
+            &sheet,
+            Some("<sst><si><t>only</t></si></sst>"),
+            None,
+            None,
+            None,
+        );
         let read = read_book(&parts, "range");
         assert_eq!(read.rows[0].cells[0].text, "");
     }
@@ -2327,9 +2369,8 @@ mod tests {
 
     #[test]
     fn a_sheet_past_the_cell_cap_says_so_and_stops() {
-        let cells: Vec<(Option<&str>, Option<&str>, &str)> = (0..MAX_CELLS + 10)
-            .map(|_| (None, None, "1"))
-            .collect();
+        let cells: Vec<(Option<&str>, Option<&str>, &str)> =
+            (0..MAX_CELLS + 10).map(|_| (None, None, "1")).collect();
         let sheet = sheet_xml(&[(None, cells)]);
         let parts = book(&sheet, None, None, None, None);
         let read = read_book(&parts, "cap");
@@ -2396,7 +2437,8 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_that_says_it_is_only_split_is_not_frozen() {        let sheet = r#"<?xml version="1.0"?><worksheet><sheetViews><sheetView><pane xSplit="1" ySplit="1" state="split"/></sheetView></sheetViews><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#;
+    fn a_pane_that_says_it_is_only_split_is_not_frozen() {
+        let sheet = r#"<?xml version="1.0"?><worksheet><sheetViews><sheetView><pane xSplit="1" ySplit="1" state="split"/></sheetView></sheetViews><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#;
         let parts = book(sheet, None, None, None, None);
         let read = read_book(&parts, "split");
         assert_eq!(read.frozen_rows, 0);
@@ -2645,15 +2687,15 @@ mod tests {
         let noon_and_a_half = 12.5 / 24.0;
         assert_eq!(format_number(noon_and_a_half, Some("h:mm")), "12:30");
         assert_eq!(format_number(noon_and_a_half, Some("h:mm:ss")), "12:30:00");
-        assert_eq!(format_number(noon_and_a_half, Some("h:mm AM/PM")), "12:30 PM");
+        assert_eq!(
+            format_number(noon_and_a_half, Some("h:mm AM/PM")),
+            "12:30 PM"
+        );
         assert_eq!(format_number(noon_and_a_half, Some("hh:mm")), "12:30");
         assert_eq!(format_number(0.25, Some("h:mm AM/PM")), "6:00 AM");
         assert_eq!(format_number(0.0, Some("h:mm AM/PM")), "12:00 AM");
         // A date and a time in one, which is what `m/d/yy h:mm` is for.
-        assert_eq!(
-            format_number(45119.5, Some("m/d/yy h:mm")),
-            "7/12/23 12:00"
-        );
+        assert_eq!(format_number(45119.5, Some("m/d/yy h:mm")), "7/12/23 12:00");
         // The elapsed form counts past the day rather than wrapping at midnight.
         assert_eq!(format_number(1.5, Some("[h]:mm")), "36:00");
         assert_eq!(format_number(0.5, Some("mm:ss")), "00:00");

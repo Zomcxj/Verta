@@ -132,14 +132,10 @@ fn collect(start: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 /// checkout was made.
 fn last_commit_ms(workspace: &WorkspaceEnv, repo: &Path) -> Option<i64> {
     let git_path = repo.to_string_lossy().replace('\\', "/");
-    let seconds: i64 = git_stdout_line_opt(
-        workspace,
-        &git_path,
-        ["log", "-1", "--format=%ct"],
-    )
-    .ok()??
-    .parse()
-    .ok()?;
+    let seconds: i64 = git_stdout_line_opt(workspace, &git_path, ["log", "-1", "--format=%ct"])
+        .ok()??
+        .parse()
+        .ok()?;
     seconds.checked_mul(1000)
 }
 

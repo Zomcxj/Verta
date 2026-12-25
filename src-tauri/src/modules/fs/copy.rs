@@ -3,9 +3,7 @@ use super::{
     mutate::{note_dir_changed, rename_no_replace},
     to_canon,
 };
-use crate::modules::workspace::{
-    authorize_parent, resolve_path, WorkspaceEnv, WorkspaceRegistry,
-};
+use crate::modules::workspace::{authorize_parent, resolve_path, WorkspaceEnv, WorkspaceRegistry};
 use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -170,14 +168,7 @@ fn copy_batch_replacing(
     index: &FileIndexState,
 ) -> Result<CopyResult, String> {
     copy_batch_with(
-        sources,
-        dest_dir,
-        root,
-        workspace,
-        registry,
-        index,
-        false,
-        true,
+        sources, dest_dir, root, workspace, registry, index, false, true,
     )
 }
 

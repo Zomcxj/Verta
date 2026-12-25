@@ -138,7 +138,8 @@ pub(crate) fn describe(path: &Path) -> Result<Attachment, String> {
 /// The bytes of an attachment, base64 encoded, for a transport that carries the file itself.
 pub(crate) fn base64_of(path: &Path) -> Result<String, String> {
     use base64::Engine;
-    let bytes = std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let bytes =
+        std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
@@ -146,8 +147,7 @@ pub(crate) fn base64_of(path: &Path) -> Result<String, String> {
 pub(crate) fn text_of(path: &Path) -> Result<String, String> {
     let bytes =
         std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    String::from_utf8(bytes)
-        .map_err(|_| format!("{} is not UTF-8 text", path.display()))
+    String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8 text", path.display()))
 }
 
 /// A `file:` URL the opencode service can open on this machine.
@@ -163,7 +163,10 @@ pub(crate) fn file_url(path: &Path) -> String {
     }
     for byte in text.bytes() {
         let keep = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'/' | b':' | b'.' | b'-' | b'_' | b'~' | b'$' | b'+' | b'@' | b',');
+            || matches!(
+                byte,
+                b'/' | b':' | b'.' | b'-' | b'_' | b'~' | b'$' | b'+' | b'@' | b','
+            );
         if keep {
             url.push(byte as char);
         } else {

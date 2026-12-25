@@ -23,7 +23,9 @@ pub(crate) fn emu_to_px(emu: f64) -> f32 {
 
 /// The path a ZIP entry is looked up by: forward slashes, lowercase, no leading slash.
 pub(crate) fn normalize(name: &str) -> String {
-    name.replace('\\', "/").trim_start_matches('/').to_lowercase()
+    name.replace('\\', "/")
+        .trim_start_matches('/')
+        .to_lowercase()
 }
 
 /// The archive, open on the bytes that were read.
@@ -51,7 +53,12 @@ impl Archive {
 
     /// One part as text, or `None` when the archive does not have it. A part past `limit` inflated
     /// is refused rather than read, because the size a ZIP declares is not the size it delivers.
-    pub(crate) fn text(&self, path: &str, limit: u64, what: &str) -> Result<Option<String>, String> {
+    pub(crate) fn text(
+        &self,
+        path: &str,
+        limit: u64,
+        what: &str,
+    ) -> Result<Option<String>, String> {
         let Some(index) = self.entries.get(&normalize(path)).copied() else {
             return Ok(None);
         };
@@ -71,7 +78,12 @@ impl Archive {
 
     /// One part's bytes, for the media that is not text. A part past `limit` is skipped rather than
     /// refused: a document whose pictures are too big still has its text.
-    pub(crate) fn bytes(&self, path: &str, limit: u64, what: &str) -> Result<Option<Vec<u8>>, String> {
+    pub(crate) fn bytes(
+        &self,
+        path: &str,
+        limit: u64,
+        what: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
         let Some(index) = self.entries.get(&normalize(path)).copied() else {
             return Ok(None);
         };
@@ -132,11 +144,7 @@ pub(crate) fn resolve_relative(folder: &str, target: &str) -> String {
 ///
 /// `from` is the folder the naming part lives in, and `attribute` is the name of the id attribute -
 /// `Id` in a rels part, `id`/`embed` on the element that uses one.
-pub(crate) fn relationship_target(
-    rels_xml: &str,
-    wanted: &str,
-    from: &str,
-) -> Option<String> {
+pub(crate) fn relationship_target(rels_xml: &str, wanted: &str, from: &str) -> Option<String> {
     let mut reader = quick_xml::Reader::from_str(rels_xml);
     reader.config_mut().trim_text(false);
     loop {
@@ -208,7 +216,10 @@ pub(crate) fn attr_full(element: &BytesStart<'_>, name: &[u8]) -> Option<String>
 }
 
 /// An attribute as a number.
-pub(crate) fn attr_number<T: std::str::FromStr>(element: &BytesStart<'_>, name: &[u8]) -> Option<T> {
+pub(crate) fn attr_number<T: std::str::FromStr>(
+    element: &BytesStart<'_>,
+    name: &[u8],
+) -> Option<T> {
     attr(element, name).and_then(|value| value.trim().parse().ok())
 }
 
@@ -318,7 +329,10 @@ mod tests {
             resolve_relative("ppt", "media/image3.png"),
             "ppt/media/image3.png"
         );
-        assert_eq!(resolve_relative("xl", "worksheets/sheet1.xml"), "xl/worksheets/sheet1.xml");
+        assert_eq!(
+            resolve_relative("xl", "worksheets/sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
+        );
     }
 
     #[test]
@@ -335,7 +349,10 @@ mod tests {
             table.get("rId1").map(String::as_str),
             Some("ppt/slides/slide1.xml")
         );
-        assert_eq!(table.get("rId2").map(String::as_str), Some("ppt/media/a.png"));
+        assert_eq!(
+            table.get("rId2").map(String::as_str),
+            Some("ppt/media/a.png")
+        );
         assert_eq!(
             relationship_target(rels, "rId2", "ppt/slides").as_deref(),
             Some("ppt/media/a.png")

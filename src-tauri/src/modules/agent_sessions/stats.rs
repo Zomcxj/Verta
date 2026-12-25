@@ -100,9 +100,8 @@ pub(crate) fn iso_ms(text: &str) -> Option<i64> {
     if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
         return None;
     }
-    let num = |range: std::ops::Range<usize>| -> Option<i64> {
-        text.get(range)?.parse::<i64>().ok()
-    };
+    let num =
+        |range: std::ops::Range<usize>| -> Option<i64> { text.get(range)?.parse::<i64>().ok() };
     let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
     let (hour, minute, second) = (num(11..13)?, num(14..16)?, num(17..19)?);
     if !(1..=12).contains(&month)
@@ -178,14 +177,19 @@ mod tests {
     #[test]
     fn a_user_message_and_a_usage_less_reply_have_no_tokens() {
         assert_eq!(
-            pi_tokens_of_message(&json!({ "type": "message", "message": { "role": "user", "content": "hi" } })),
+            pi_tokens_of_message(
+                &json!({ "type": "message", "message": { "role": "user", "content": "hi" } })
+            ),
             None
         );
         assert_eq!(
             pi_tokens_of_message(&json!({ "type": "message", "message": { "role": "assistant" } })),
             None
         );
-        assert_eq!(pi_tokens_of_message(&json!({ "type": "session_info" })), None);
+        assert_eq!(
+            pi_tokens_of_message(&json!({ "type": "session_info" })),
+            None
+        );
     }
 
     #[test]

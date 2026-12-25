@@ -226,10 +226,7 @@ impl UsageFileCache {
             Ok(mut file) => {
                 if start > 0 {
                     if let Err(error) = file.seek(SeekFrom::Start(start)) {
-                        failure = Some(format!(
-                            "无法定位会话文件 {}：{error}",
-                            path.display()
-                        ));
+                        failure = Some(format!("无法定位会话文件 {}：{error}", path.display()));
                     }
                 }
                 if failure.is_none() {
@@ -256,10 +253,8 @@ impl UsageFileCache {
                                 }
                             }
                             Err(error) => {
-                                failure = Some(format!(
-                                    "读取会话文件 {} 中断：{error}",
-                                    path.display()
-                                ));
+                                failure =
+                                    Some(format!("读取会话文件 {} 中断：{error}", path.display()));
                                 break;
                             }
                         }
@@ -650,7 +645,11 @@ mod tests {
     }
 
     fn inputs(report: &UsageReadReport) -> Vec<u64> {
-        report.events.iter().map(|event| event.tokens.input).collect()
+        report
+            .events
+            .iter()
+            .map(|event| event.tokens.input)
+            .collect()
     }
 
     #[test]
@@ -731,7 +730,10 @@ mod tests {
         let files = vec![one, two];
         // The first copy wins and the later one is dropped, which is what the readers did while
         // parsing. Add-them-up instead would count one streamed answer twice.
-        assert_eq!(inputs(&cache.read_jsonl("t", &files, None, parse)), [10, 30]);
+        assert_eq!(
+            inputs(&cache.read_jsonl("t", &files, None, parse)),
+            [10, 30]
+        );
     }
 
     #[test]
@@ -757,7 +759,10 @@ mod tests {
         write(&file, "1 10\n5 50\n9 90\n");
         let mut cache = UsageFileCache::default();
         let files = vec![file.clone()];
-        assert_eq!(inputs(&cache.read_jsonl("t", &files, None, parse)), [10, 50, 90]);
+        assert_eq!(
+            inputs(&cache.read_jsonl("t", &files, None, parse)),
+            [10, 50, 90]
+        );
         // The cache holds every event, so narrowing the range afterwards is a filter and not a read.
         assert_eq!(
             inputs(&cache.read_jsonl("t", &files, Some(5), parse)),
@@ -808,7 +813,10 @@ mod tests {
                 Err(error) => (Vec::new(), Some(error.to_string())),
             }
         };
-        assert_eq!(inputs(&cache.read_whole("dsh", &files, None, read)), [10, 20]);
+        assert_eq!(
+            inputs(&cache.read_whole("dsh", &files, None, read)),
+            [10, 20]
+        );
         write(&file, "1 10\n2 20\n3 30\n");
         assert_eq!(
             inputs(&cache.read_whole("dsh", &files, None, read)),

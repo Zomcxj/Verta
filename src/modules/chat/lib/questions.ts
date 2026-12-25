@@ -132,6 +132,7 @@ export function claudeFields(input: unknown): QuestionField[] {
   }
   const questions: unknown[] = input.questions;
   const fields: QuestionField[] = [];
+  const titles = new Set<string>();
   for (const question of questions) {
     if (
       !question || typeof question !== "object" || !("question" in question) ||
@@ -140,6 +141,8 @@ export function claudeFields(input: unknown): QuestionField[] {
     ) {
       return [];
     }
+    if (titles.has(question.question)) return [];
+    titles.add(question.question);
     const options: QuestionOption[] = [];
     const entries: unknown[] = question.options;
     for (const item of entries) {
@@ -185,6 +188,7 @@ export function completeAnswer(
   // A field the card does not draw is not a question the reader can answer, so it is not asked for
   // and not sent either.
   const asked = fields.filter((field) => !field.hidden);
+  if (asked.length === 0) return null;
   const answer = formAnswer(asked, values);
   if (answer === null) return null;
   return asked.every((field) => field.key in answer) ? answer : null;

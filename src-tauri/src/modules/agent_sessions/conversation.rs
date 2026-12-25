@@ -39,6 +39,8 @@ const MAX_PAGE: u32 = 200;
 #[serde(rename_all = "camelCase")]
 pub struct Block {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
     /// "user" | "assistant" | "tool"
     pub role: String,
     /// "text" | "reasoning" | "tool" | "file" | "patch" | "unknown"
@@ -113,14 +115,37 @@ pub fn opencode_page(
 ) -> Result<ConversationPage, String> {
     let conn = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| format!("cannot open the opencode store: {error}"))?;
-    let (before_ms, before_id) = split_cursor(cursor);
+    let (mut before_ms, mut before_id) = split_cursor(cursor);
     let has_v2 = table_exists(&conn, "session_message");
     let has_v2_parts = table_exists(&conn, "session_part");
+    // A recalled turn is not deleted from the store: the service marks the session with the message
+    // the conversation was rolled back to, and its own terminal stops drawing from there. This page
+    // has to stop there too - measured on this machine, a pane that ignored the marker showed a
+    // message the terminal beside it had already dropped as gone, and the two views of one session
+    // read as two different conversations.
+    let revert = revert_boundary(&conn, session_id);
+    // The marker is the page's first cursor: asking for "newer than everything" from a rolled-back
+    // session means asking for what precedes the rollback, so the window fills from there and
+    // paging older keeps working. Filtering afterwards would leave a short page - or an empty one
+    // that claims there is nothing older, which is a conversation the reader cannot scroll back to.
+    if cursor.is_none() {
+        if let Some((at_ms, at_id)) = &revert {
+            before_ms = Some(*at_ms);
+            before_id = Some(at_id.clone());
+        }
+    }
     // One more than the page, so "is there an older one" is answered by the query rather than
     // guessed from a full page.
     let want = i64::from(limit) + 1;
 
-    let mut heads = v2_heads(&conn, session_id, before_ms, before_id.as_deref(), want, has_v2)?;
+    let mut heads = v2_heads(
+        &conn,
+        session_id,
+        before_ms,
+        before_id.as_deref(),
+        want,
+        has_v2,
+    )?;
     heads.extend(v1_heads(
         &conn,
         session_id,
@@ -135,12 +160,17 @@ pub fn opencode_page(
             .cmp(&left.at_ms)
             .then_with(|| right.id.cmp(&left.id))
     });
+    // The boundary belongs to the current model: an id the store cannot place there is not one this
+    // page can cut at, and dropping rows on a guess is worse than showing them. What survives is
+    // everything the boundary sorts after - the messages written before the rollback - so an older
+    // page keeps all of itself and a page reaching past the boundary keeps only its tail.
+    if let Some((at_ms, at_id)) = revert {
+        heads.retain(|head| (head.at_ms, &head.id) < (at_ms, &at_id));
+    }
 
     let has_more = heads.len() as i64 > i64::from(limit);
     heads.truncate(limit as usize);
-    let next_cursor = heads
-        .last()
-        .map(|head| join_cursor(head.at_ms, &head.id));
+    let next_cursor = heads.last().map(|head| join_cursor(head.at_ms, &head.id));
     heads.reverse();
 
     let mut blocks = Vec::new();
@@ -153,6 +183,50 @@ pub fn opencode_page(
         next_cursor,
         pi_settings: None,
     })
+}
+
+/// The message a session was rolled back to, from the marker the service keeps on the session.
+///
+/// `session_v2.revert` is `{"messageID": "msg_…", "files": [...]}`, written by the service's own
+/// revert; the message it names is where the conversation now ends, and it is the one the reader
+/// re-edits. Every model of the store gets asked, because the marker outlives the schema change and
+/// a session may carry it either way. The message's own stamp comes back with it: the page is a
+/// window, so the boundary is compared by time rather than looked up among the rows on screen.
+fn revert_boundary(conn: &Connection, session_id: &str) -> Option<(i64, String)> {
+    for table in ["session_v2", "session"] {
+        if !table_exists(conn, table) {
+            continue;
+        }
+        let Ok(raw) = conn.query_row(
+            &format!("SELECT revert FROM {table} WHERE id = ?1"),
+            [session_id],
+            |row| row.get::<_, Option<String>>(0),
+        ) else {
+            continue;
+        };
+        let Some(raw) = raw.filter(|text| !text.trim().is_empty()) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(message) = value["messageID"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        for body in ["session_message", "message"] {
+            if !table_exists(conn, body) {
+                continue;
+            }
+            if let Ok(at_ms) = conn.query_row(
+                &format!("SELECT time_created FROM {body} WHERE id = ?1"),
+                [message],
+                |row| row.get::<_, i64>(0),
+            ) {
+                return Some((at_ms, message.to_string()));
+            }
+        }
+    }
+    None
 }
 
 fn table_exists(conn: &Connection, name: &str) -> bool {
@@ -318,7 +392,8 @@ fn expand_v1(
         })
         .map_err(|error| format!("cannot read the opencode store: {error}"))?;
     for row in rows {
-        let (id, at_ms, data) = row.map_err(|error| format!("cannot read the opencode store: {error}"))?;
+        let (id, at_ms, data) =
+            row.map_err(|error| format!("cannot read the opencode store: {error}"))?;
         let Ok(part) = serde_json::from_str::<Value>(&data) else {
             continue;
         };
@@ -348,6 +423,7 @@ fn expand_v2(
             if !text.is_empty() {
                 out.push(Block {
                     id: format!("{}:text", head.id),
+                    turn_id: None,
                     role: "user".to_string(),
                     kind: "text".to_string(),
                     at_ms: head.at_ms,
@@ -360,6 +436,7 @@ fn expand_v2(
                 for (index, file) in files.iter().enumerate() {
                     out.push(Block {
                         id: format!("{}:file:{index}", head.id),
+                        turn_id: None,
                         role: "user".to_string(),
                         kind: "file".to_string(),
                         at_ms: head.at_ms,
@@ -403,6 +480,7 @@ fn expand_v2(
                 .to_string();
             out.push(Block {
                 id: format!("{}:task", head.id),
+                turn_id: None,
                 role: "tool".to_string(),
                 kind: "tool".to_string(),
                 at_ms: head.at_ms,
@@ -431,6 +509,7 @@ fn expand_v2(
         }
         _ => out.push(Block {
             id: format!("{}:unknown", head.id),
+            turn_id: None,
             role: kind.to_string(),
             kind: "unknown".to_string(),
             at_ms: head.at_ms,
@@ -443,9 +522,9 @@ fn expand_v2(
 
 /// The parts of a message that keeps them in the other table.
 fn expand_v2_parts(conn: &Connection, head: &MessageHead, out: &mut Vec<Block>) {
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT ordinal, data FROM session_part WHERE message_id = ?1 ORDER BY ordinal",
-    ) else {
+    let Ok(mut stmt) = conn
+        .prepare("SELECT ordinal, data FROM session_part WHERE message_id = ?1 ORDER BY ordinal")
+    else {
         return;
     };
     let Ok(rows) = stmt.query_map([&head.id], |row| {
@@ -470,6 +549,7 @@ fn item_block(id: &str, role: &str, at_ms: i64, item: &Value, raw: &str) -> Opti
     let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
     let plain = |kind: &str, role: &str, text: Option<String>| Block {
         id: id.to_string(),
+        turn_id: None,
         role: role.to_string(),
         kind: kind.to_string(),
         at_ms,
@@ -497,6 +577,7 @@ fn item_block(id: &str, role: &str, at_ms: i64, item: &Value, raw: &str) -> Opti
         "patch" => plain("patch", role, Some(patch_files(item))),
         _ => Block {
             id: id.to_string(),
+            turn_id: None,
             role: role.to_string(),
             kind: "unknown".to_string(),
             at_ms,
@@ -511,6 +592,7 @@ fn tool_block(id: &str, at_ms: i64, item: &Value) -> Block {
     let state = item.get("state").cloned().unwrap_or(Value::Null);
     Block {
         id: id.to_string(),
+        turn_id: None,
         role: "tool".to_string(),
         kind: "tool".to_string(),
         at_ms,
@@ -582,8 +664,12 @@ fn tool_output(state: &Value) -> Option<String> {
 /// What a file is, from either model's attachment shape. The payload is never included.
 fn file_label(file: &Value) -> String {
     match (
-        file.get("name").or_else(|| file.get("filename")).and_then(Value::as_str),
-        file["mime"].as_str().or_else(|| image_uri(file).map(|(_, mime)| mime)),
+        file.get("name")
+            .or_else(|| file.get("filename"))
+            .and_then(Value::as_str),
+        file["mime"]
+            .as_str()
+            .or_else(|| image_uri(file).map(|(_, mime)| mime)),
     ) {
         (Some(name), Some(mime)) => format!("{name} ({mime})"),
         (Some(name), None) => name.to_string(),
@@ -609,8 +695,14 @@ fn image_url_of(file: &Value) -> Option<String> {
 }
 
 fn image_uri(file: &Value) -> Option<(&str, &str)> {
-    for url in [file["url"].as_str(), file["uri"].as_str()].into_iter().flatten() {
-        if let Some((header, body)) = url.strip_prefix("data:").and_then(|url| url.split_once(',')) {
+    for url in [file["url"].as_str(), file["uri"].as_str()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some((header, body)) = url
+            .strip_prefix("data:")
+            .and_then(|url| url.split_once(','))
+        {
             let mime = header.split(';').next().unwrap_or_default();
             if image_mime(mime) && !body.is_empty() {
                 return Some((url, mime));
@@ -622,9 +714,10 @@ fn image_uri(file: &Value) -> Option<(&str, &str)> {
 
 fn image_mime(mime: &str) -> bool {
     mime.strip_prefix("image/").is_some_and(|subtype| {
-        !subtype.is_empty() && subtype.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'-' | b'_')
-        })
+        !subtype.is_empty()
+            && subtype.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'-' | b'_')
+            })
     })
 }
 
@@ -678,16 +771,33 @@ fn pi_page_at(path: &Path, cursor: Option<&str>, limit: u32) -> Result<Conversat
             let mut current = Some(entry);
             while let Some(node) = current {
                 branch.push(node);
-                current = node.get("parentId").and_then(Value::as_str).and_then(|id| by_id.get(id).copied());
+                current = node
+                    .get("parentId")
+                    .and_then(Value::as_str)
+                    .and_then(|id| by_id.get(id).copied());
             }
             branch.reverse();
-            let end = branch.iter().filter(|node| pi_entry_is_visible(node)).count();
+            let end = branch
+                .iter()
+                .filter(|node| pi_entry_is_visible(node))
+                .count();
             (Some(entry), Some(end))
         }
-        None => (entries.iter().rev().find(|entry| entry["type"] != "session" && entry["id"].is_string()), None),
+        None => (
+            entries
+                .iter()
+                .rev()
+                .find(|entry| entry["type"] != "session" && entry["id"].is_string()),
+            None,
+        ),
     };
     let Some(leaf) = leaf else {
-        return Ok(ConversationPage { blocks: Vec::new(), has_more: false, next_cursor: None, pi_settings: None });
+        return Ok(ConversationPage {
+            blocks: Vec::new(),
+            has_more: false,
+            next_cursor: None,
+            pi_settings: None,
+        });
     };
     let mut branch = Vec::new();
     let mut branch_ids = HashMap::new();
@@ -695,7 +805,10 @@ fn pi_page_at(path: &Path, cursor: Option<&str>, limit: u32) -> Result<Conversat
     while let Some(entry) = current {
         branch.push(entry);
         branch_ids.insert(entry["id"].as_str().unwrap_or_default(), entry);
-        current = entry.get("parentId").and_then(Value::as_str).and_then(|id| by_id.get(id).copied());
+        current = entry
+            .get("parentId")
+            .and_then(Value::as_str)
+            .and_then(|id| by_id.get(id).copied());
     }
     branch.reverse();
     let pi_settings = cursor.is_none().then(|| pi_history_settings(&branch));
@@ -707,7 +820,9 @@ fn pi_page_at(path: &Path, cursor: Option<&str>, limit: u32) -> Result<Conversat
     let end = end.unwrap_or(visible.len()).min(visible.len());
     let start = end.saturating_sub(take);
     let page = &visible[start..end];
-    let next_cursor = start.checked_sub(1).and_then(|index| visible[index].get("id")?.as_str().map(str::to_string));
+    let next_cursor = start
+        .checked_sub(1)
+        .and_then(|index| visible[index].get("id")?.as_str().map(str::to_string));
     Ok(ConversationPage {
         blocks: pi_blocks(page, &branch_ids),
         has_more: start > 0,
@@ -717,7 +832,11 @@ fn pi_page_at(path: &Path, cursor: Option<&str>, limit: u32) -> Result<Conversat
 }
 
 fn pi_history_settings(branch: &[&Value]) -> PiHistorySettings {
-    let mut settings = PiHistorySettings { provider: None, model: None, thinking_level: None };
+    let mut settings = PiHistorySettings {
+        provider: None,
+        model: None,
+        thinking_level: None,
+    };
     for entry in branch {
         let (provider, model) = match entry["type"].as_str() {
             Some("model_change") => (&entry["provider"], &entry["modelId"]),
@@ -742,7 +861,10 @@ fn pi_history_settings(branch: &[&Value]) -> PiHistorySettings {
 
 fn pi_entry_is_visible(entry: &Value) -> bool {
     match entry.get("type").and_then(Value::as_str) {
-        Some("message") => matches!(entry.pointer("/message/role").and_then(Value::as_str), Some("user" | "assistant" | "toolResult")),
+        Some("message") => matches!(
+            entry.pointer("/message/role").and_then(Value::as_str),
+            Some("user" | "assistant" | "toolResult")
+        ),
         Some("compaction") => true,
         _ => false,
     }
@@ -758,7 +880,12 @@ fn pi_blocks(entries: &[&Value], branch: &HashMap<&str, &Value>) -> Vec<Block> {
                     id.to_string(),
                     (
                         pi_tool_result_text(&message["content"]),
-                        if message["isError"].as_bool() == Some(true) { "error" } else { "completed" }.to_string(),
+                        if message["isError"].as_bool() == Some(true) {
+                            "error"
+                        } else {
+                            "completed"
+                        }
+                        .to_string(),
                     ),
                 );
             }
@@ -767,7 +894,20 @@ fn pi_blocks(entries: &[&Value], branch: &HashMap<&str, &Value>) -> Vec<Block> {
     let mut blocks = Vec::new();
     for entry in entries {
         if entry.get("type").and_then(Value::as_str) == Some("compaction") {
-            blocks.push(Block { id: format!("{}:compaction", entry["id"].as_str().unwrap_or("")), role: "assistant".into(), kind: "text".into(), at_ms: entry.get("timestamp").and_then(Value::as_str).and_then(super::stats::iso_ms).unwrap_or(0), text: entry["summary"].as_str().map(str::to_string), tool: None, raw: None });
+            blocks.push(Block {
+                id: format!("{}:compaction", entry["id"].as_str().unwrap_or("")),
+                turn_id: None,
+                role: "assistant".into(),
+                kind: "text".into(),
+                at_ms: entry
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(super::stats::iso_ms)
+                    .unwrap_or(0),
+                text: entry["summary"].as_str().map(str::to_string),
+                tool: None,
+                raw: None,
+            });
             continue;
         }
         let message = &entry["message"];
@@ -776,23 +916,113 @@ fn pi_blocks(entries: &[&Value], branch: &HashMap<&str, &Value>) -> Vec<Block> {
         if message["role"].as_str() == Some("toolResult") {
             continue;
         }
-        let role = match message["role"].as_str().unwrap_or("") { "user" => "user", "assistant" => "assistant", _ => continue };
+        let role = match message["role"].as_str().unwrap_or("") {
+            "user" => "user",
+            "assistant" => "assistant",
+            _ => continue,
+        };
         let id = entry["id"].as_str().unwrap_or("");
-        let at_ms = entry.get("timestamp").and_then(Value::as_str).and_then(super::stats::iso_ms).or_else(|| message["timestamp"].as_i64()).unwrap_or(0);
+        let at_ms = entry
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(super::stats::iso_ms)
+            .or_else(|| message["timestamp"].as_i64())
+            .unwrap_or(0);
         let mut push_content = |index: usize, item: &Value| {
             let kind = item["type"].as_str().unwrap_or("text");
             match kind {
-                "text" => if let Some(text) = item["text"].as_str() { blocks.push(Block { id: format!("{id}:{index}"), role: role.into(), kind: "text".into(), at_ms, text: Some(text.into()), tool: None, raw: None }); },
-                "thinking" => if let Some(text) = item["thinking"].as_str() { blocks.push(Block { id: format!("{id}:{index}"), role: "assistant".into(), kind: "reasoning".into(), at_ms, text: Some(text.into()), tool: None, raw: None }); },
-                "image" => blocks.push(Block { id: format!("{id}:{index}"), role: role.into(), kind: "file".into(), at_ms, text: Some(format!("image ({})", item["mimeType"].as_str().unwrap_or("image/unknown"))), tool: None, raw: Some(item.to_string()) }),
-                "toolCall" => { let call = item["id"].as_str().unwrap_or(""); let result = results.get(call); blocks.push(Block { id: format!("{id}:{index}"), role: "tool".into(), kind: "tool".into(), at_ms, text: None, tool: Some(ToolBlock { name: item["name"].as_str().unwrap_or("tool").into(), status: result.map(|entry| entry.1.clone()).unwrap_or_else(|| "pending".into()), input: item.get("arguments").map(Value::to_string), output: result.map(|entry| entry.0.clone()), child_session_id: None }), raw: None }); },
+                "text" => {
+                    if let Some(text) = item["text"].as_str() {
+                        blocks.push(Block {
+                            id: format!("{id}:{index}"),
+                            turn_id: None,
+                            role: role.into(),
+                            kind: "text".into(),
+                            at_ms,
+                            text: Some(text.into()),
+                            tool: None,
+                            raw: None,
+                        });
+                    }
+                }
+                "thinking" => {
+                    if let Some(text) = item["thinking"].as_str() {
+                        blocks.push(Block {
+                            id: format!("{id}:{index}"),
+                            turn_id: None,
+                            role: "assistant".into(),
+                            kind: "reasoning".into(),
+                            at_ms,
+                            text: Some(text.into()),
+                            tool: None,
+                            raw: None,
+                        });
+                    }
+                }
+                "image" => blocks.push(Block {
+                    id: format!("{id}:{index}"),
+                    turn_id: None,
+                    role: role.into(),
+                    kind: "file".into(),
+                    at_ms,
+                    text: Some(format!(
+                        "image ({})",
+                        item["mimeType"].as_str().unwrap_or("image/unknown")
+                    )),
+                    tool: None,
+                    raw: Some(item.to_string()),
+                }),
+                "toolCall" => {
+                    let call = item["id"].as_str().unwrap_or("");
+                    let result = results.get(call);
+                    blocks.push(Block {
+                        id: format!("{id}:{index}"),
+                        turn_id: None,
+                        role: "tool".into(),
+                        kind: "tool".into(),
+                        at_ms,
+                        text: None,
+                        tool: Some(ToolBlock {
+                            name: item["name"].as_str().unwrap_or("tool").into(),
+                            status: result
+                                .map(|entry| entry.1.clone())
+                                .unwrap_or_else(|| "pending".into()),
+                            input: item.get("arguments").map(Value::to_string),
+                            output: result.map(|entry| entry.0.clone()),
+                            child_session_id: None,
+                        }),
+                        raw: None,
+                    });
+                }
                 _ => {}
             }
         };
         match &message["content"] {
-            Value::String(text) => blocks.push(Block { id: format!("{id}:0"), role: role.into(), kind: "text".into(), at_ms, text: Some(text.clone()), tool: None, raw: None }),
-            Value::Array(items) => for (index, item) in items.iter().enumerate() { push_content(index, item); },
-            _ if role == "tool" => blocks.push(Block { id: format!("{id}:0"), role: "tool".into(), kind: "text".into(), at_ms, text: Some(message["content"].as_str().unwrap_or("").into()), tool: None, raw: None }),
+            Value::String(text) => blocks.push(Block {
+                id: format!("{id}:0"),
+                turn_id: None,
+                role: role.into(),
+                kind: "text".into(),
+                at_ms,
+                text: Some(text.clone()),
+                tool: None,
+                raw: None,
+            }),
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    push_content(index, item);
+                }
+            }
+            _ if role == "tool" => blocks.push(Block {
+                id: format!("{id}:0"),
+                turn_id: None,
+                role: "tool".into(),
+                kind: "text".into(),
+                at_ms,
+                text: Some(message["content"].as_str().unwrap_or("").into()),
+                tool: None,
+                raw: None,
+            }),
             _ => {}
         }
     }
@@ -849,7 +1079,10 @@ pub fn claude_page(
     let file_length = std::fs::metadata(&path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?
         .len();
-    let length = cursor.and_then(|text| text.parse::<u64>().ok()).unwrap_or(file_length).min(file_length);
+    let length = cursor
+        .and_then(|text| text.parse::<u64>().ok())
+        .unwrap_or(file_length)
+        .min(file_length);
     let mut window: u64 = 1 << 20;
     loop {
         let start = length.saturating_sub(window);
@@ -858,10 +1091,12 @@ pub fn claude_page(
         file.seek(SeekFrom::Start(start))
             .map_err(|error| format!("cannot seek {}: {error}", path.display()))?;
         let mut bytes = Vec::new();
-        file.take(length - start).read_to_end(&mut bytes)
+        file.take(length - start)
+            .read_to_end(&mut bytes)
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
         let mut offset = start;
-        let lines: Vec<_> = bytes.split_inclusive(|byte| *byte == b'\n')
+        let lines: Vec<_> = bytes
+            .split_inclusive(|byte| *byte == b'\n')
             .map(|line| {
                 let position = offset;
                 offset += line.len() as u64;
@@ -990,9 +1225,16 @@ fn claude_line_blocks(
     results: &HashMap<String, (String, String)>,
 ) -> Vec<Block> {
     let mut out = Vec::new();
-    let mut push = |kind: &str, role: &str, text: Option<String>, tool: Option<ToolBlock>, raw: Option<String>, index: usize| {
+    let mut nested_images = Vec::new();
+    let mut push = |kind: &str,
+                    role: &str,
+                    text: Option<String>,
+                    tool: Option<ToolBlock>,
+                    raw: Option<String>,
+                    index: usize| {
         out.push(Block {
             id: format!("{id_base}-{index}"),
+            turn_id: None,
             role: role.to_string(),
             kind: kind.to_string(),
             at_ms,
@@ -1017,7 +1259,9 @@ fn claude_line_blocks(
                     "thinking" => push(
                         "reasoning",
                         kind,
-                        item.get("thinking").and_then(Value::as_str).map(str::to_string),
+                        item.get("thinking")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                         None,
                         None,
                         index,
@@ -1063,12 +1307,44 @@ fn claude_line_blocks(
                             index,
                         );
                     }
+                    "tool_result" => {
+                        if let Some(images) = item["content"].as_array() {
+                            for (image_index, image) in images.iter().enumerate() {
+                                if image["type"].as_str() != Some("image") {
+                                    continue;
+                                }
+                                let mime = image["source"]["media_type"]
+                                    .as_str()
+                                    .unwrap_or("image/png");
+                                nested_images.push(Block {
+                                    id: format!("{id_base}-{index}:image:{image_index}"),
+                                    turn_id: None,
+                                    role: kind.to_string(),
+                                    kind: "file".to_string(),
+                                    at_ms,
+                                    text: Some(format!("image ({mime})")),
+                                    tool: None,
+                                    raw: None,
+                                });
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
         }
         _ => {}
     }
+    drop(push);
+    out.extend(nested_images);
+    out.sort_by_key(|block| {
+        block
+            .id
+            .strip_prefix(&format!("{id_base}-"))
+            .and_then(|suffix| suffix.split(':').next())
+            .and_then(|index| index.parse::<usize>().ok())
+            .unwrap_or(usize::MAX)
+    });
     out
 }
 
@@ -1108,6 +1384,14 @@ pub async fn conversation_image(
 ) -> Result<Option<String>, String> {
     super::delete::validate_session_id(&session_id)?;
     match tool.as_str() {
+        "codex" => {
+            let db =
+                super::codex::default_db_path().ok_or("cannot locate the Codex thread database")?;
+            crate::modules::fs::blocking(move || {
+                super::codex_history::image(&db, &session_id, &block_id).map(Some)
+            })
+            .await
+        }
         "pi" => {
             let root = super::pi::default_root()
                 .ok_or("cannot locate the home directory, so the pi store is unknown")?;
@@ -1118,13 +1402,10 @@ pub async fn conversation_image(
             .await
         }
         "opencode" => {
-            let store = super::opencode::default_db_path().ok_or(
-                "cannot locate the home directory, so the opencode store is unknown",
-            )?;
-            crate::modules::fs::blocking(move || {
-                opencode_image(&store, &session_id, &block_id)
-            })
-            .await
+            let store = super::opencode::default_db_path()
+                .ok_or("cannot locate the home directory, so the opencode store is unknown")?;
+            crate::modules::fs::blocking(move || opencode_image(&store, &session_id, &block_id))
+                .await
         }
         "claude" => {
             let root = dirs::home_dir()
@@ -1136,7 +1417,11 @@ pub async fn conversation_image(
     }
 }
 
-fn opencode_image(store: &Path, session_id: &str, block_id: &str) -> Result<Option<String>, String> {
+fn opencode_image(
+    store: &Path,
+    session_id: &str,
+    block_id: &str,
+) -> Result<Option<String>, String> {
     let conn = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| format!("cannot open the opencode store: {error}"))?;
     let target = block_id.rsplit_once(':').and_then(|(prefix, index)| {
@@ -1170,7 +1455,10 @@ fn opencode_image(store: &Path, session_id: &str, block_id: &str) -> Result<Opti
         ),
         _ => return Ok(None),
     };
-    let Some(body) = row.optional().map_err(|error| format!("cannot read the opencode store: {error}"))? else {
+    let Some(body) = row
+        .optional()
+        .map_err(|error| format!("cannot read the opencode store: {error}"))?
+    else {
         return Ok(None);
     };
     let Ok(part) = serde_json::from_str::<Value>(&body) else {
@@ -1181,19 +1469,15 @@ fn opencode_image(store: &Path, session_id: &str, block_id: &str) -> Result<Opti
         return Ok(image_url_of(&part[field][index]));
     }
     Ok(image_url_of(&part).or_else(|| {
-        part["state"]["content"].as_array()?.iter()
+        part["state"]["content"]
+            .as_array()?
+            .iter()
             .filter(|item| item["type"].as_str() == Some("file"))
             .find_map(image_url_of)
     }))
 }
 
 fn claude_image(root: &Path, session_id: &str, block_id: &str) -> Result<Option<String>, String> {
-    let Some((id, index)) = block_id.rsplit_once('-') else {
-        return Ok(None);
-    };
-    let Ok(index) = index.parse::<usize>() else {
-        return Ok(None);
-    };
     let Some(path) = claude_transcript(root, session_id) else {
         return Ok(None);
     };
@@ -1208,8 +1492,27 @@ fn claude_image(root: &Path, session_id: &str, block_id: &str) -> Result<Option<
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        let item = &value["message"]["content"][index];
-        if item["type"].as_str() == Some("image") && claude_line_id(&value, &line) == id {
+        let line_id = claude_line_id(&value, &line);
+        let Some(suffix) = block_id.strip_prefix(&format!("{line_id}-")) else {
+            continue;
+        };
+        let content = value["message"]["content"].as_array();
+        let Some(content) = content else { continue };
+        let image = if let Some((outer, nested)) = suffix.split_once(":image:") {
+            let (Ok(outer), Ok(nested)) = (outer.parse::<usize>(), nested.parse::<usize>()) else {
+                continue;
+            };
+            content
+                .get(outer)
+                .filter(|item| item["type"].as_str() == Some("tool_result"))
+                .and_then(|item| item["content"].as_array()?.get(nested))
+        } else {
+            let Ok(index) = suffix.parse::<usize>() else {
+                continue;
+            };
+            content.get(index)
+        };
+        if let Some(item) = image.filter(|item| item["type"].as_str() == Some("image")) {
             let source = &item["source"];
             return Ok(source["data"].as_str().and_then(|data| {
                 image_data_url(source["media_type"].as_str().unwrap_or("image/png"), data)
@@ -1236,10 +1539,20 @@ fn persisted_block_ids(block_ids: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn write_jsonl(path: &Path, entries: &[Value]) -> Result<(), String> {
+/// Write whole JSONL lines back, keeping every raw line the recall did not rewrite.
+///
+/// A recall removes one turn and, for pi, relinks the entries below it. The rest of the file is
+/// the reader's content: a line this build cannot parse, or a truncated tail left by a crash,
+/// is copied through as it was rather than dropped because it was not understood.
+fn write_jsonl_lines(path: &Path, lines: &[String], trailing_newline: bool) -> Result<(), String> {
     let mut out = String::new();
-    for entry in entries {
-        out.push_str(&entry.to_string());
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if trailing_newline && !lines.is_empty() {
         out.push('\n');
     }
     let mut temporary = path.to_path_buf();
@@ -1248,6 +1561,16 @@ fn write_jsonl(path: &Path, entries: &[Value]) -> Result<(), String> {
         .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
     std::fs::rename(&temporary, path)
         .map_err(|error| format!("cannot replace {}: {error}", path.display()))
+}
+
+/// Split a JSONL file into its original line strings, keeping whether it ended with a newline.
+fn raw_lines(content: &str) -> (Vec<&str>, bool) {
+    let trailing_newline = content.ends_with('\n');
+    let mut lines: Vec<&str> = content.split('\n').collect();
+    if trailing_newline {
+        lines.pop();
+    }
+    (lines, trailing_newline)
 }
 
 fn opencode_recall(store: &Path, _session_id: &str, block_ids: &[String]) -> Result<usize, String> {
@@ -1340,39 +1663,47 @@ fn row_exists(conn: &Connection, sql: &str, id: &str) -> Result<bool, String> {
 
 fn claude_recall(root: &Path, session_id: &str, block_ids: &[String]) -> Result<usize, String> {
     let Some(path) = claude_transcript(root, session_id) else {
-        return Ok(0);
+        return Err("the Claude transcript for this session was not found".to_string());
     };
     let content = std::fs::read_to_string(&path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    let lines: Vec<&str> = content.lines().collect();
+    let (lines, trailing_newline) = raw_lines(&content);
+    let parsed: Vec<Option<Value>> = lines
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
     let mut remove = HashSet::new();
+    let mut matched = HashSet::new();
     let mut calls = HashSet::new();
-    for (index, line) in lines.iter().enumerate() {
-        let value = serde_json::from_str::<Value>(line).unwrap_or(Value::Null);
-        let id = claude_line_id(&value, line);
-        if block_ids
-            .iter()
-            .any(|block| block == &id || block.strip_prefix(&format!("{id}-")).is_some())
-        {
-            remove.insert(index);
-            if let Some(content) = value["message"]["content"].as_array() {
-                for item in content {
-                    if item["type"].as_str() == Some("tool_use") {
-                        if let Some(call) = item["id"].as_str() {
-                            calls.insert(call.to_string());
+    for (index, value) in parsed.iter().enumerate() {
+        let Some(value) = value else { continue };
+        let id = claude_line_id(value, lines[index]);
+        for block in block_ids {
+            if block == &id || block.strip_prefix(&format!("{id}-")).is_some() {
+                matched.insert(block.clone());
+                remove.insert(index);
+                if let Some(content) = value["message"]["content"].as_array() {
+                    for item in content {
+                        if item["type"].as_str() == Some("tool_use") {
+                            if let Some(call) = item["id"].as_str() {
+                                calls.insert(call.to_string());
+                            }
                         }
                     }
                 }
             }
         }
     }
+    if matched.is_empty() {
+        return Err("the Claude transcript has no record of the block being recalled".to_string());
+    }
     // A tool's result is written as a later user line. It is not a message the reader typed, and
     // leaving it behind would leave the answer's machinery half in the transcript.
-    for (index, line) in lines.iter().enumerate() {
+    for (index, value) in parsed.iter().enumerate() {
         if remove.contains(&index) {
             continue;
         }
-        let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
+        let Some(value) = value else { continue };
         let answers = value["message"]["content"]
             .as_array()
             .map(|content| {
@@ -1389,80 +1720,275 @@ fn claude_recall(root: &Path, session_id: &str, block_ids: &[String]) -> Result<
             remove.insert(index);
         }
     }
-    if remove.is_empty() {
-        return Ok(0);
-    }
-    let kept: Vec<Value> = lines
+    let kept: Vec<String> = lines
         .iter()
         .enumerate()
         .filter(|(index, _)| !remove.contains(index))
-        .filter_map(|(_, line)| serde_json::from_str::<Value>(line).ok())
+        .map(|(_, line)| (*line).to_string())
         .collect();
-    write_jsonl(&path, &kept)?;
+    write_jsonl_lines(&path, &kept, trailing_newline)?;
     Ok(remove.len())
+}
+
+// Match the reader's active branch. Call IDs can recur on sibling branches or later turns.
+fn pi_include_folded_results(parsed: &[Option<Value>], remove: &mut HashSet<usize>) {
+    let by_id: HashMap<_, _> = parsed
+        .iter()
+        .flatten()
+        .filter_map(|entry| Some((entry["id"].as_str()?, entry)))
+        .collect();
+    let mut current = parsed
+        .iter()
+        .rev()
+        .flatten()
+        .find(|entry| entry["type"] != "session" && entry["id"].is_string());
+    let mut branch = Vec::new();
+    let mut seen = HashSet::new();
+    while let Some(entry) = current {
+        let Some(id) = entry["id"].as_str() else {
+            break;
+        };
+        if !seen.insert(id) {
+            break;
+        }
+        branch.push((
+            parsed
+                .iter()
+                .position(|candidate| {
+                    candidate
+                        .as_ref()
+                        .is_some_and(|candidate| std::ptr::eq(candidate, entry))
+                })
+                .unwrap_or(usize::MAX),
+            id,
+            entry,
+        ));
+        current = entry["parentId"]
+            .as_str()
+            .and_then(|parent| by_id.get(parent).copied());
+    }
+    let mut pending = HashSet::new();
+    for (index, _id, entry) in branch.into_iter().rev() {
+        if entry["type"] != "message" {
+            continue;
+        }
+        let message = &entry["message"];
+        if message["role"] == "toolResult" {
+            if message["toolCallId"]
+                .as_str()
+                .is_some_and(|call| pending.remove(call))
+            {
+                remove.insert(index);
+            }
+            continue;
+        }
+        pending.clear();
+        if message["role"] == "assistant" && remove.contains(&index) {
+            if let Some(items) = message["content"].as_array() {
+                pending.extend(
+                    items
+                        .iter()
+                        .filter(|item| item["type"] == "toolCall")
+                        .filter_map(|item| item["id"].as_str())
+                        .filter(|call| !call.is_empty()),
+                );
+            }
+        }
+    }
 }
 
 fn pi_recall(root: &Path, session_id: &str, block_ids: &[String]) -> Result<usize, String> {
     let path = super::pi::session_path(root, session_id)?;
     let content = std::fs::read_to_string(&path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    let mut entries: Vec<Value> = content
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .collect();
-    let remove: HashSet<String> = block_ids
+    let (lines, trailing_newline) = raw_lines(&content);
+    let parsed: Vec<Option<Value>> = lines
         .iter()
-        .map(|id| id.split(':').next().unwrap_or(id).to_string())
+        .map(|line| serde_json::from_str::<Value>(line).ok())
         .collect();
-    let parents: HashMap<String, String> = entries
+    let requested: HashSet<String> = block_ids
         .iter()
-        .filter_map(|entry| {
-            let id = entry.get("id")?.as_str()?;
-            let parent = entry.get("parentId")?.as_str()?;
+        .filter_map(|id| {
+            let id = id.split(':').next().unwrap_or(id);
+            (!id.is_empty()).then(|| id.to_string())
+        })
+        .collect();
+    if requested.is_empty() {
+        return Ok(0);
+    }
+    // A requested id that the file no longer holds is not an apparent success: the pane believed
+    // it had a persisted turn to take back. Some ids may be absent from a partly written turn,
+    // but none of them present means the boundary is not here.
+    let mut indices_by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, value) in parsed.iter().enumerate() {
+        if let Some(id) = value.as_ref().and_then(|entry| entry["id"].as_str()) {
+            indices_by_id.entry(id).or_default().push(index);
+        }
+    }
+    if requested.iter().any(|id| {
+        indices_by_id
+            .get(id.as_str())
+            .is_some_and(|indices| indices.len() != 1)
+    }) {
+        return Err(
+            "the Pi session has ambiguous duplicate ids for the recalled block".to_string(),
+        );
+    }
+    let by_id: HashMap<&str, usize> = indices_by_id
+        .iter()
+        .filter_map(|(id, indices)| (indices.len() == 1).then_some((*id, indices[0])))
+        .collect();
+    let mut branch_indices = HashSet::new();
+    let mut current = parsed.iter().enumerate().rev().find_map(|(index, value)| {
+        let entry = value.as_ref()?;
+        (entry["type"] != "session" && entry["id"].is_string()).then_some(index)
+    });
+    while let Some(index) = current {
+        if !branch_indices.insert(index) {
+            break;
+        }
+        let Some(entry) = parsed[index].as_ref() else {
+            break;
+        };
+        if entry["id"].as_str().is_some_and(|id| {
+            indices_by_id
+                .get(id)
+                .is_some_and(|indices| indices.len() != 1)
+        }) {
+            return Err("the Pi active branch contains an ambiguous duplicate id".to_string());
+        }
+        let Some(parent) = entry["parentId"].as_str() else {
+            break;
+        };
+        if indices_by_id
+            .get(parent)
+            .is_some_and(|indices| indices.len() != 1)
+        {
+            return Err("the Pi active branch has an ambiguous duplicate parent id".to_string());
+        }
+        current = by_id.get(parent).copied();
+    }
+    let mut remove: HashSet<usize> = branch_indices
+        .into_iter()
+        .filter(|index| {
+            parsed[*index]
+                .as_ref()
+                .and_then(|entry| entry["id"].as_str())
+                .is_some_and(|id| requested.contains(id))
+        })
+        .collect();
+    if remove.is_empty() {
+        return Err("the Pi session has no record of the block being recalled".to_string());
+    }
+    pi_include_folded_results(&parsed, &mut remove);
+    let removed_ids: HashSet<String> = remove
+        .iter()
+        .filter_map(|index| {
+            parsed[*index]
+                .as_ref()?
+                .get("id")?
+                .as_str()
+                .map(str::to_string)
+        })
+        .collect();
+    let parents: HashMap<String, String> = parsed
+        .iter()
+        .filter_map(|value| {
+            let entry = value.as_ref()?;
+            let id = entry["id"].as_str()?;
+            if indices_by_id
+                .get(id)
+                .is_none_or(|indices| indices.len() != 1)
+            {
+                return None;
+            }
+            let parent = entry["parentId"].as_str()?;
             Some((id.to_string(), parent.to_string()))
         })
         .collect();
-    let before = entries.len();
-    entries.retain(|entry| {
-        entry
-            .get("id")
-            .and_then(Value::as_str)
-            .map(|id| !remove.contains(id))
-            .unwrap_or(true)
-    });
-    if entries.len() == before {
+    let surviving: HashSet<String> = parsed
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !remove.contains(index))
+        .filter_map(|(_, value)| value.as_ref()?.get("id")?.as_str().map(str::to_string))
+        .collect();
+    let mut kept = Vec::new();
+    let mut removed = 0;
+    for (index, (line, value)) in lines.iter().zip(parsed.iter()).enumerate() {
+        // A line this build cannot parse is still the reader's content: it is copied through
+        // verbatim rather than dropped because it was not understood.
+        let Some(value) = value else {
+            kept.push((*line).to_string());
+            continue;
+        };
+        if value.get("id").and_then(Value::as_str).is_none() {
+            kept.push((*line).to_string());
+            continue;
+        };
+        if remove.contains(&index) {
+            removed += 1;
+            continue;
+        }
+        let parent = value.get("parentId").and_then(Value::as_str);
+        // Only an entry whose parent disappeared is serialized again; every other line keeps the
+        // exact spelling the agent wrote.
+        let Some(parent) = parent.filter(|parent| removed_ids.contains(*parent)) else {
+            kept.push((*line).to_string());
+            continue;
+        };
+        let mut ancestor = parent;
+        let mut seen = HashSet::new();
+        while seen.insert(ancestor.to_string()) {
+            if indices_by_id
+                .get(ancestor)
+                .is_some_and(|indices| indices.len() != 1)
+            {
+                return Err("the Pi parent chain has an ambiguous duplicate id".to_string());
+            }
+            let Some(next) = parents.get(ancestor) else {
+                break;
+            };
+            ancestor = next;
+        }
+        let mut entry = value.clone();
+        match nearest_surviving(parent, &parents, &surviving) {
+            Some(replacement) => entry["parentId"] = Value::String(replacement),
+            None => {
+                if let Some(object) = entry.as_object_mut() {
+                    object.remove("parentId");
+                }
+            }
+        }
+        let mut rewritten = entry.to_string();
+        if line.ends_with('\r') {
+            rewritten.push('\r');
+        }
+        kept.push(rewritten);
+    }
+    if removed == 0 {
         return Ok(0);
     }
+    let removed_last = remove.contains(&(parsed.len().saturating_sub(1)));
+    write_jsonl_lines(&path, &kept, trailing_newline || removed_last)?;
+    Ok(removed)
+}
 
-    // The session is a parent-linked tree. Removing one turn must not leave the next entry
-    // pointing at a parent that is no longer in the file.
-    let surviving: HashSet<String> = entries
-        .iter()
-        .filter_map(|entry| entry.get("id")?.as_str().map(str::to_string))
-        .collect();
-    for entry in &mut entries {
-        let Some(parent) = entry.get("parentId").and_then(Value::as_str).map(str::to_string) else {
-            continue;
-        };
-        if surviving.contains(parent.as_str()) {
-            continue;
+/// The closest ancestor still in the file, walking the original parent chain and never looping.
+fn nearest_surviving(
+    parent: &str,
+    parents: &HashMap<String, String>,
+    surviving: &HashSet<String>,
+) -> Option<String> {
+    let mut current = parent;
+    let mut seen = HashSet::new();
+    while seen.insert(current.to_string()) {
+        let next = parents.get(current)?;
+        if surviving.contains(next) {
+            return Some(next.clone());
         }
-        let mut current = parent;
-        let replacement = loop {
-            let Some(grand) = parents.get(&current) else { break None };
-            if surviving.contains(grand.as_str()) {
-                break Some(grand.clone());
-            }
-            current = grand.clone();
-        };
-        if let Some(replacement) = replacement {
-            entry["parentId"] = Value::String(replacement);
-        } else if let Some(object) = entry.as_object_mut() {
-            object.remove("parentId");
-        }
+        current = next;
     }
-    write_jsonl(&path, &entries)?;
-    Ok(before - entries.len())
+    None
 }
 
 /// Take a sent message and everything the agent answered with it out of the agent's own store.
@@ -1471,6 +1997,7 @@ fn pi_recall(root: &Path, session_id: &str, block_ids: &[String]) -> Result<usiz
 /// this call is what makes the recall survive a re-read instead of only hiding the local copy.
 #[tauri::command]
 pub async fn chat_recall(
+    app: tauri::AppHandle,
     tool: String,
     session_id: String,
     block_ids: Vec<String>,
@@ -1480,13 +2007,20 @@ pub async fn chat_recall(
         return Ok(RecallOutcome { removed: 0 });
     }
     let removed = match tool.as_str() {
+        "codex" => super::codex_chat::recall(app, session_id, block_ids).await?,
         "pi" => {
-            // Pi owns its session file while the RPC child is alive. Close it before rewriting so
-            // the agent cannot append the turn we are taking back.
-            super::pi_chat::pi_close(session_id.clone()).await?;
+            // Pi owns its session file while the RPC child is alive. The close and the rewrite are
+            // one step under the session's gate, so nothing can start a fresh pi on the file
+            // between them; a close that did not verify its process refuses the rewrite.
             let root = super::pi::default_root()
                 .ok_or("cannot locate the home directory, so the pi store is unknown")?;
-            crate::modules::fs::blocking(move || pi_recall(&root, &session_id, &block_ids)).await?
+            let recall_session = session_id.clone();
+            crate::modules::fs::blocking(move || {
+                super::pi_chat::with_recall(&recall_session, || {
+                    pi_recall(&root, &recall_session, &block_ids)
+                })
+            })
+            .await?
         }
         "claude" => {
             super::claude_chat::claude_close(session_id.clone()).await?;
@@ -1553,6 +2087,19 @@ pub async fn chat_turn_tokens(
     since_ms: i64,
 ) -> Result<TurnUsage, String> {
     match tool.as_str() {
+        "codex" => {
+            let db =
+                super::codex::default_db_path().ok_or("cannot locate the Codex thread database")?;
+            crate::modules::fs::blocking(move || {
+                let turns = super::codex_history::turns(&db, &session_id)?;
+                let relevant: Vec<_> = turns.iter().filter(|turn| turn.at_ms >= since_ms).collect();
+                Ok(TurnUsage {
+                    output: relevant.iter().map(|turn| turn.tokens).sum(),
+                    model: relevant.last().and_then(|turn| turn.model.clone()),
+                })
+            })
+            .await
+        }
         "claude" => {
             let root = dirs::home_dir()
                 .map(|home| home.join(".claude"))
@@ -1575,7 +2122,10 @@ pub async fn chat_turn_tokens(
 
 /// The output tokens in Claude's transcript after `since_ms`, and the model that wrote them.
 fn claude_turn_tokens(root: &Path, session_id: &str, since_ms: i64) -> Result<TurnUsage, String> {
-    let mut usage = TurnUsage { output: 0, model: None };
+    let mut usage = TurnUsage {
+        output: 0,
+        model: None,
+    };
     let Some(path) = claude_transcript(root, session_id) else {
         return Ok(usage);
     };
@@ -1623,7 +2173,10 @@ fn pi_turn_tokens(root: &Path, session_id: &str, since_ms: i64) -> Result<TurnUs
     let path = super::pi::session_path(root, session_id)?;
     let content = std::fs::read_to_string(&path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    let mut usage = TurnUsage { output: 0, model: None };
+    let mut usage = TurnUsage {
+        output: 0,
+        model: None,
+    };
     for line in content.lines() {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -1653,7 +2206,7 @@ fn pi_turn_tokens(root: &Path, session_id: &str, since_ms: i64) -> Result<TurnUs
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnStat {
-    /// The time of the turn's last assistant message, which is the block it belongs under.
+    /// The time of the turn's last rendered block, which is the block it belongs under.
     pub at_ms: i64,
     /// Wall clock, from the message the reader sent to the answer's last word.
     pub ms: i64,
@@ -1661,6 +2214,8 @@ pub struct TurnStat {
     pub active_ms: Option<i64>,
     pub tokens: u64,
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
 }
 
 /// The child session a job id names, read from the store when the row itself did not carry it.
@@ -1755,42 +2310,58 @@ pub async fn chat_job_view(
             crate::modules::fs::blocking(move || {
                 let path = claude_subagent_transcript(&root, &session_id, &job_id)
                     .ok_or("claude kept no transcript for this subagent")?;
-                Ok(JobView { title, text: claude_subagent_text(&path)?, pending: false })
+                Ok(JobView {
+                    title,
+                    text: claude_subagent_text(&path)?,
+                    pending: false,
+                })
             })
             .await
         }
-        "pi" => crate::modules::fs::blocking(move || {
-            // A run that has only just started has written nothing to read yet: the runner writes
-            // the task and the events first, and the conversation as it goes. What it was asked is
-            // still worth showing, so the row is not a dead click in the first seconds.
-            let Some(path) = pi_subagent_output(&session_id, &job_id) else {
-                let text = pi_run_task(&job_id).unwrap_or_default();
-                return Ok(JobView { title, text, pending: true });
-            };
-            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-            // pi runs a subagent as a session of its own, so that file is read the way the pane
-            // reads any pi session: the conversation, tools included, and no harness records. The
-            // runner's transcript is the same conversation in another shape; its log is plain text.
-            let text = if name == "session.jsonl" {
-                match pi_page_at(&path, None, 120) {
-                    Ok(page) if !page.blocks.is_empty() => blocks_text(&page.blocks),
-                    _ => std::fs::read_to_string(&path)
-                        .map_err(|error| format!("cannot read {}: {error}", path.display()))?,
-                }
-            } else if name.ends_with("_transcript.jsonl") {
-                pi_transcript_text(&path)?
-            } else {
-                std::fs::read_to_string(&path)
-                    .map_err(|error| format!("cannot read {}: {error}", path.display()))?
-            };
-            let pending = text.trim().is_empty();
-            Ok(JobView { title, text, pending })
-        })
-        .await,
+        "pi" => {
+            crate::modules::fs::blocking(move || {
+                // A run that has only just started has written nothing to read yet: the runner writes
+                // the task and the events first, and the conversation as it goes. What it was asked is
+                // still worth showing, so the row is not a dead click in the first seconds.
+                let Some(path) = pi_subagent_output(&session_id, &job_id) else {
+                    let text = pi_run_task(&job_id).unwrap_or_default();
+                    return Ok(JobView {
+                        title,
+                        text,
+                        pending: true,
+                    });
+                };
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                // pi runs a subagent as a session of its own, so that file is read the way the pane
+                // reads any pi session: the conversation, tools included, and no harness records. The
+                // runner's transcript is the same conversation in another shape; its log is plain text.
+                let text = if name == "session.jsonl" {
+                    match pi_page_at(&path, None, 120) {
+                        Ok(page) if !page.blocks.is_empty() => blocks_text(&page.blocks),
+                        _ => std::fs::read_to_string(&path)
+                            .map_err(|error| format!("cannot read {}: {error}", path.display()))?,
+                    }
+                } else if name.ends_with("_transcript.jsonl") {
+                    pi_transcript_text(&path)?
+                } else {
+                    std::fs::read_to_string(&path)
+                        .map_err(|error| format!("cannot read {}: {error}", path.display()))?
+                };
+                let pending = text.trim().is_empty();
+                Ok(JobView {
+                    title,
+                    text,
+                    pending,
+                })
+            })
+            .await
+        }
         "opencode" => {
-            let store = super::opencode::default_db_path().ok_or(
-                "cannot locate the home directory, so the opencode store is unknown",
-            )?;
+            let store = super::opencode::default_db_path()
+                .ok_or("cannot locate the home directory, so the opencode store is unknown")?;
             crate::modules::fs::blocking(move || {
                 // A subagent runs as a child session, and the row does not always carry its id: the
                 // panel names it when the store does, a part's own output names it, and the job
@@ -1818,7 +2389,11 @@ pub async fn chat_job_view(
                         block
                     })
                     .collect();
-                Ok(JobView { title, text: blocks_text(&blocks), pending: false })
+                Ok(JobView {
+                    title,
+                    text: blocks_text(&blocks),
+                    pending: false,
+                })
             })
             .await
         }
@@ -1827,9 +2402,7 @@ pub async fn chat_job_view(
     // A record with no words of its own is not something to open: the subagent only ran tools, and
     // an empty window reads as a broken one.
     let view = match view {
-        Ok(view) if view.text.trim().is_empty() => {
-            Err("this subagent wrote nothing".to_string())
-        }
+        Ok(view) if view.text.trim().is_empty() => Err("this subagent wrote nothing".to_string()),
         other => other,
     };
     // A read that fails is worth a line of its own: the pane shows the reader why, and this is
@@ -1866,7 +2439,11 @@ fn shell_job_view(tool: &str, session_id: &str, job_id: &str) -> Result<JobView,
         }
         other => return Err(format!("unsupported tool: {other}")),
     };
-    Ok(JobView { title, text, pending: false })
+    Ok(JobView {
+        title,
+        text,
+        pending: false,
+    })
 }
 
 /// What an opencode background shell has printed so far.
@@ -1914,9 +2491,11 @@ fn opencode_shell_text(job_id: &str) -> Result<String, String> {
         }
     }
     let row: Option<(Option<String>, String)> = conn
-        .query_row("SELECT output, status FROM job WHERE id = ?1", [job_id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
+        .query_row(
+            "SELECT output, status FROM job WHERE id = ?1",
+            [job_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .optional()
         .map_err(|error| format!("cannot read the job row: {error}"))?;
     match row {
@@ -1977,15 +2556,15 @@ fn claude_task_output(session_id: &str, task_id: &str) -> Option<std::path::Path
 
 /// A claude subagent's own transcript: `<session>/subagents/agent-<id>.jsonl`, under whichever
 /// project directory holds that session.
-fn claude_subagent_transcript(root: &Path, session_id: &str, agent: &str) -> Option<std::path::PathBuf> {
+fn claude_subagent_transcript(
+    root: &Path,
+    session_id: &str,
+    agent: &str,
+) -> Option<std::path::PathBuf> {
     let file = format!("agent-{agent}.jsonl");
     let entries = std::fs::read_dir(root.join("projects")).ok()?;
     for entry in entries.flatten() {
-        let candidate = entry
-            .path()
-            .join(session_id)
-            .join("subagents")
-            .join(&file);
+        let candidate = entry.path().join(session_id).join("subagents").join(&file);
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -2231,6 +2810,12 @@ fn blocks_text(blocks: &[Block]) -> String {
 #[tauri::command]
 pub async fn chat_turns(tool: String, session_id: String) -> Result<Vec<TurnStat>, String> {
     match tool.as_str() {
+        "codex" => {
+            let db =
+                super::codex::default_db_path().ok_or("cannot locate the Codex thread database")?;
+            crate::modules::fs::blocking(move || super::codex_history::turns(&db, &session_id))
+                .await
+        }
         "claude" => {
             let root = dirs::home_dir()
                 .map(|home| home.join(".claude"))
@@ -2323,6 +2908,7 @@ impl TurnTally {
             active_ms: active,
             tokens: std::mem::take(&mut self.tokens),
             model: self.model.take(),
+            turn_id: None,
         });
         self.last_ms = 0;
     }
@@ -2489,6 +3075,14 @@ pub async fn agent_conversation(
 ) -> Result<ConversationPage, String> {
     let limit = limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     match tool.as_str() {
+        "codex" => {
+            let db =
+                super::codex::default_db_path().ok_or("cannot locate the Codex thread database")?;
+            crate::modules::fs::blocking(move || {
+                super::codex_history::page(&db, &session_id, cursor.as_deref(), limit)
+            })
+            .await
+        }
         "pi" => {
             let root = super::pi::default_root()
                 .ok_or("cannot locate the home directory, so the pi store is unknown")?;
@@ -2498,9 +3092,8 @@ pub async fn agent_conversation(
             .await
         }
         "opencode" => {
-            let store = super::opencode::default_db_path().ok_or(
-                "cannot locate the home directory, so the opencode store is unknown",
-            )?;
+            let store = super::opencode::default_db_path()
+                .ok_or("cannot locate the home directory, so the opencode store is unknown")?;
             crate::modules::fs::blocking(move || {
                 opencode_page(&store, &session_id, cursor.as_deref(), limit)
             })
@@ -2541,7 +3134,11 @@ mod tests {
         assert!(latest.has_more);
 
         let older = pi_page_at(&path, latest.next_cursor.as_deref(), 10).expect("older page");
-        let text: Vec<_> = older.blocks.iter().filter_map(|block| block.text.as_deref()).collect();
+        let text: Vec<_> = older
+            .blocks
+            .iter()
+            .filter_map(|block| block.text.as_deref())
+            .collect();
         assert_eq!(text, ["root"]);
         assert!(!text.contains(&"branch a"));
         assert!(!older.has_more);
@@ -2558,17 +3155,32 @@ mod tests {
         )).expect("fixture");
 
         let page = pi_page_at(&path, None, 10).expect("page");
-        let image = page.blocks.iter().find(|block| block.kind == "file").expect("image");
+        let image = page
+            .blocks
+            .iter()
+            .find(|block| block.kind == "file")
+            .expect("image");
         assert_eq!(image.id, "u:1");
-        let raw: Value = serde_json::from_str(image.raw.as_deref().expect("image raw")).expect("image JSON");
+        let raw: Value =
+            serde_json::from_str(image.raw.as_deref().expect("image raw")).expect("image JSON");
         assert_eq!(raw["type"].as_str(), Some("image"));
         assert_eq!(raw["mimeType"].as_str(), Some("image/png"));
         assert_eq!(raw["data"].as_str(), Some("abc"));
-        let tool = page.blocks.iter().find(|block| block.kind == "tool").expect("tool");
-        assert_eq!(tool.tool.as_ref().and_then(|tool| tool.output.as_deref()), Some("found"));
+        let tool = page
+            .blocks
+            .iter()
+            .find(|block| block.kind == "tool")
+            .expect("tool");
+        assert_eq!(
+            tool.tool.as_ref().and_then(|tool| tool.output.as_deref()),
+            Some("found")
+        );
         // The result lives inside the call, not as a text block of its own: a raw shell dump in
         // the middle of the answer is exactly what the fold is meant to keep out.
-        assert!(page.blocks.iter().all(|block| block.role != "tool" || block.kind == "tool"));
+        assert!(page
+            .blocks
+            .iter()
+            .all(|block| block.role != "tool" || block.kind == "tool"));
     }
 
     #[test]
@@ -2581,7 +3193,10 @@ mod tests {
         )
         .expect("fixture");
 
-        assert_eq!(pi_image_at(&path, "user-1:0").as_deref(), Some("data:image/jpeg;base64,YWJj"));
+        assert_eq!(
+            pi_image_at(&path, "user-1:0").as_deref(),
+            Some("data:image/jpeg;base64,YWJj")
+        );
         assert_eq!(pi_image_at(&path, "user-1:1"), None);
     }
 
@@ -2688,7 +3303,14 @@ mod tests {
         v1_message(&conn, "m1", "ses_1", "user", 1000);
         v1_message(&conn, "m2", "ses_1", "assistant", 2000);
         v1_part(&conn, "p0", "m1", "ses_1", 1000, r#"{"type":"step-start"}"#);
-        v1_part(&conn, "p1", "m1", "ses_1", 1001, r#"{"type":"text","text":"hello"}"#);
+        v1_part(
+            &conn,
+            "p1",
+            "m1",
+            "ses_1",
+            1001,
+            r#"{"type":"text","text":"hello"}"#,
+        );
         v1_part(
             &conn,
             "p2",
@@ -2760,7 +3382,14 @@ mod tests {
             2000,
             r#"{"content":[{"type":"text","text":"looking"}]}"#,
         );
-        v2_message(&conn, "msg_3", "ses_v2", "assistant", 3000, r#"{"content":[]}"#);
+        v2_message(
+            &conn,
+            "msg_3",
+            "ses_v2",
+            "assistant",
+            3000,
+            r#"{"content":[]}"#,
+        );
         v2_part(
             &conn,
             "msg_3",
@@ -2851,7 +3480,14 @@ mod tests {
         let (dir, path, conn) = empty_store();
         conn.execute_batch(&format!("{V1_TABLES}{V2_TABLES}"))
             .expect("tables");
-        v2_message(&conn, "msg_s", "ses_stream", "assistant", 1000, r#"{"content":[]}"#);
+        v2_message(
+            &conn,
+            "msg_s",
+            "ses_stream",
+            "assistant",
+            1000,
+            r#"{"content":[]}"#,
+        );
         v2_part(
             &conn,
             "msg_s",
@@ -2879,6 +3515,80 @@ mod tests {
         assert!(!page.has_more);
     }
 
+    /// A store whose session was rolled back to `msg_2`: the service keeps the messages and marks
+    /// the point, which is what its own terminal draws to.
+    fn reverted_fixture(boundary: &str) -> (tempfile::TempDir, PathBuf) {
+        let (dir, path) = v2_fixture();
+        let conn = Connection::open(&path).expect("open");
+        conn.execute_batch("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, revert TEXT);")
+            .expect("session table");
+        conn.execute(
+            "INSERT INTO session_v2 (id, revert) VALUES ('ses_v2', ?1)",
+            rusqlite::params![format!("{{\"messageID\":\"{boundary}\",\"files\":[]}}")],
+        )
+        .expect("marker");
+        drop(conn);
+        (dir, path)
+    }
+
+    #[test]
+    fn a_reverted_session_stops_at_the_message_the_rollback_named() {
+        // Reported as "会话对不上": the terminal beside the pane drew to the rollback point while the
+        // pane kept drawing the messages after it, so one session read as two conversations. The
+        // named message is the one the reader is re-editing, so it is gone from the page along with
+        // everything after it, and only what preceded it is still drawn.
+        let (_temp, store) = reverted_fixture("msg_2");
+        let page = opencode_page(&store, "ses_v2", None, 60).expect("page");
+        let ids: Vec<&str> = page.blocks.iter().map(|block| block.id.as_str()).collect();
+        assert!(
+            ids.iter().all(|id| id.starts_with("msg_1")),
+            "the rolled-back message and everything after it are gone: {ids:?}"
+        );
+        assert_eq!(page.blocks.len(), 2, "the message before it is still read");
+    }
+
+    #[test]
+    fn a_rollback_to_the_first_message_leaves_an_empty_page() {
+        let (_temp, store) = reverted_fixture("msg_1");
+        let page = opencode_page(&store, "ses_v2", None, 60).expect("page");
+        assert!(page.blocks.is_empty());
+        assert!(!page.has_more, "there is nothing older to ask for either");
+    }
+
+    #[test]
+    fn a_rolled_back_session_pages_back_from_the_marker() {
+        // The marker is the first page's cursor, so the window fills from the rollback point instead
+        // of being filtered empty: a page whose rows were all recalled but that still claims there
+        // is nothing older is a conversation the reader cannot scroll back to. Before the marker
+        // became the cursor this asked for the newest row, dropped it as recalled, and reported an
+        // empty page with nothing older.
+        let (_temp, store) = reverted_fixture("msg_3");
+        let first = opencode_page(&store, "ses_v2", None, 1).expect("first");
+        let ids: Vec<&str> = first.blocks.iter().map(|block| block.id.as_str()).collect();
+        assert!(ids.iter().all(|id| id.starts_with("msg_2")), "{ids:?}");
+        assert!(first.has_more, "the page before it is still reachable");
+        let older =
+            opencode_page(&store, "ses_v2", first.next_cursor.as_deref(), 1).expect("older");
+        let ids: Vec<&str> = older.blocks.iter().map(|block| block.id.as_str()).collect();
+        assert!(ids.iter().all(|id| id.starts_with("msg_1")), "{ids:?}");
+    }
+
+    #[test]
+    fn a_marker_this_store_cannot_place_cuts_nothing() {
+        // The boundary belongs to the current model. An id the page cannot find is not one to cut
+        // at, and dropping rows on a guess is worse than showing them.
+        let (_temp, store) = reverted_fixture("msg_that_never_existed");
+        let page = opencode_page(&store, "ses_v2", None, 60).expect("page");
+        assert_eq!(page.blocks.len(), 6);
+    }
+
+    #[test]
+    fn a_session_with_no_marker_is_read_whole() {
+        let (_temp, store) = v2_fixture();
+        let page = opencode_page(&store, "ses_v2", None, 60).expect("page");
+        assert_eq!(page.blocks.len(), 6);
+    }
+
     #[test]
     fn a_v2_attachment_carries_no_payload() {
         let (_temp, store) = v2_fixture();
@@ -2893,9 +3603,19 @@ mod tests {
             file.text.as_ref().map(|text| text.len()).unwrap_or(0) < 200,
             "the 4 MiB data URL must not survive into the block"
         );
-        let picture = opencode_image(&store, "ses_v2", &file.id).unwrap().expect("picture");
-        assert_eq!(picture.strip_prefix("data:image/png;base64,").unwrap().len(), 4 * 1024 * 1024);
-        assert!(opencode_image(&store, "another_session", &file.id).unwrap().is_none());
+        let picture = opencode_image(&store, "ses_v2", &file.id)
+            .unwrap()
+            .expect("picture");
+        assert_eq!(
+            picture
+                .strip_prefix("data:image/png;base64,")
+                .unwrap()
+                .len(),
+            4 * 1024 * 1024
+        );
+        assert!(opencode_image(&store, "another_session", &file.id)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -2939,19 +3659,54 @@ mod tests {
     #[test]
     fn opencode_history_images_find_inline_content_and_the_exact_part() {
         let (_temp, store, conn) = empty_store();
-        conn.execute_batch(&format!("{V1_TABLES}{V2_TABLES}")).expect("tables");
-        v2_message(&conn, "msg_inline", "ses_1", "assistant", 1000,
-            r#"{"content":[{"type":"file","uri":"data:image/png;base64,AAAA"}]}"#);
-        v2_message(&conn, "msg_split", "ses_1", "assistant", 2000, r#"{"content":[]}"#);
-        v2_part(&conn, "msg_split", "ses_1", 9, "file", 2000,
-            r#"{"type":"file","uri":"data:image/jpeg;base64,BBBB","mime":"image/jpeg"}"#);
+        conn.execute_batch(&format!("{V1_TABLES}{V2_TABLES}"))
+            .expect("tables");
+        v2_message(
+            &conn,
+            "msg_inline",
+            "ses_1",
+            "assistant",
+            1000,
+            r#"{"content":[{"type":"file","uri":"data:image/png;base64,AAAA"}]}"#,
+        );
+        v2_message(
+            &conn,
+            "msg_split",
+            "ses_1",
+            "assistant",
+            2000,
+            r#"{"content":[]}"#,
+        );
+        v2_part(
+            &conn,
+            "msg_split",
+            "ses_1",
+            9,
+            "file",
+            2000,
+            r#"{"type":"file","uri":"data:image/jpeg;base64,BBBB","mime":"image/jpeg"}"#,
+        );
         drop(conn);
         let page = opencode_page(&store, "ses_1", None, 10).expect("page");
-        let files: Vec<_> = page.blocks.iter().filter(|block| block.kind == "file").collect();
+        let files: Vec<_> = page
+            .blocks
+            .iter()
+            .filter(|block| block.kind == "file")
+            .collect();
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].text.as_deref(), Some("file (image/png)"));
-        assert_eq!(opencode_image(&store, "ses_1", &files[0].id).unwrap().as_deref(), Some("data:image/png;base64,AAAA"));
-        assert_eq!(opencode_image(&store, "ses_1", &files[1].id).unwrap().as_deref(), Some("data:image/jpeg;base64,BBBB"));
+        assert_eq!(
+            opencode_image(&store, "ses_1", &files[0].id)
+                .unwrap()
+                .as_deref(),
+            Some("data:image/png;base64,AAAA")
+        );
+        assert_eq!(
+            opencode_image(&store, "ses_1", &files[1].id)
+                .unwrap()
+                .as_deref(),
+            Some("data:image/jpeg;base64,BBBB")
+        );
     }
 
     #[test]
@@ -2964,7 +3719,10 @@ mod tests {
             .filter_map(|b| b.text.as_deref())
             .collect();
         assert_eq!(
-            texts.iter().filter(|text| **text == "the same reply").count(),
+            texts
+                .iter()
+                .filter(|text| **text == "the same reply")
+                .count(),
             1,
             "v2 is authoritative for a message it holds"
         );
@@ -3045,7 +3803,10 @@ mod tests {
             .expect("file block");
         assert_eq!(file.text.as_deref(), Some("shot.png (image/png)"));
         assert!(file.raw.is_none());
-        assert!(opencode_image(&store, "ses_1", &file.id).unwrap().unwrap().starts_with("data:image/png;base64,"));
+        assert!(opencode_image(&store, "ses_1", &file.id)
+            .unwrap()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
     }
 
     #[test]
@@ -3147,10 +3908,17 @@ mod tests {
             super::super::stats::iso_ms("2026-11-11T01:00:08.000Z").expect("iso")
         );
         // No window of the store's own, so the clock less the 800 ms the tool took.
-        assert_eq!(turns[0].active_ms, Some(7_200), "the turn's clock less its tool wait");
+        assert_eq!(
+            turns[0].active_ms,
+            Some(7_200),
+            "the turn's clock less its tool wait"
+        );
 
         let usage = claude_turn_tokens(&root, "ses-abc", 0).expect("usage");
-        assert_eq!(usage.output, 150, "the same message is counted once per turn");
+        assert_eq!(
+            usage.output, 150,
+            "the same message is counted once per turn"
+        );
     }
 
     #[test]
@@ -3175,12 +3943,14 @@ mod tests {
         let turns = claude_turns(&root, "ses-abc").expect("turns");
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].tokens, 300, "one message, one usage");
-        assert_eq!(turns[0].ms, 10_190, "the turn's own clock is still recorded");
+        assert_eq!(
+            turns[0].ms, 10_190,
+            "the turn's own clock is still recorded"
+        );
         // Lines written together are no window of their own, so the clock is what is left - and
         // this turn ran no tools, so nothing is taken out of it.
         assert_eq!(turns[0].active_ms, Some(10_190));
     }
-
 
     #[test]
     fn an_id_that_could_walk_out_of_its_directory_is_refused() {
@@ -3208,8 +3978,14 @@ mod tests {
 
         let text = tail_text(&path, SHELL_TAIL_BYTES).expect("tail");
         assert!(text.ends_with("the last line\n"));
-        assert!(text.starts_with("filler line"), "the cut lands on a line boundary");
-        assert!(text.len() <= SHELL_TAIL_BYTES as usize + 8, "only the end is read");
+        assert!(
+            text.starts_with("filler line"),
+            "the cut lands on a line boundary"
+        );
+        assert!(
+            text.len() <= SHELL_TAIL_BYTES as usize + 8,
+            "only the end is read"
+        );
     }
 
     #[test]
@@ -3231,8 +4007,15 @@ mod tests {
 
         let turns = claude_turns(&root, "ses-abc").expect("turns");
         assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].ms, 184_000, "three minutes and four seconds of clock");
-        assert_eq!(turns[0].active_ms, Some(4_000), "the 180 s shell is not writing time");
+        assert_eq!(
+            turns[0].ms, 184_000,
+            "three minutes and four seconds of clock"
+        );
+        assert_eq!(
+            turns[0].active_ms,
+            Some(4_000),
+            "the 180 s shell is not writing time"
+        );
     }
 
     #[test]
@@ -3254,14 +4037,20 @@ mod tests {
         .expect("fixture");
 
         let text = claude_subagent_text(&path).expect("text");
-        assert!(text.contains("user: 用 Bash 前台跑 180 秒"), "the prompt is the point of it");
+        assert!(
+            text.contains("user: 用 Bash 前台跑 180 秒"),
+            "the prompt is the point of it"
+        );
         assert!(text.contains("assistant: 开始"));
         // The window is the two sides' words: the call it made and what that call printed are the
         // work behind the reply, which the pane's own transcript already shows.
         assert!(!text.contains("[Bash]"), "a tool call is not a reply");
         assert!(!text.contains("plan"), "thinking is not a reply");
         // The harness's own request blobs are in the same file and are not the conversation.
-        assert!(!text.contains("deferred tools"), "the injected preamble is not the record");
+        assert!(
+            !text.contains("deferred tools"),
+            "the injected preamble is not the record"
+        );
     }
 
     #[test]
@@ -3282,20 +4071,56 @@ mod tests {
         let text = pi_transcript_text(&path).expect("text");
         assert!(text.contains("user: 只读分析 src/"));
         assert!(text.contains("assistant: 好的"));
-        assert!(!text.contains("You are a subagent."), "the harness's own turn is not the record");
+        assert!(
+            !text.contains("You are a subagent."),
+            "the harness's own turn is not the record"
+        );
     }
 
     #[test]
     fn a_subagent_prompt_is_shown_without_the_preamble_the_tool_injects() {
         // OpenCode opens every subagent session with one sentence of its own before the task.
         let injected = "You are a subagent spawned by another session.\n只读分析 src/ 的融合算法";
-        assert_eq!(without_subagent_preamble(injected), "只读分析 src/ 的融合算法");
+        assert_eq!(
+            without_subagent_preamble(injected),
+            "只读分析 src/ 的融合算法"
+        );
         // A prompt of the reader's own, or one that only looks similar, is left alone.
         assert_eq!(without_subagent_preamble("只读分析 src/"), "只读分析 src/");
         assert_eq!(
             without_subagent_preamble("You are a subagent spawned by another session"),
             "You are a subagent spawned by another session"
         );
+    }
+
+    #[test]
+    fn claude_tool_result_images_are_paged_as_metadata_and_read_by_exact_nested_index() {
+        let (_temp, root) = claude_fixture();
+        let path = claude_transcript(&root, "ses-abc").expect("transcript");
+        std::fs::write(&path, concat!(
+            r#"{"type":"assistant","uuid":"call-row","message":{"content":[{"type":"tool_use","id":"read-1","name":"Read","input":{"file_path":"shot.png"}}]}}"#, "\n",
+            r#"{"type":"user","uuid":"result-row","message":{"content":[{"type":"tool_result","tool_use_id":"read-1","content":[{"type":"text","text":"two screenshots"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"BBBB"}}]},{"type":"image","source":{"type":"base64","media_type":"image/webp","data":"CCCC"}}]}}"#, "\n"
+        )).expect("fixture");
+
+        let page = claude_page(&root, "ses-abc", None, 10).expect("page");
+        let images: Vec<_> = page.blocks.iter().filter(|block| block.kind == "file").collect();
+        assert_eq!(images.len(), 3, "tool result pictures must have preview rows");
+        assert_eq!(page.blocks[0].tool.as_ref().unwrap().output.as_deref(), Some("two screenshots"));
+        for (block, expected) in images.iter().zip([
+            "data:image/png;base64,AAAA",
+            "data:image/jpeg;base64,BBBB",
+            "data:image/webp;base64,CCCC",
+        ]) {
+            assert!(block.raw.is_none());
+            assert_eq!(claude_image(&root, "ses-abc", &block.id).unwrap().as_deref(), Some(expected));
+            assert_eq!(claude_image(&root, "another-session", &block.id).unwrap(), None);
+        }
+        let serialized = serde_json::to_string(&page).unwrap();
+        assert!(!serialized.contains("base64"));
+        let latest = claude_page(&root, "ses-abc", None, 1).expect("latest");
+        assert_eq!(latest.blocks.len(), 3, "all image rows stay in their message");
+        assert_eq!(claude_image(&root, "ses-abc", "result-row-0:image:0").unwrap(), None);
+        assert_eq!(claude_image(&root, "ses-abc", "result-row-0:image:99").unwrap(), None);
     }
 
     #[test]
@@ -3318,11 +4143,18 @@ mod tests {
         assert_eq!(latest.blocks[0].id, page.blocks[2].id);
         assert_eq!(older.blocks[0].id, page.blocks[1].id);
         for (block, image) in page.blocks.iter().zip([
-            "data:image/png;base64,AAAA", "data:image/jpeg;base64,BBBB", "data:image/png;base64,CCCC",
+            "data:image/png;base64,AAAA",
+            "data:image/jpeg;base64,BBBB",
+            "data:image/png;base64,CCCC",
         ]) {
             assert_eq!(block.kind, "file");
             assert!(block.raw.is_none());
-            assert_eq!(claude_image(&root, "ses-abc", &block.id).unwrap().as_deref(), Some(image));
+            assert_eq!(
+                claude_image(&root, "ses-abc", &block.id)
+                    .unwrap()
+                    .as_deref(),
+                Some(image)
+            );
         }
     }
 
@@ -3331,10 +4163,11 @@ mod tests {
         let (_temp, root) = claude_fixture();
         let page = claude_page(&root, "ses-abc", None, 50).expect("page");
         assert!(
-            !page
-                .blocks
-                .iter()
-                .any(|b| b.text.as_deref().unwrap_or("").contains("system-reminder")),
+            !page.blocks.iter().any(|b| b
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("system-reminder")),
             "system-reminder lines are injected, not typed"
         );
     }
@@ -3376,13 +4209,29 @@ mod tests {
     #[test]
     fn recall_removes_the_opencode_turn_from_both_message_models() {
         let (_temp, store, conn) = empty_store();
-        conn.execute_batch(&format!("{V1_TABLES}{V2_TABLES}")).expect("tables");
+        conn.execute_batch(&format!("{V1_TABLES}{V2_TABLES}"))
+            .expect("tables");
         v2_message(&conn, "u1", "ses_1", "user", 1000, r#"{"role":"user"}"#);
         v2_message(&conn, "a1", "ses_1", "assistant", 2000, r#"{"content":[]}"#);
-        v2_part(&conn, "a1", "ses_1", 0, "text", 2000, r#"{"type":"text","text":"sure"}"#);
+        v2_part(
+            &conn,
+            "a1",
+            "ses_1",
+            0,
+            "text",
+            2000,
+            r#"{"type":"text","text":"sure"}"#,
+        );
         v1_message(&conn, "u1", "ses_1", "user", 1000);
         v1_message(&conn, "a1", "ses_1", "assistant", 2000);
-        v1_part(&conn, "p1", "a1", "ses_1", 2000, r#"{"type":"text","text":"sure"}"#);
+        v1_part(
+            &conn,
+            "p1",
+            "a1",
+            "ses_1",
+            2000,
+            r#"{"type":"text","text":"sure"}"#,
+        );
         drop(conn);
         let removed = opencode_recall(
             &store,
@@ -3394,7 +4243,9 @@ mod tests {
         let check = Connection::open(&store).expect("reopen");
         for table in ["session_message", "session_part", "message", "part"] {
             let count: i64 = check
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
                 .expect("count");
             assert_eq!(count, 0, "{table} should be empty");
         }
@@ -3407,7 +4258,10 @@ mod tests {
         let ids: Vec<String> = page.blocks.iter().map(|block| block.id.clone()).collect();
         let removed = claude_recall(&root, "ses-abc", &ids).expect("recall");
         assert_eq!(removed, 3);
-        assert!(claude_page(&root, "ses-abc", None, 50).expect("page").blocks.is_empty());
+        assert!(claude_page(&root, "ses-abc", None, 50)
+            .expect("page")
+            .blocks
+            .is_empty());
     }
 
     #[test]
@@ -3432,17 +4286,271 @@ mod tests {
             r#"{"type":"message","id":"u2","parentId":"a1","message":{"role":"user","content":"next"}}"#, "\n",
         ))
         .expect("write session");
-        let removed = pi_recall(
-            dir.path(),
-            "s1",
-            &["u1:0".to_string(), "a1:0".to_string()],
-        )
-        .expect("recall");
+        let removed =
+            pi_recall(dir.path(), "s1", &["u1:0".to_string(), "a1:0".to_string()]).expect("recall");
         assert_eq!(removed, 2);
         let content = std::fs::read_to_string(&path).expect("reread");
         assert!(!content.contains("\"id\":\"u1\""));
         assert!(!content.contains("\"parentId\":\"a1\""));
         assert!(content.contains("\"id\":\"u2\""));
+    }
+
+    #[test]
+    fn pi_recall_removes_folded_results_only_for_their_own_call_and_repairs_the_next_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let path = project.join("session.jsonl");
+        let retained = concat!(
+            r#"{"type":"session","id":"s1"}"#,
+            "\n",
+            r#"{"type":"message","id":"prev","parentId":null,"message":{"role":"assistant","content":[{"type":"toolCall","name":"read","id":"call"}]}}"#,
+            "\n",
+            r#"{ "type": "message", "id":"old", "parentId":"prev", "message":{"role":"toolResult","toolCallId":"call","content":"keep"} }"#,
+            "\n",
+        );
+        let recalled = concat!(
+            r#"{"type":"message","id":"u1","parentId":"old","message":{"role":"user","content":"go"}}"#,
+            "\n",
+            r#"{"type":"message","id":"a1","parentId":"u1","message":{"role":"assistant","content":[{"type":"toolCall","name":"read","id":"call"},{"type":"toolCall","name":"list","id":"other"}]}}"#,
+            "\n",
+            r#"{"type":"message","id":"r1","parentId":"a1","message":{"role":"toolResult","toolCallId":"call","content":"result one"}}"#,
+            "\n",
+            r#"{"type":"message","id":"r2","parentId":"r1","message":{"role":"toolResult","toolCallId":"other","content":"result two"}}"#,
+            "\n",
+        );
+        let next = r#"{"type":"message","id":"u2","parentId":"r2","message":{"role":"user","content":"next"}}"#;
+        std::fs::write(&path, format!("{retained}{recalled}{next}\n")).unwrap();
+        let removed = pi_recall(
+            dir.path(),
+            "s1",
+            &["u1:0".into(), "a1:0".into(), "a1:1".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            removed, 4,
+            "two hidden results belong to the removed call entry"
+        );
+        let content = std::fs::read_to_string(path).unwrap();
+        let rest = content
+            .strip_prefix(retained)
+            .expect("old call with same id must be untouched");
+        let row: Value = serde_json::from_str(rest).expect("only the next user entry remains");
+        assert_eq!(row["id"], "u2");
+        assert_eq!(row["parentId"], "old");
+    }
+
+    #[test]
+    fn pi_recall_keeps_sibling_results_and_crlf_on_repaired_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let path = project.join("session.jsonl");
+        let rows = [
+            r#"{"type":"session","id":"s1"}"#,
+            r#"{"type":"message","id":"a","message":{"role":"assistant","content":[{"type":"toolCall","id":"call"}]}}"#,
+            r#"{"type":"message","id":"sibling","parentId":"a","message":{"role":"toolResult","toolCallId":"call"}}"#,
+            r#"{"type":"message","id":"result","parentId":"a","message":{"role":"toolResult","toolCallId":"call"}}"#,
+            r#"{"type":"message","id":"next","parentId":"result","message":{"role":"user","content":"next"}}"#,
+        ];
+        std::fs::write(&path, rows.join("\r\n") + "\r\n").unwrap();
+        assert_eq!(pi_recall(dir.path(), "s1", &["a:0".into()]).unwrap(), 2);
+        let content = std::fs::read_to_string(path).unwrap();
+        assert_eq!(content.matches("\r\n").count(), 3);
+        assert!(content.contains("sibling"));
+        assert!(!content.contains("parentId"));
+    }
+
+    #[test]
+    fn pi_recall_refuses_a_recalled_id_shared_with_a_foreign_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let path = project.join("session.jsonl");
+        std::fs::write(&path, concat!(
+            r#"{"type":"session","id":"s1"}"#, "\n",
+            r#"{"type":"message","id":"dup","parentId":null,"message":{"role":"assistant","content":"foreign"}}"#, "\n",
+            r#"{"type":"message","id":"dup","parentId":null,"message":{"role":"user","content":"unrelated duplicate"}}"#, "\n",
+            r#"{"type":"message","id":"dup","parentId":"dup","message":{"role":"user","content":"remove"}}"#, "\n",
+        )).unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+        assert!(pi_recall(dir.path(), "s1", &["dup:0".into()]).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn pi_recall_refuses_an_ambiguous_parent_before_rewriting_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let path = project.join("session.jsonl");
+        let original = concat!(
+            r#"{"type":"session","id":"s1"}"#,
+            "\n",
+            r#"{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"root"}}"#,
+            "\n",
+            r#"{"type":"message","id":"dup","parentId":"root","message":{"role":"assistant","content":"original ancestor"}}"#,
+            "\n",
+            r#"{"type":"message","id":"dup","parentId":"root","message":{"role":"user","content":"foreign duplicate"}}"#,
+            "\n",
+            r#"{"type":"message","id":"target","parentId":"dup","message":{"role":"user","content":"remove"}}"#,
+            "\n",
+        );
+        std::fs::write(&path, original).unwrap();
+
+        assert!(pi_recall(dir.path(), "s1", &["target:0".into()]).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn pi_recall_refuses_an_ambiguous_duplicate_requested_id_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let path = project.join("session.jsonl");
+        let original = concat!(
+            r#"{"type":"session","id":"s1"}"#,
+            "\n",
+            r#"{"type":"message","id":"dup","parentId":null,"message":{"role":"user","content":"target"}}"#,
+            "\n",
+            r#"{"type":"message","id":"dup","parentId":null,"message":{"role":"user","content":"foreign duplicate"}}"#,
+            "\n",
+            r#"{"type":"message","id":"leaf","parentId":"dup","message":{"role":"assistant","content":"latest"}}"#,
+            "\n",
+        );
+        std::fs::write(&path, original).unwrap();
+
+        assert!(pi_recall(dir.path(), "s1", &["dup:0".into()]).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn pi_recall_does_not_repair_an_already_missing_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let path = project.join("session.jsonl");
+        let retained = concat!(
+            r#"{"type":"session","id":"s1"}"#,
+            "\r\n",
+            r#"{ "type":"message", "id":"other", "parentId":"missing", "message":{"role":"user","content":"unrelated"} }"#,
+            "\r\n",
+        );
+        let target = r#"{"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"go"}}"#;
+        std::fs::write(&path, format!("{retained}{target}\r\n")).unwrap();
+        assert_eq!(pi_recall(dir.path(), "s1", &["u1:0".into()]).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), retained);
+    }
+
+    #[test]
+    fn a_pi_recall_keeps_unrelated_lines_and_a_truncated_tail_verbatim() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).expect("project dir");
+        let path = project.join("session.jsonl");
+        let header = "{ \"type\": \"session\", \"id\": \"s1\" }";
+        let malformed = "this line is not json";
+        let truncated = r#"{"type":"message","id":"u3","parentId":"u2""#;
+        std::fs::write(
+            &path,
+            format!(
+                "{header}\n\
+                 {{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":\"go\"}}}}\n\
+                 {{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"message\":{{\"role\":\"assistant\",\"content\":\"sure\"}}}}\n\
+                 {malformed}\n\
+                 {{\"type\":\"message\",\"id\":\"u2\",\"parentId\":\"a1\",\"message\":{{\"role\":\"user\",\"content\":\"next\"}}}}\n\
+                 {truncated}"
+            ),
+        )
+        .expect("write session");
+        let removed =
+            pi_recall(dir.path(), "s1", &["u1:0".to_string(), "a1:0".to_string()]).expect("recall");
+        assert_eq!(removed, 2);
+        let content = std::fs::read_to_string(&path).expect("reread");
+        assert!(
+            content.contains(header),
+            "an untouched line kept its spelling"
+        );
+        assert!(
+            content.contains(malformed),
+            "a line that does not parse was not dropped"
+        );
+        assert!(
+            content.ends_with(truncated),
+            "a truncated tail was not dropped"
+        );
+        assert!(!content.contains("\"parentId\":\"a1\""));
+        assert!(content.contains("\"id\":\"u2\""));
+    }
+
+    #[test]
+    fn a_pi_recall_refuses_a_parent_cycle_instead_of_looping() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).expect("project dir");
+        let path = project.join("session.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"session","id":"s1"}"#, "\n",
+                r#"{"type":"message","id":"r1","parentId":"r2","message":{"role":"user","content":"x"}}"#, "\n",
+                r#"{"type":"message","id":"r2","parentId":"r1","message":{"role":"assistant","content":"y"}}"#, "\n",
+                r#"{"type":"message","id":"a1","parentId":"r1","message":{"role":"user","content":"z"}}"#, "\n",
+            ),
+        )
+        .expect("write session");
+        let removed =
+            pi_recall(dir.path(), "s1", &["r1:0".to_string(), "r2:0".to_string()]).expect("recall");
+        assert_eq!(removed, 2);
+        let content = std::fs::read_to_string(&path).expect("reread");
+        assert!(content.contains("\"id\":\"a1\""));
+        assert!(!content.contains("\"parentId\":\"r1\""));
+    }
+
+    #[test]
+    fn a_pi_recall_reports_an_absent_boundary() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).expect("project dir");
+        std::fs::write(
+            project.join("session.jsonl"),
+            concat!(
+                r#"{"type":"session","id":"s1"}"#, "\n",
+                r#"{"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"go"}}"#, "\n",
+            ),
+        )
+        .expect("write session");
+        assert!(pi_recall(dir.path(), "s1", &["missing:0".to_string()]).is_err());
+    }
+
+    #[test]
+    fn a_claude_recall_keeps_lines_it_cannot_parse() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let projects = dir.path().join("projects").join("C--elsewhere");
+        std::fs::create_dir_all(&projects).expect("project dir");
+        let path = projects.join("ses-abc.jsonl");
+        let malformed = "not a json line";
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{malformed}\n{}\n",
+                r#"{"type":"user","uuid":"u1","timestamp":"2026-11-11T01:00:00.000Z","message":{"role":"user","content":"go"}}"#,
+                r#"{"type":"assistant","uuid":"a1","timestamp":"2026-11-11T01:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}"#,
+            ),
+        )
+        .expect("write transcript");
+        let root = dir.path().to_path_buf();
+        let page = claude_page(&root, "ses-abc", None, 50).expect("page");
+        let ids: Vec<String> = page.blocks.iter().map(|block| block.id.clone()).collect();
+        let removed = claude_recall(&root, "ses-abc", &ids).expect("recall");
+        assert_eq!(removed, 2);
+        let content = std::fs::read_to_string(&path).expect("reread");
+        assert!(
+            content.contains(malformed),
+            "an unparseable line was not dropped"
+        );
+        assert!(!content.contains("\"uuid\":\"u1\""));
+        assert!(claude_recall(&root, "ses-abc", &["missing".to_string()]).is_err());
     }
 
     #[test]
@@ -3477,10 +4585,12 @@ mod tests {
         let later = super::super::stats::iso_ms("2026-11-11T02:00:00.000Z").expect("iso");
         assert_eq!(
             pi_turn_tokens(dir.path(), "s1", later).expect("tokens"),
-            TurnUsage { output: 0, model: None }
+            TurnUsage {
+                output: 0,
+                model: None
+            }
         );
     }
-
 
     #[test]
     fn a_pi_turn_reports_no_writing_window_of_its_own() {
@@ -3505,12 +4615,18 @@ mod tests {
         .expect("write session");
         let turns = pi_turns(dir.path(), "s1").expect("turns");
         assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].tokens, 2, "the store's output field, as the others use it");
+        assert_eq!(
+            turns[0].tokens, 2,
+            "the store's output field, as the others use it"
+        );
         assert_eq!(
             turns[0].active_ms, None,
             "the call's whole span is not writing time, and a rate over it read 0"
         );
-        assert_eq!(turns[0].ms, 173_000, "the turn's own clock is still recorded");
+        assert_eq!(
+            turns[0].ms, 173_000,
+            "the turn's own clock is still recorded"
+        );
     }
 
     #[test]

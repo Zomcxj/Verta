@@ -178,10 +178,7 @@ fn convert_detail(raw: RawIssue) -> IssueDetail {
         is_pull_request,
         is_draft: false,
         merged,
-        author: raw
-            .user
-            .and_then(|user| user.login)
-            .unwrap_or_default(),
+        author: raw.user.and_then(|user| user.login).unwrap_or_default(),
         created_at: raw.created_at,
         updated_at: raw.updated_at,
         labels: names(raw.labels),
@@ -215,10 +212,7 @@ fn convert_issue(raw: RawIssue) -> Option<IssueSummary> {
         // "not a draft" rather than guessing.
         is_draft: false,
         merged,
-        author: raw
-            .user
-            .and_then(|user| user.login)
-            .unwrap_or_default(),
+        author: raw.user.and_then(|user| user.login).unwrap_or_default(),
         created_at: raw.created_at,
         updated_at: raw.updated_at,
         comments: raw.comments.unwrap_or(0),
@@ -237,10 +231,7 @@ pub fn parse_comments(json: &str) -> Result<Vec<IssueComment>, serde_json::Error
         .filter_map(|comment| {
             Some(IssueComment {
                 id: comment.id?,
-                author: comment
-                    .user
-                    .and_then(|user| user.login)
-                    .unwrap_or_default(),
+                author: comment.user.and_then(|user| user.login).unwrap_or_default(),
                 body: comment.body.unwrap_or_default(),
                 created_at: comment.created_at,
             })
@@ -279,10 +270,7 @@ pub fn parse_pull_request(json: &str) -> Result<PullRequestInfo, serde_json::Err
         changed_files: raw.changed_files.unwrap_or(0),
         commits: raw.commits.unwrap_or(0),
         state: raw.state.unwrap_or_else(|| "open".to_string()),
-        author: raw
-            .user
-            .and_then(|user| user.login)
-            .unwrap_or_default(),
+        author: raw.user.and_then(|user| user.login).unwrap_or_default(),
         created_at: raw.created_at,
         updated_at: raw.updated_at,
         labels: names(raw.labels),
@@ -336,7 +324,12 @@ fn convert_commit(raw: RawCommit) -> Option<PullRequestCommit> {
 
 /// First line of a commit message, trimmed: a commit row holds one line.
 fn first_line(message: &str) -> String {
-    message.lines().next().unwrap_or_default().trim().to_string()
+    message
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 /// Rows per commit page (GitHub's maximum).
@@ -454,7 +447,10 @@ impl CheckRow {
 fn check_row(run: &RawCheck) -> CheckRow {
     let status = run.status.as_deref().unwrap_or("");
     // Queued / running: no conclusion yet, so everything counts as pending.
-    if matches!(status, "queued" | "in_progress" | "waiting" | "requested" | "pending") {
+    if matches!(
+        status,
+        "queued" | "in_progress" | "waiting" | "requested" | "pending"
+    ) {
         return CheckRow::Pending;
     }
     match run.conclusion.as_deref().unwrap_or("") {
@@ -501,12 +497,7 @@ fn check_url(run: &RawCheck) -> Option<String> {
 /// `pass`; the unseen ones may be red, and claiming "all green" would be a lie.
 /// If everything seen is green, report `partial` so the UI can say "only the first
 /// N counted".
-pub fn check_state(
-    total: u32,
-    failed: u32,
-    pending: u32,
-    truncated: bool,
-) -> &'static str {
+pub fn check_state(total: u32, failed: u32, pending: u32, truncated: bool) -> &'static str {
     if total == 0 {
         "none"
     } else if failed > 0 {
@@ -932,11 +923,19 @@ mod tests {
         // The rows and the counters walk one classification: a row can only carry a
         // state the counters have a column for.
         assert_eq!(
-            checks.items.iter().filter(|item| item.state == "fail").count(),
+            checks
+                .items
+                .iter()
+                .filter(|item| item.state == "fail")
+                .count(),
             checks.failed as usize
         );
         assert_eq!(
-            checks.items.iter().filter(|item| item.state == "pending").count(),
+            checks
+                .items
+                .iter()
+                .filter(|item| item.state == "pending")
+                .count(),
             checks.pending as usize
         );
     }
@@ -953,7 +952,10 @@ mod tests {
         assert_eq!(checks.items.len(), 2);
         assert_eq!(checks.items[0].name, "check");
         assert_eq!(checks.items[1].name, "check");
-        assert_eq!(checks.items[0].id, 0, "没有 id 就用 0，交给 UI 按名字当 key");
+        assert_eq!(
+            checks.items[0].id, 0,
+            "没有 id 就用 0，交给 UI 按名字当 key"
+        );
     }
 
     #[test]
@@ -1007,8 +1009,7 @@ mod tests {
             r#"{{"total_count": 4, "check_runs": [{}, {}]}}"#,
             SUCCESS_RUN, SUCCESS_RUN
         );
-        let checks =
-            summarize_check_pages(&[first, second]).expect("应能解析");
+        let checks = summarize_check_pages(&[first, second]).expect("应能解析");
         assert_eq!(checks.total, 4);
         assert_eq!((checks.ok, checks.failed), (4, 0));
         assert!(!checks.truncated);
@@ -1100,12 +1101,15 @@ mod tests {
 
     #[test]
     fn labels_are_split_and_cleaned() {
-        assert_eq!(parse_labels("bug, ux #help\twindows"), vec![
-            "bug".to_string(),
-            "ux".to_string(),
-            "help".to_string(),
-            "windows".to_string()
-        ]);
+        assert_eq!(
+            parse_labels("bug, ux #help\twindows"),
+            vec![
+                "bug".to_string(),
+                "ux".to_string(),
+                "help".to_string(),
+                "windows".to_string()
+            ]
+        );
         assert!(parse_labels("  ,  ").is_empty());
     }
 
@@ -1114,10 +1118,9 @@ mod tests {
         // GitHub answers a failed merge with 200 + merged:false; the exit code alone
         // would falsely report success.
         assert!(parse_merge_result(r#"{"merged": true, "sha": "abc"}"#).is_ok());
-        let failed = parse_merge_result(
-            r#"{"merged": false, "message": "Pull Request is not mergeable"}"#,
-        )
-        .expect_err("没合上就该是失败");
+        let failed =
+            parse_merge_result(r#"{"merged": false, "message": "Pull Request is not mergeable"}"#)
+                .expect_err("没合上就该是失败");
         assert!(failed.contains("not mergeable"), "{failed}");
         // Not even a body: that is not a success, so report that we don't know.
         assert!(parse_merge_result("").is_err());

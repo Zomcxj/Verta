@@ -202,7 +202,9 @@ pub fn run_with_stdin(
     }
 
     let dur = Duration::from_secs(timeout_secs.clamp(1, MAX_TIMEOUT_SECS));
-    let status = child.wait_timeout(dur).map_err(|e| GhRunError::Io(e.to_string()))?;
+    let status = child
+        .wait_timeout(dur)
+        .map_err(|e| GhRunError::Io(e.to_string()))?;
     let timed_out = status.is_none();
     if timed_out {
         let _ = child.kill();

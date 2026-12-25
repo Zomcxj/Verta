@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { attachChatPane, type ChatTab, type Tab } from "./useTabs";
+import { attachChatPane, restartChatPane, type ChatTab, type Tab } from "./useTabs";
 
 function piTab(): Tab {
   return {
@@ -13,6 +13,15 @@ function piTab(): Tab {
 }
 
 describe("attachChatPane", () => {
+  it("keeps both Codex CLI leaves local even if another tab selected WSL", () => {
+    const tab: ChatTab = { id: 1, kind: "chat", tool: "codex", title: "test", sessionId: "fixture" };
+    const attached = attachChatPane([tab], 1, "F:/work", () => 2);
+    const replaced = restartChatPane(attached?.tabs ?? [], 1, "F:/work", () => 3);
+    for (const plan of [attached, replaced]) {
+      expect(plan?.tabs[0]).toMatchObject({ paneTree: { workspace: { kind: "local" } } });
+    }
+  });
+
   it("preloads the terminal pane without changing the surface the reader asked for", () => {
     const plan = attachChatPane([piTab()], 9, "F:\\work", () => 42);
     expect(plan).not.toBeNull();

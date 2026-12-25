@@ -150,7 +150,11 @@ mod tests {
         fs::write(worktree.join(".git"), "gitdir: /elsewhere/.git\n").expect("write .git file");
 
         let found = discover_git_repos(temp.path(), 2);
-        assert_eq!(found.len(), 1, "worktree 的 .git 是文件，也要算仓库：{found:?}");
+        assert_eq!(
+            found.len(),
+            1,
+            "worktree 的 .git 是文件，也要算仓库：{found:?}"
+        );
     }
 
     #[test]

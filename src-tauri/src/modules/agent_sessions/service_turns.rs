@@ -284,13 +284,19 @@ mod tests {
         assert_eq!(active_ids_from_json(r#"{"data":"nope"}"#), None);
         assert_eq!(active_ids_from_json(r#"{"data":[]}"#), None);
         assert_eq!(active_ids_from_json(r#"{"data":{"ses_a":{}}}"#), None);
-        assert_eq!(active_ids_from_json(r#"{"data":{"ses_a":{"type":"paused"}}}"#), None);
+        assert_eq!(
+            active_ids_from_json(r#"{"data":{"ses_a":{"type":"paused"}}}"#),
+            None
+        );
     }
 
     #[test]
     fn the_service_file_sits_under_the_tools_state() {
         let path = service_file_under(std::path::Path::new("/home/x"));
-        assert!(path.ends_with(".local/state/opencode/service.json"), "{path:?}");
+        assert!(
+            path.ends_with(".local/state/opencode/service.json"),
+            "{path:?}"
+        );
     }
 
     #[test]
@@ -407,7 +413,8 @@ mod tests {
         assert!(request.starts_with("GET /api/session/active HTTP/1.1\r\n"));
         let auth = request.lines().find_map(|line| {
             let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("authorization").then_some(value.trim())
+            name.eq_ignore_ascii_case("authorization")
+                .then_some(value.trim())
         });
         assert_eq!(auth, Some("Basic b3BlbmNvZGU6c2VjcmV0"));
     }

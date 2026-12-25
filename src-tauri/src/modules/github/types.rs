@@ -1132,11 +1132,7 @@ impl IssueDetailPayload {
         }
     }
 
-    pub fn failed(
-        kind: &'static str,
-        repo: impl Into<String>,
-        error: impl Into<String>,
-    ) -> Self {
+    pub fn failed(kind: &'static str, repo: impl Into<String>, error: impl Into<String>) -> Self {
         Self {
             kind,
             repo: repo.into(),

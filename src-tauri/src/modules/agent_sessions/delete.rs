@@ -2,9 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::modules::agent_sessions::{
-    claude, codex, dsh, opencode, pi, workbuddy, wsl, zcode,
-};
+use crate::modules::agent_sessions::{claude, codex, dsh, opencode, pi, workbuddy, wsl, zcode};
 
 /// What the frontend may send: a tool name and an id. Paths are resolved on this
 /// side from the tool's own store, never accepted from the caller.
@@ -223,15 +221,13 @@ fn attempt(target: &SessionTarget, stores: &Stores) -> Result<(), String> {
 /// The directory a codex delete runs in: the session's own when it still exists, because that is
 /// where the command was recorded from.
 fn codex_directory(db: &Path, id: &str) -> Result<PathBuf, String> {
-    let directory: Option<String> = rusqlite::Connection::open_with_flags(
-        db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(|error| format!("无法只读打开 codex 数据库 {}：{error}", db.display()))?
-    .query_row("select cwd from threads where id = ?1", [id], |row| {
-        row.get::<_, Option<String>>(0)
-    })
-    .unwrap_or(None);
+    let directory: Option<String> =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("无法只读打开 codex 数据库 {}：{error}", db.display()))?
+            .query_row("select cwd from threads where id = ?1", [id], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .unwrap_or(None);
     Ok(directory
         .map(|path| path.trim_start_matches(r"\?\").to_string())
         .map(PathBuf::from)
@@ -376,7 +372,11 @@ mod tests {
         let report = delete_targets(&[target("pi", "../keep")], &pi_stores(root.path()));
         assert_eq!(report.deleted, 0);
         assert_eq!(report.outcomes.len(), 1);
-        assert!(reason(&report.outcomes[0]).contains("非法"), "{:?}", report.outcomes);
+        assert!(
+            reason(&report.outcomes[0]).contains("非法"),
+            "{:?}",
+            report.outcomes
+        );
         assert!(file.exists(), "a rejected target must not touch the store");
     }
 
@@ -385,7 +385,11 @@ mod tests {
         let root = tempfile::tempdir().expect("temp dir");
         let report = delete_targets(&[target("cursor", "whatever")], &pi_stores(root.path()));
         assert_eq!(report.deleted, 0);
-        assert!(reason(&report.outcomes[0]).contains("不支持"), "{:?}", report.outcomes);
+        assert!(
+            reason(&report.outcomes[0]).contains("不支持"),
+            "{:?}",
+            report.outcomes
+        );
     }
 
     #[test]
@@ -393,11 +397,11 @@ mod tests {
         // The split is the store's shape: opencode keeps a database that has to be edited from inside
         // the distro, while pi and Claude Code keep plain transcripts the local readers already
         // handle through the share. A tool this app does not know has no store to name.
-        assert_eq!(distro_store("opencode"), Some(DistroStore::OpencodeDatabase));
         assert_eq!(
-            distro_store("pi"),
-            Some(DistroStore::Share(wsl::PI_TAIL))
+            distro_store("opencode"),
+            Some(DistroStore::OpencodeDatabase)
         );
+        assert_eq!(distro_store("pi"), Some(DistroStore::Share(wsl::PI_TAIL)));
         assert_eq!(
             distro_store("claude"),
             Some(DistroStore::Share(wsl::CLAUDE_TAIL))
@@ -420,7 +424,10 @@ mod tests {
             "{:?}",
             report.outcomes
         );
-        assert!(file.exists(), "a distro target must not touch the local store");
+        assert!(
+            file.exists(),
+            "a distro target must not touch the local store"
+        );
     }
 
     #[test]
@@ -483,6 +490,10 @@ mod tests {
         };
         let report = delete_targets(&[target("opencode", "ses_probe")], &stores);
         assert_eq!(report.deleted, 0);
-        assert!(reason(&report.outcomes[0]).contains("session"), "{:?}", report.outcomes);
+        assert!(
+            reason(&report.outcomes[0]).contains("session"),
+            "{:?}",
+            report.outcomes
+        );
     }
 }

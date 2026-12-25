@@ -93,12 +93,8 @@ fn snapshot_is_usable(age: Duration) -> bool {
 
 /// The usage stores, read through the shared cache.
 pub fn read(since_ms: Option<i64>) -> UsageRead {
-    let _reading = READING
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let mut cache = CACHE
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let _reading = READING.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut cache = CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
     let cache = cache.get_or_insert_with(UsageReadCache::default);
     super::usage_events(since_ms, cache)
 }
@@ -110,9 +106,7 @@ pub fn read(since_ms: Option<i64>) -> UsageRead {
 /// answers from the previous one instead of queueing behind it - which is the other half of the wait
 /// (the tick itself takes 1.4-8.3 s here).
 pub fn snapshot() -> Option<std::sync::Arc<UsageRead>> {
-    let snapshot = SNAPSHOT
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let snapshot = SNAPSHOT.lock().unwrap_or_else(|poison| poison.into_inner());
     let snapshot = snapshot.as_ref()?;
     if !snapshot_is_usable(snapshot.taken_at.elapsed()) {
         return None;
@@ -122,9 +116,7 @@ pub fn snapshot() -> Option<std::sync::Arc<UsageRead>> {
 
 /// Publishes a finished read for the next window to open. Called by the tick, never by a window.
 fn publish(read: std::sync::Arc<UsageRead>) {
-    let mut slot = SNAPSHOT
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let mut slot = SNAPSHOT.lock().unwrap_or_else(|poison| poison.into_inner());
     *slot = Some(Snapshot {
         read,
         taken_at: Instant::now(),
@@ -206,6 +198,9 @@ pub fn start(app: AppHandle) {
 ///
 /// A cache, not a document: it can be deleted at any time and the only cost is the next read.
 fn store_path() -> Option<PathBuf> {
+    if let Some(cache) = std::env::var_os("VERTA_TEST_CACHE_DIR") {
+        return Some(PathBuf::from(cache).join("verta").join(super::usage_cache::STORE_FILE));
+    }
     Some(
         dirs::cache_dir()?
             .join("verta")
@@ -221,9 +216,7 @@ fn restore(path: &Path) {
     };
     let files = loaded.files.len();
     let rows = loaded.opencode.rows.len();
-    let mut slot = CACHE
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let mut slot = CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
     // A window that opened first and already did the cold read answered from a cache of its own;
     // replacing that would only throw the work away.
     if slot.is_some() {
@@ -242,9 +235,7 @@ fn restore(path: &Path) {
 /// saying what the next launch will find, and the writes after it stay at debug.
 fn persist(path: &Path, announce: bool) {
     let started = Instant::now();
-    let cache = CACHE
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let cache = CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
     let Some(cache) = cache.as_ref() else {
         return;
     };
@@ -343,21 +334,30 @@ mod tests {
 
     #[test]
     fn the_same_events_hash_the_same() {
-        assert_eq!(fingerprint_of(&report(), TOOLS), fingerprint_of(&report(), TOOLS));
+        assert_eq!(
+            fingerprint_of(&report(), TOOLS),
+            fingerprint_of(&report(), TOOLS)
+        );
     }
 
     #[test]
     fn a_changed_number_moves_the_fingerprint() {
         let mut changed = report();
         changed.events[0].tokens.output = 21;
-        assert_ne!(fingerprint_of(&report(), TOOLS), fingerprint_of(&changed, TOOLS));
+        assert_ne!(
+            fingerprint_of(&report(), TOOLS),
+            fingerprint_of(&changed, TOOLS)
+        );
     }
 
     #[test]
     fn a_changed_name_moves_the_fingerprint() {
         let mut changed = report();
         changed.events[0].model = Some("claude-opus-4-5".to_string());
-        assert_ne!(fingerprint_of(&report(), TOOLS), fingerprint_of(&changed, TOOLS));
+        assert_ne!(
+            fingerprint_of(&report(), TOOLS),
+            fingerprint_of(&changed, TOOLS)
+        );
     }
 
     #[test]
@@ -392,6 +392,9 @@ mod tests {
     fn a_failure_moves_the_fingerprint() {
         let mut changed = report();
         changed.failures.push("unreadable".to_string());
-        assert_ne!(fingerprint_of(&report(), TOOLS), fingerprint_of(&changed, TOOLS));
+        assert_ne!(
+            fingerprint_of(&report(), TOOLS),
+            fingerprint_of(&changed, TOOLS)
+        );
     }
 }

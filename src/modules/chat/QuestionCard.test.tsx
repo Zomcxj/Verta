@@ -20,6 +20,29 @@ function html(value: SessionForm) {
 }
 
 describe("question card", () => {
+  it("disables empty invisible forms while leaving skip available", () => {
+    for (const fields of [[], [{ key: "hidden", type: "string" as const, hidden: true }], [{ key: "detail", type: "string" as const, when: [{ key: "expand", op: "eq" as const, value: true }] }]]) {
+      const out = html(form(fields));
+      expect(out).toMatch(/<button[^>]*\sdisabled=""[^>]*>提交答案/);
+      expect(out).toMatch(/<button(?![^>]*\sdisabled=)[^>]*>跳过提问/);
+      expect(out).toContain("此类提问暂时无法在对话面板中回答。");
+    }
+  });
+
+  it("masks a secret custom answer even when the question has options", () => {
+    const out = html(form([{
+      key: "token", title: "Token", type: "string", secret: true, custom: true,
+      options: [{ value: "skip", label: "Skip" }],
+    }]));
+    const customInput = out.match(/<input[^>]*placeholder="自定义答案"[^>]*>/)?.[0] ?? "";
+    expect(customInput).toContain('type="password"');
+  });
+
+  it("does not reveal a multiline secret in a textarea", () => {
+    const out = html(form([{ key: "secret", type: "string", secret: true, multiline: true }]));
+    expect(out).not.toContain("<textarea");
+    expect(out).toContain('type="password"');
+  });
   it("shows one question at a time with the arrows to move between them", () => {
     const out = html(form(twoQuestions));
     // The first question is on screen; the second is not drawn until the arrow is pressed.

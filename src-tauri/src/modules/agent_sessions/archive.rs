@@ -401,7 +401,11 @@ mod tests {
     fn every_seeded_cell_of_a_day_is_counted() {
         // Two sessions' worth of usage on one day and model are two contributions to that day.
         let mut archive = Archive::default();
-        seed(&mut archive, &[day(7, "opencode", "m", 30), day(7, "opencode", "m", 12)], OFFSET);
+        seed(
+            &mut archive,
+            &[day(7, "opencode", "m", 30), day(7, "opencode", "m", 12)],
+            OFFSET,
+        );
         assert_eq!(total(&archive, OFFSET), 42);
     }
 
@@ -463,9 +467,10 @@ mod tests {
     fn saving_and_loading_round_trips() {
         let mut archive = Archive::default();
         archive.merge_days(&[day(20691, "pi", "gpt", 42)], OFFSET);
-        archive
-            .extra
-            .insert("skipped".to_string(), serde_json::json!({"opencode": ["ses_1"]}));
+        archive.extra.insert(
+            "skipped".to_string(),
+            serde_json::json!({"opencode": ["ses_1"]}),
+        );
         let path = scratch("round-trip").join("archive.json");
         archive.save(&path).unwrap();
         let (loaded, failures) = load(&path);

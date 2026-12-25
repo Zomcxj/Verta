@@ -49,8 +49,80 @@ pub(crate) fn run_dir(run: &str) -> Option<PathBuf> {
     None
 }
 
+fn configured_root(
+    session_dir: Option<&str>,
+    agent_dir: Option<&str>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let expand = |value: &str| {
+        if value.is_empty() {
+            return None;
+        }
+        if value == "~" {
+            return home.map(Path::to_path_buf);
+        }
+        if let Some(relative) = value
+            .strip_prefix("~/")
+            .or_else(|| cfg!(windows).then(|| value.strip_prefix("~\\")).flatten())
+        {
+            let relative =
+                relative.trim_start_matches(|ch| ch == '/' || (cfg!(windows) && ch == '\\'));
+            return home.map(|path| path.join(relative));
+        }
+        let path = if value.starts_with("file://") {
+            reqwest::Url::parse(value).ok()?.to_file_path().ok()?
+        } else {
+            #[cfg(windows)]
+            let value = {
+                let drive_path = ["/mnt/", "/cygdrive/"]
+                    .iter()
+                    .find_map(|prefix| {
+                        value
+                            .get(..prefix.len())
+                            .filter(|start| start.eq_ignore_ascii_case(prefix))
+                            .map(|_| &value[prefix.len()..])
+                    })
+                    .or_else(|| value.strip_prefix('/'));
+                match drive_path {
+                    Some(path)
+                        if !value.contains('\\')
+                            && path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                            && (path.len() == 1 || path.as_bytes().get(1) == Some(&b'/')) =>
+                    {
+                        format!(
+                            "{}:\\{}",
+                            path[..1].to_ascii_uppercase(),
+                            path.get(2..).unwrap_or("").replace('/', "\\")
+                        )
+                    }
+                    _ => value.to_string(),
+                }
+            };
+            PathBuf::from(value)
+        };
+        if path.is_absolute() {
+            Some(path)
+        } else {
+            Some(std::env::current_dir().ok()?.join(path))
+        }
+    };
+
+    if let Some(value) = session_dir.filter(|value| !value.is_empty()) {
+        return expand(value);
+    }
+    if let Some(value) = agent_dir.filter(|value| !value.is_empty()) {
+        return expand(value).map(|path| path.join("sessions"));
+    }
+    home.map(|path| path.join(".pi/agent/sessions"))
+}
+
 pub(crate) fn default_root() -> Option<PathBuf> {
-    Some(dirs::home_dir()?.join(".pi/agent/sessions"))
+    let home = dirs::home_dir();
+    configured_root(
+        std::env::var("PI_CODING_AGENT_SESSION_DIR").ok().as_deref(),
+        std::env::var("PI_CODING_AGENT_DIR").ok().as_deref(),
+        home.as_deref(),
+    )
 }
 
 pub(crate) fn list() -> Result<AgentSessionsPayload, String> {
@@ -66,10 +138,7 @@ pub(crate) fn list_at(root: &Path) -> Result<AgentSessionsPayload, String> {
     }
     let mut sessions = Vec::new();
     let mut warnings = Vec::new();
-    for project_dir in child_paths(root)? {
-        if !project_dir.is_dir() {
-            continue;
-        }
+    for project_dir in session_directories(root)? {
         // Sessions first, then the runs they started: a run's `parent_id` has to be the id the parent is
         // *listed* under, and that is the one in the parent's header - the file is named after it, which
         // is where `id_in_stem` reads it back when the parent is gone.
@@ -136,10 +205,39 @@ fn session_files(project_dir: &Path) -> Vec<(PathBuf, Option<String>)> {
             .file_name()
             .and_then(|name| name.to_str())
             .map(str::to_string);
-        files.extend(run_files(&child).into_iter().map(|file| (file, stem.clone())));
+        files.extend(
+            run_files(&child)
+                .into_iter()
+                .map(|file| (file, stem.clone())),
+        );
     }
     files.retain(|(file, _)| file.extension().and_then(|ext| ext.to_str()) == Some("jsonl"));
     files
+}
+
+fn session_directories(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let children = child_paths(root)?;
+    // Custom stores are flat. Do not re-enter their artifact directories as projects.
+    let flat = children.iter().any(|path| {
+        if path.extension().is_some_and(|ext| ext == "jsonl") && path.is_file() {
+            return session_id_of(path).is_some();
+        }
+        // Artifacts can outlive the parent transcript, including its forks and runs.
+        path.is_dir()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.as_bytes().get(4) == Some(&b'-')
+                        && name.as_bytes().get(10) == Some(&b'T')
+                        && id_in_stem(name).is_some()
+                })
+    });
+    Ok(if flat {
+        vec![root.to_path_buf()]
+    } else {
+        children.into_iter().filter(|path| path.is_dir()).collect()
+    })
 }
 
 /// The `session.jsonl` of every run one session started: `<stem>/<run uuid>/run-*/`.
@@ -177,7 +275,7 @@ pub(crate) fn usage_events_at(
     if !root.is_dir() {
         return super::usage::UsageReadReport::default();
     }
-    let projects = match child_paths(root) {
+    let projects = match session_directories(root) {
         Ok(projects) => projects,
         Err(error) => {
             let mut report = super::usage::UsageReadReport::default();
@@ -254,7 +352,10 @@ fn read_session(file: &Path, parent: Option<&str>) -> Result<Option<AgentSession
                 .and_then(decode_cwd_dirname)
         });
     let Some(cwd) = cwd else {
-        return Err(format!("会话 {} 既没有 cwd 也无法从目录名还原", file.display()));
+        return Err(format!(
+            "会话 {} 既没有 cwd 也无法从目录名还原",
+            file.display()
+        ));
     };
     let title = latest_session_name(file)
         .or_else(|| title_from_prefix(&prefix))
@@ -653,9 +754,15 @@ pub(crate) fn session_path(root: &Path, id: &str) -> Result<PathBuf, String> {
 pub(crate) fn session_cwd(root: &Path, id: &str) -> Result<String, String> {
     let path = session_path(root, id)?;
     let header = read_prefix_with(&path, MAX_HEADER_BYTES, 1)?;
-    let value = header.lines().next().and_then(parse_line)
+    let value = header
+        .lines()
+        .next()
+        .and_then(parse_line)
         .ok_or_else(|| format!("pi session {id} has an invalid header"))?;
-    value.get("cwd").and_then(Value::as_str).map(str::to_string)
+    value
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::to_string)
         .ok_or_else(|| format!("pi session {id} has no working directory"))
 }
 
@@ -672,10 +779,7 @@ fn session_id_of(file: &Path) -> Option<String> {
 }
 
 fn locate(root: &Path, id: &str) -> Result<Located, String> {
-    for project_dir in child_paths(root)? {
-        if !project_dir.is_dir() {
-            continue;
-        }
+    for project_dir in session_directories(root)? {
         for (file, _parent) in session_files(&project_dir) {
             if session_id_of(&file).as_deref() != Some(id) {
                 continue;
@@ -705,6 +809,194 @@ mod tests {
     use super::*;
     // The date arithmetic behind `iso_ms` moved to `stats`, where both tools' timestamps share it.
     use super::stats::days_from_civil;
+
+    #[test]
+    fn configured_store_matches_pi_environment_precedence() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let sessions = home.join("isolated-sessions");
+        let agent = home.join("isolated-agent");
+        assert_eq!(
+            configured_root(sessions.to_str(), agent.to_str(), Some(home)),
+            Some(sessions)
+        );
+        assert_eq!(
+            configured_root(None, agent.to_str(), Some(home)),
+            Some(agent.join("sessions"))
+        );
+        assert_eq!(
+            configured_root(Some("~/sessions"), None, Some(home)),
+            Some(home.join("sessions"))
+        );
+        assert_eq!(
+            configured_root(Some(""), Some(""), Some(home)),
+            Some(home.join(".pi/agent/sessions"))
+        );
+    }
+
+    #[test]
+    fn configured_store_keeps_tilde_suffix_inside_home_and_never_falls_back_on_invalid_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        assert_eq!(
+            configured_root(Some("~//sessions"), None, Some(home)),
+            Some(home.join("sessions"))
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            configured_root(Some(r"~\/\sessions"), None, Some(home)),
+            Some(home.join("sessions"))
+        );
+        assert_eq!(
+            configured_root(Some("file://[invalid"), Some("agent"), Some(home)),
+            None
+        );
+        assert_eq!(
+            configured_root(None, Some("file://[invalid"), Some(home)),
+            None
+        );
+        assert_eq!(
+            configured_root(Some("~/sessions"), Some("agent"), None),
+            None
+        );
+    }
+
+    #[test]
+    fn configured_store_preserves_spaces_and_normalizes_pi_paths() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            configured_root(Some(" sessions "), None, None),
+            Some(cwd.join(" sessions "))
+        );
+        assert_eq!(
+            configured_root(Some("  "), None, None),
+            Some(cwd.join("  "))
+        );
+        assert_eq!(
+            configured_root(Some("relative"), None, None),
+            Some(cwd.join("relative"))
+        );
+        #[cfg(windows)]
+        for value in [
+            "/d/sessions",
+            "/mnt/d/sessions",
+            "/MNT/d/sessions",
+            "/cygdrive/d/sessions",
+            "file:///D:/sessions",
+        ] {
+            assert_eq!(
+                configured_root(Some(value), None, None),
+                Some(PathBuf::from(r"D:\sessions"))
+            );
+        }
+    }
+
+    #[test]
+    fn orphan_only_flat_store_keeps_forks_and_runs_locatable() {
+        let root = tempfile::tempdir().unwrap();
+        let stem = root.path().join("2026-12-16T00-00-00-000Z_parent");
+        let fork = write_session(&stem.join("forks"), "fork", "fork");
+        write_session(&stem.join("run-id/run-0"), "session", "run");
+        let listed = list_at(root.path()).unwrap();
+        assert_eq!(listed.sessions.len(), 2);
+        assert_eq!(
+            listed
+                .sessions
+                .iter()
+                .find(|s| s.id == "run")
+                .unwrap()
+                .parent_id
+                .as_deref(),
+            Some("parent")
+        );
+        assert_eq!(session_path(root.path(), "fork").unwrap(), fork);
+        assert!(session_path(root.path(), "run").is_ok());
+    }
+
+    #[test]
+    fn flat_store_lists_locates_and_counts_usage_without_scanning_artifacts_twice() {
+        let root = tempfile::tempdir().unwrap();
+        let stem = "2026-12-16T00-00-00-000Z_parent";
+        let file = write_session(root.path(), stem, "parent");
+        write_session(&root.path().join(stem).join("forks"), "fork", "fork");
+        write_session(
+            &root.path().join(stem).join("run-id/run-0"),
+            "session",
+            "run",
+        );
+        write_file(
+            &root.path().join(stem).join("artifacts"),
+            "not-a-session.jsonl",
+            "{}\n",
+        );
+        let usage = concat!(
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"timestamp\":1794500000000,",
+            "\"provider\":\"fixture\",\"model\":\"fixture\",\"usage\":{\"totalTokens\":17}}}\n"
+        );
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(usage.as_bytes())
+            .unwrap();
+        let listed = list_at(root.path()).unwrap();
+        let mut ids: Vec<_> = listed
+            .sessions
+            .iter()
+            .map(|session| session.id.as_str())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["fork", "parent", "run"]);
+        assert_eq!(
+            listed
+                .sessions
+                .iter()
+                .find(|s| s.id == "run")
+                .unwrap()
+                .parent_id
+                .as_deref(),
+            Some("parent")
+        );
+        assert_eq!(session_path(root.path(), "parent").unwrap(), file);
+        assert!(session_cwd(root.path(), "parent").is_ok());
+        let usage = usage_events_at(root.path(), None, &mut Default::default());
+        assert!(usage.failures.is_empty());
+        assert_eq!(usage.events.len(), 1);
+        assert_eq!(usage.events[0].tokens.total(), 17);
+        delete_at(root.path(), "fork").unwrap();
+        assert!(file.exists());
+        delete_at(root.path(), "parent").unwrap();
+        assert!(!exists_at(root.path(), "parent").unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires explicitly authorized disposable Pi store"]
+    fn isolated_pi_store_uses_environment_for_list_and_history() {
+        let root =
+            PathBuf::from(std::env::var_os("VERTA_PI_SMOKE_ROOT").expect("explicit smoke root"));
+        assert!(
+            root.is_absolute()
+                && root
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("verta-pi-isolated-")
+        );
+        let store = default_root().expect("isolated store");
+        assert_eq!(store, root.join("sessions"));
+        let id = "019b0000-0000-7000-8000-000000000001";
+        let listed = list().unwrap();
+        assert_eq!(listed.sessions.len(), 1);
+        assert_eq!(listed.sessions[0].id, id);
+        assert!(session_path(&store, id).unwrap().starts_with(&store));
+        let page = super::super::conversation::pi_page(&store, id, None, 20).unwrap();
+        assert!(page
+            .blocks
+            .iter()
+            .any(|block| block.text.as_deref() == Some("synthetic Pi history")));
+        println!("Verta default_root/list/session_path/pi_page: isolated flat store confirmed");
+    }
 
     fn write_file(dir: &Path, name: &str, body: &str) -> PathBuf {
         std::fs::create_dir_all(dir).expect("create dir");
@@ -753,7 +1045,10 @@ mod tests {
         delete_at(root.path(), "01a095c6").expect("delete");
 
         assert!(!file.exists(), "session file should be gone");
-        assert!(!artifacts.exists(), "the session's artifact directory goes too");
+        assert!(
+            !artifacts.exists(),
+            "the session's artifact directory goes too"
+        );
         assert!(sibling.exists(), "a sibling session must survive");
         assert!(
             project.join("subagent-artifacts").exists(),
@@ -815,7 +1110,10 @@ mod tests {
     fn a_missing_root_is_an_error_not_a_silent_success() {
         let root = tempfile::tempdir().expect("temp dir");
         let error = delete_at(&root.path().join("nope"), "01a085ce").expect_err("should fail");
-        assert!(error.contains("pi") || error.contains("01a085ce"), "{error}");
+        assert!(
+            error.contains("pi") || error.contains("01a085ce"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -997,7 +1295,10 @@ mod tests {
         let path = write_file(dir.path(), "s.jsonl", body);
         assert_eq!(latest_session_name(&path), None);
         assert_eq!(
-            read_session(&path, None).expect("read").expect("a session").title,
+            read_session(&path, None)
+                .expect("read")
+                .expect("a session")
+                .title,
             "我在讲 \"type\":\"session_info\" 这个字段"
         );
     }
@@ -1074,7 +1375,11 @@ mod tests {
             Some(filler_turns as u32 + 1),
             "every user message counts, including the ones past the old cut"
         );
-        assert_eq!(stats.last_at_ms, Some(9000), "the last talk is the end of the file");
+        assert_eq!(
+            stats.last_at_ms,
+            Some(9000),
+            "the last talk is the end of the file"
+        );
     }
 
     #[test]
@@ -1098,16 +1403,16 @@ mod tests {
         // 2026-09-09T05:48:06.288Z
         let ms = iso_ms("2026-09-09T05:48:06.288Z").expect("应能解析");
         assert_eq!(ms % 1000, 288);
-        assert_eq!(
-            iso_ms("1970-01-01T00:00:00Z"),
-            Some(0),
-            "epoch 本身要算对"
-        );
+        assert_eq!(iso_ms("1970-01-01T00:00:00Z"), Some(0), "epoch 本身要算对");
         assert_eq!(
             ms / 1000,
             days_from_civil(2026, 9, 9) * 86_400 + 5 * 3600 + 48 * 60 + 6
         );
-        assert_eq!(iso_ms("2024-02-29T00:00:00.000Z"), Some(1_709_164_800_000), "闰日");
+        assert_eq!(
+            iso_ms("2024-02-29T00:00:00.000Z"),
+            Some(1_709_164_800_000),
+            "闰日"
+        );
         assert_eq!(iso_ms("不是时间"), None);
         assert_eq!(iso_ms("2026-13-01T00:00:00Z"), None, "月份越界不猜");
     }
@@ -1292,7 +1597,10 @@ mod tests {
         assert!(report.failures.is_empty(), "{:?}", report.failures);
         assert_eq!(report.events.len(), 3, "the user line is not an event");
         assert_eq!(report.events[0].at_ms, 1794500000000);
-        assert_eq!(report.events[0].provider.as_deref(), Some("openai_agentrouter"));
+        assert_eq!(
+            report.events[0].provider.as_deref(),
+            Some("openai_agentrouter")
+        );
         assert_eq!(report.events[0].model.as_deref(), Some("gpt-5.6-sol"));
         assert_eq!(report.events[0].tokens.total(), 126);
         // pi's own total with no breakdown is still a counted event.
@@ -1312,7 +1620,8 @@ mod tests {
         // See the same reversal in `claude`: a store that is not there is a tool with nothing to
         // show, not a failure of the panel.
         let root = tempfile::tempdir().expect("temp dir");
-        let payload = list_at(&root.path().join("nope")).expect("a missing directory is not an error");
+        let payload =
+            list_at(&root.path().join("nope")).expect("a missing directory is not an error");
         assert!(payload.sessions.is_empty());
         assert!(payload.warnings.is_empty());
     }
@@ -1342,6 +1651,9 @@ mod tests {
         );
         let payload = list_at(root.path()).expect("list");
         assert_eq!(payload.sessions.len(), 1);
-        assert_eq!(payload.sessions[0].cwd, "F:\\VibeCoding_workspace\\portfolio");
+        assert_eq!(
+            payload.sessions[0].cwd,
+            "F:\\VibeCoding_workspace\\portfolio"
+        );
     }
 }

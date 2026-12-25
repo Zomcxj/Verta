@@ -186,7 +186,9 @@ fn finish(
     rules: &mut Vec<Rule>,
 ) {
     let Some(pending) = open.take() else { return };
-    let Some(kind) = pending.kind_of() else { return };
+    let Some(kind) = pending.kind_of() else {
+        return;
+    };
     rules.push(Rule {
         areas: areas.to_vec(),
         kind,
@@ -343,24 +345,29 @@ pub(crate) fn apply(rules: &[Rule], rows: &mut [XlsxRow], table: &mut Vec<CellSt
         let counts = matches_duplicate(&rule.kind).then(|| value_counts(rule, rows));
         for row in rows.iter_mut() {
             for cell in row.cells.iter_mut() {
-                if !rule.areas.iter().any(|area| area.holds(row.index, cell.column)) {
+                if !rule
+                    .areas
+                    .iter()
+                    .any(|area| area.holds(row.index, cell.column))
+                {
                     continue;
                 }
                 if painted.contains_key(&(row.index, cell.column)) {
                     continue;
                 }
                 let matches = match &rule.kind {
-                    Kind::Duplicate => counts
-                        .as_ref()
-                        .is_some_and(|counts| counts.get(&value_of(cell)).copied().unwrap_or(0) > 1),
-                    Kind::Unique => counts
-                        .as_ref()
-                        .is_some_and(|counts| counts.get(&value_of(cell)).copied().unwrap_or(0) == 1),
+                    Kind::Duplicate => counts.as_ref().is_some_and(|counts| {
+                        counts.get(&value_of(cell)).copied().unwrap_or(0) > 1
+                    }),
+                    Kind::Unique => counts.as_ref().is_some_and(|counts| {
+                        counts.get(&value_of(cell)).copied().unwrap_or(0) == 1
+                    }),
                     Kind::Compare {
                         operator,
                         first,
                         second,
-                    } => number_of(cell).is_some_and(|number| compares(*operator, number, *first, *second)),
+                    } => number_of(cell)
+                        .is_some_and(|number| compares(*operator, number, *first, *second)),
                     Kind::Text { operator, needle } => text_matches(*operator, &cell.text, needle),
                     Kind::Scale(_) => false,
                 };
@@ -384,7 +391,11 @@ fn paint_scale(
     let mut values: Vec<f64> = Vec::new();
     for row in rows.iter() {
         for cell in row.cells.iter() {
-            if !rule.areas.iter().any(|area| area.holds(row.index, cell.column)) {
+            if !rule
+                .areas
+                .iter()
+                .any(|area| area.holds(row.index, cell.column))
+            {
                 continue;
             }
             if let Some(number) = number_of(cell) {
@@ -402,7 +413,11 @@ fn paint_scale(
     let mut used: HashMap<String, u32> = HashMap::new();
     for row in rows.iter_mut() {
         for cell in row.cells.iter_mut() {
-            if !rule.areas.iter().any(|area| area.holds(row.index, cell.column)) {
+            if !rule
+                .areas
+                .iter()
+                .any(|area| area.holds(row.index, cell.column))
+            {
                 continue;
             }
             if painted.contains_key(&(row.index, cell.column)) {
@@ -411,7 +426,11 @@ fn paint_scale(
             let Some(number) = number_of(cell) else {
                 continue;
             };
-            let position = if span <= 0.0 { 0.0 } else { (number - smallest) / span };
+            let position = if span <= 0.0 {
+                0.0
+            } else {
+                (number - smallest) / span
+            };
             let colour = blend(stops, position);
             let index = *used.entry(colour.clone()).or_insert_with(|| {
                 table.push(CellStyle {
@@ -439,11 +458,17 @@ fn blend(stops: &[(f64, String)], position: f64) -> String {
         }
     }
     let width = upper.0 - lower.0;
-    let ratio = if width <= 0.0 { 0.0 } else { (position - lower.0) / width };
+    let ratio = if width <= 0.0 {
+        0.0
+    } else {
+        (position - lower.0) / width
+    };
     match (channels(&lower.1), channels(&upper.1)) {
         (Some(low), Some(high)) => {
             let mix = |at: usize| {
-                (low[at] + (high[at] - low[at]) * ratio).round().clamp(0.0, 255.0) as u8
+                (low[at] + (high[at] - low[at]) * ratio)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
             };
             format!("#{:02x}{:02x}{:02x}", mix(0), mix(1), mix(2))
         }
@@ -487,7 +512,11 @@ fn value_counts(rule: &Rule, rows: &[XlsxRow]) -> HashMap<String, usize> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for row in rows {
         for cell in &row.cells {
-            if !rule.areas.iter().any(|area| area.holds(row.index, cell.column)) {
+            if !rule
+                .areas
+                .iter()
+                .any(|area| area.holds(row.index, cell.column))
+            {
                 continue;
             }
             let value = value_of(cell);
@@ -509,8 +538,12 @@ fn compares(operator: Compare, value: f64, first: f64, second: Option<f64>) -> b
         Compare::LessThanOrEqual => value <= first,
         Compare::Equal => value == first,
         Compare::NotEqual => value != first,
-        Compare::Between => second.is_some_and(|second| value >= first.min(second) && value <= first.max(second)),
-        Compare::NotBetween => second.is_none_or(|second| value < first.min(second) || value > first.max(second)),
+        Compare::Between => {
+            second.is_some_and(|second| value >= first.min(second) && value <= first.max(second))
+        }
+        Compare::NotBetween => {
+            second.is_none_or(|second| value < first.min(second) || value > first.max(second))
+        }
     }
 }
 
@@ -715,9 +748,27 @@ mod tests {
         let dxfs = read_dxfs(RED, &[]);
         let rules = read_rules(xml, &dxfs, &[]);
         let mut rows = vec![
-            row(0, vec![XlsxCell { raw: Some("59.5".into()), ..cell(1, "59.5") }]),
-            row(1, vec![XlsxCell { raw: Some("60".into()), ..cell(1, "60") }]),
-            row(2, vec![XlsxCell { raw: Some("61".into()), ..cell(1, "61") }]),
+            row(
+                0,
+                vec![XlsxCell {
+                    raw: Some("59.5".into()),
+                    ..cell(1, "59.5")
+                }],
+            ),
+            row(
+                1,
+                vec![XlsxCell {
+                    raw: Some("60".into()),
+                    ..cell(1, "60")
+                }],
+            ),
+            row(
+                2,
+                vec![XlsxCell {
+                    raw: Some("61".into()),
+                    ..cell(1, "61")
+                }],
+            ),
             row(3, vec![cell(1, "n/a")]),
         ];
         let mut table: Vec<CellStyle> = Vec::new();
@@ -750,9 +801,27 @@ mod tests {
         let rules = read_rules(xml, &[], &[]);
         assert_eq!(rules.len(), 1);
         let mut rows = vec![
-            row(0, vec![XlsxCell { raw: Some("0".into()), ..cell(0, "0") }]),
-            row(1, vec![XlsxCell { raw: Some("50".into()), ..cell(0, "50") }]),
-            row(2, vec![XlsxCell { raw: Some("100".into()), ..cell(0, "100") }]),
+            row(
+                0,
+                vec![XlsxCell {
+                    raw: Some("0".into()),
+                    ..cell(0, "0")
+                }],
+            ),
+            row(
+                1,
+                vec![XlsxCell {
+                    raw: Some("50".into()),
+                    ..cell(0, "50")
+                }],
+            ),
+            row(
+                2,
+                vec![XlsxCell {
+                    raw: Some("100".into()),
+                    ..cell(0, "100")
+                }],
+            ),
         ];
         let mut table: Vec<CellStyle> = Vec::new();
         apply(&rules, &mut rows, &mut table);
@@ -772,8 +841,14 @@ mod tests {
         // A cell can be caught by two rules; the file says which one wins by its priority.
         let xml = r#"<worksheet><conditionalFormatting sqref="A1:A2"><cfRule type="duplicateValues" dxfId="1" priority="2"/><cfRule type="duplicateValues" dxfId="0" priority="1"/></conditionalFormatting></worksheet>"#;
         let dxfs = vec![
-            CellStyle { fill: Some("#111111".into()), ..Default::default() },
-            CellStyle { fill: Some("#222222".into()), ..Default::default() },
+            CellStyle {
+                fill: Some("#111111".into()),
+                ..Default::default()
+            },
+            CellStyle {
+                fill: Some("#222222".into()),
+                ..Default::default()
+            },
         ];
         let rules = read_rules(xml, &dxfs, &[]);
         let mut rows = vec![row(0, vec![cell(0, "x")]), row(1, vec![cell(0, "x")])];

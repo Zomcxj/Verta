@@ -3,13 +3,14 @@
 //! on Windows.
 
 use std::io;
-use std::mem::{size_of, zeroed};
+use std::mem::{size_of, size_of_val, zeroed};
 
 use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
@@ -21,7 +22,7 @@ unsafe impl Send for ProcessJob {}
 unsafe impl Sync for ProcessJob {}
 
 impl ProcessJob {
-    pub fn create_for(pid: u32) -> io::Result<Self> {
+    fn create_empty() -> io::Result<Self> {
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() || job == INVALID_HANDLE_VALUE {
@@ -42,23 +43,237 @@ impl ProcessJob {
                 return Err(e);
             }
 
-            let process = OpenProcess(PROCESS_TERMINATE | PROCESS_SET_QUOTA, FALSE, pid);
-            if process.is_null() {
-                let e = io::Error::last_os_error();
-                CloseHandle(job);
-                return Err(e);
-            }
-
-            let assign = AssignProcessToJobObject(job, process);
-            CloseHandle(process);
-            if assign == 0 {
-                let e = io::Error::last_os_error();
-                CloseHandle(job);
-                return Err(e);
-            }
-
             Ok(Self { handle: job })
         }
+    }
+
+    pub fn create_for(pid: u32) -> io::Result<Self> {
+        let job = Self::create_empty()?;
+        unsafe {
+            let process = OpenProcess(PROCESS_TERMINATE | PROCESS_SET_QUOTA, FALSE, pid);
+            if process.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+
+            let assign = AssignProcessToJobObject(job.handle, process);
+            let error = if assign == 0 {
+                Some(io::Error::last_os_error())
+            } else {
+                None
+            };
+            CloseHandle(process);
+            if let Some(error) = error {
+                return Err(error);
+            }
+
+            Ok(job)
+        }
+    }
+
+    pub(crate) fn terminate(&self) -> io::Result<()> {
+        // SAFETY: the borrowed job owns this handle until Drop.
+        if unsafe { TerminateJobObject(self.handle, 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_empty(&self) -> io::Result<bool> {
+        // SAFETY: the output matches the requested accounting class and the job remains borrowed.
+        unsafe {
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = zeroed();
+            if QueryInformationJobObject(
+                self.handle,
+                JobObjectBasicAccountingInformation,
+                &mut info as *mut _ as *mut _,
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(info.ActiveProcesses == 0)
+        }
+    }
+}
+
+/// A launcher assigned atomically at creation, including all non-breakaway descendants.
+pub(crate) struct JobProcess {
+    process: std::os::windows::io::OwnedHandle,
+    job: ProcessJob,
+}
+
+impl JobProcess {
+    pub(crate) fn launcher_exited(&self) -> io::Result<bool> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    pub(crate) fn job_empty(&self) -> io::Result<bool> {
+        self.job.is_empty()
+    }
+    pub(crate) fn terminate(&self) -> io::Result<()> {
+        self.job.terminate()
+    }
+}
+
+/// No process is created unless Windows accepts the job and explicit inheritance attributes.
+pub(crate) fn spawn_owned(
+    application: &std::ffi::OsStr,
+    command_line: &std::ffi::OsStr,
+    cwd: &std::path::Path,
+) -> io::Result<(JobProcess, std::io::PipeWriter, std::io::PipeReader)> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, TRUE};
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
+        InitializeProcThreadAttributeList, UpdateProcThreadAttribute, CREATE_NO_WINDOW,
+        CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    };
+
+    fn wide(value: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
+        let mut value: Vec<u16> = value.encode_wide().collect();
+        if value.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "NUL in process argument",
+            ));
+        }
+        value.push(0);
+        Ok(value)
+    }
+
+    fn inheritable(handle: HANDLE) -> io::Result<OwnedHandle> {
+        let mut copy = std::ptr::null_mut();
+        // SAFETY: duplicate only a borrowed live pipe/file handle into this process.
+        unsafe {
+            if DuplicateHandle(
+                GetCurrentProcess(),
+                handle,
+                GetCurrentProcess(),
+                &mut copy,
+                0,
+                TRUE,
+                DUPLICATE_SAME_ACCESS,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(OwnedHandle::from_raw_handle(copy))
+        }
+    }
+
+    struct Attributes {
+        storage: Vec<usize>,
+    }
+    impl Attributes {
+        fn ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+            self.storage.as_mut_ptr().cast()
+        }
+    }
+    impl Drop for Attributes {
+        fn drop(&mut self) {
+            unsafe { DeleteProcThreadAttributeList(self.ptr()) };
+        }
+    }
+
+    let application = wide(application)?;
+    let mut command_line = wide(command_line)?;
+    let cwd = wide(cwd.as_os_str())?;
+    let job = ProcessJob::create_empty()?;
+    let (input, writer) = std::io::pipe()?;
+    let (reader, output) = std::io::pipe()?;
+    let null = std::fs::OpenOptions::new().write(true).open("NUL")?;
+    let input = inheritable(input.as_raw_handle())?;
+    let output = inheritable(output.as_raw_handle())?;
+    let null = inheritable(null.as_raw_handle())?;
+    let handles = [
+        input.as_raw_handle(),
+        output.as_raw_handle(),
+        null.as_raw_handle(),
+    ];
+    let jobs = [job.handle];
+
+    // SAFETY: all buffers and attribute values stay alive through CreateProcessW and list deletion.
+    // The job handle is non-inheritable and its limits do not permit any form of breakaway.
+    unsafe {
+        let mut bytes = 0;
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut bytes);
+        if bytes == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        if InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 2, 0, &mut bytes) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut attributes = Attributes { storage };
+        for (attribute, value, size) in [
+            (
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handles.as_ptr().cast(),
+                size_of_val(&handles),
+            ),
+            (
+                PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                jobs.as_ptr().cast(),
+                size_of_val(&jobs),
+            ),
+        ] {
+            if UpdateProcThreadAttribute(
+                attributes.ptr(),
+                0,
+                attribute as usize,
+                value,
+                size,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let mut startup: STARTUPINFOEXW = zeroed();
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = handles[0];
+        startup.StartupInfo.hStdOutput = handles[1];
+        startup.StartupInfo.hStdError = handles[2];
+        startup.lpAttributeList = attributes.ptr();
+        let mut process: PROCESS_INFORMATION = zeroed();
+        if CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            TRUE,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            std::ptr::null(),
+            cwd.as_ptr(),
+            &startup.StartupInfo,
+            &mut process,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let process_handle = OwnedHandle::from_raw_handle(process.hProcess);
+        let _thread_handle = OwnedHandle::from_raw_handle(process.hThread);
+        Ok((
+            JobProcess {
+                process: process_handle,
+                job,
+            },
+            writer,
+            reader,
+        ))
     }
 }
 

@@ -384,7 +384,10 @@ mod tests {
     fn an_ordinary_directory_is_unaffected_by_the_escape_hatch() {
         let plain = std::path::Path::new("/some/repo/node_modules");
         assert!(!allow_hidden(false, plain));
-        assert!(allow_hidden(true, plain), "the flag lifts the skip as a whole");
+        assert!(
+            allow_hidden(true, plain),
+            "the flag lifts the skip as a whole"
+        );
     }
 
     fn shared_watching(dir: &std::path::Path) -> Shared {

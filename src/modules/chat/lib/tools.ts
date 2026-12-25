@@ -9,6 +9,7 @@ export const CHAT_TOOLS = [
   "opencode",
   "claude",
   "pi",
+  "codex",
 ] as const satisfies readonly AgentTool[];
 
 export type ChatTool = (typeof CHAT_TOOLS)[number];

@@ -169,12 +169,8 @@ mod tests {
 
     #[test]
     fn parse_settings_reads_all_three_fields() {
-        let settings = parse_settings(&json(
-            r#""a desktop tool""#,
-            r#""PUBLIC""#,
-            r#""ADMIN""#,
-        ))
-        .expect("应该能解析");
+        let settings = parse_settings(&json(r#""a desktop tool""#, r#""PUBLIC""#, r#""ADMIN""#))
+            .expect("应该能解析");
         assert_eq!(settings.description.as_deref(), Some("a desktop tool"));
         assert_eq!(settings.visibility.as_deref(), Some("PUBLIC"));
         assert_eq!(settings.permission.as_deref(), Some("ADMIN"));
@@ -182,7 +178,8 @@ mod tests {
 
     #[test]
     fn parse_settings_treats_an_empty_description_as_none() {
-        let settings = parse_settings(&json(r#""""#, r#""PRIVATE""#, r#""READ""#)).expect("应该能解析");
+        let settings =
+            parse_settings(&json(r#""""#, r#""PRIVATE""#, r#""READ""#)).expect("应该能解析");
         assert_eq!(settings.description, None);
         assert_eq!(settings.visibility.as_deref(), Some("PRIVATE"));
         assert_eq!(settings.permission.as_deref(), Some("READ"));
@@ -205,7 +202,10 @@ mod tests {
 
     #[test]
     fn a_description_at_the_limit_is_fine_and_one_past_it_is_not() {
-        assert_eq!(description_problem(&"x".repeat(DESCRIPTION_MAX_CHARS)), None);
+        assert_eq!(
+            description_problem(&"x".repeat(DESCRIPTION_MAX_CHARS)),
+            None
+        );
         let too_long = "x".repeat(DESCRIPTION_MAX_CHARS + 1);
         let problem = description_problem(&too_long).expect("超长应该被拦下");
         assert!(problem.contains("350"), "实际：{problem}");
@@ -223,7 +223,9 @@ mod tests {
         assert!(needs_delete_scope(
             "failed to delete: requires the delete_repo OAuth scope, run gh auth refresh -s delete_repo"
         ));
-        assert!(needs_delete_scope("HTTP 403: missing required scopes [delete_repo]"));
+        assert!(needs_delete_scope(
+            "HTTP 403: missing required scopes [delete_repo]"
+        ));
         assert!(needs_delete_scope("please reauthenticate and try again"));
         assert!(!needs_delete_scope("HTTP 404: Not Found"));
         assert!(!needs_delete_scope("must have admin rights to Repository"));

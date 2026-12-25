@@ -37,15 +37,25 @@ export function readContextUsage(tool: string, sessionId: string): ContextUsage 
   }
 }
 
-export function writeContextUsage(tool: string, sessionId: string, usage: ContextUsage): void {
+export function writeContextUsage(tool: string, sessionId: string, usage: ContextUsage | null): void {
   const store = storage();
   if (store === null) return;
   try {
     const raw = store.getItem(KEY);
     const parsed = raw === null ? {} : JSON.parse(raw) as Record<string, unknown>;
-    parsed[keyFor(tool, sessionId)] = usage;
+    if (usage === null) delete parsed[keyFor(tool, sessionId)];
+    else parsed[keyFor(tool, sessionId)] = usage;
     store.setItem(KEY, JSON.stringify(parsed));
   } catch {
     // A full or disabled store must not get in the way of reading the conversation.
   }
+}
+
+export function createContextUsageEpoch() {
+  let epoch = 0;
+  return {
+    capture: () => epoch,
+    invalidate: () => { epoch += 1; },
+    isCurrent: (captured: number) => captured === epoch,
+  };
 }

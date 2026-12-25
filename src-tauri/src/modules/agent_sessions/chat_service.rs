@@ -66,8 +66,8 @@ pub(crate) enum WatchSignal<'a> {
 fn urlencode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.as_bytes() {
-        let keep = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':');
+        let keep =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':');
         if keep {
             out.push(*byte as char);
         } else {
@@ -128,13 +128,16 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
     if status.is_success() {
         return Ok(response);
     }
-    let body = response.text().await.unwrap_or_default();
+    let body = String::from_utf8_lossy(&read_bounded_body(response).await?).into_owned();
     let message = serde_json::from_str::<serde_json::Value>(&body)
         .ok()
         .and_then(|value| {
-            ["message", "error", "detail"]
-                .iter()
-                .find_map(|key| value.get(key).and_then(|item| item.as_str()).map(str::to_string))
+            ["message", "error", "detail"].iter().find_map(|key| {
+                value
+                    .get(key)
+                    .and_then(|item| item.as_str())
+                    .map(str::to_string)
+            })
         })
         .unwrap_or_else(|| body.trim().chars().take(200).collect());
     if message.is_empty() {
@@ -146,17 +149,30 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
 
 async fn read_json(response: reqwest::Response) -> Result<serde_json::Value, String> {
     let response = expect_success(response).await?;
+    let body = read_bounded_body(response).await?;
+    serde_json::from_slice(&body)
+        .map_err(|error| format!("cannot read the service's answer: {error}"))
+}
+
+async fn read_bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
     if response
         .content_length()
         .is_some_and(|length| length > MAX_RESPONSE_BYTES)
     {
         return Err("the opencode service answered more than this endpoint should".to_string());
     }
-    let body = response
-        .text()
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|error| format!("cannot read the service's answer: {error}"))?;
-    serde_json::from_str(&body).map_err(|error| format!("cannot read the service's answer: {error}"))
+        .map_err(|error| format!("cannot read the service's answer: {error}"))?
+    {
+        if chunk.len() > MAX_RESPONSE_BYTES as usize - body.len() {
+            return Err("the opencode service answered more than this endpoint should".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 // ---------------------------------------------------------------------------
@@ -439,19 +455,32 @@ pub(crate) async fn stream_once(
     Ok(())
 }
 
-fn watchers() -> &'static Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>> {
-    static WATCHERS: OnceLock<Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>> =
-        OnceLock::new();
+struct Watcher {
+    handle: tauri::async_runtime::JoinHandle<()>,
+    subscribers: usize,
+}
+
+fn watchers() -> &'static Mutex<HashMap<String, Watcher>> {
+    static WATCHERS: OnceLock<Mutex<HashMap<String, Watcher>>> = OnceLock::new();
     WATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Return whether the underlying stream should be stopped after one panel leaves.
+fn release_watcher(subscribers: &mut usize) -> bool {
+    if *subscribers <= 1 {
+        *subscribers = 0;
+        true
+    } else {
+        *subscribers -= 1;
+        false
+    }
 }
 
 /// Start (or keep) one subscription for a session.
 fn start_watch(app: AppHandle, session_id: String) {
     let mut registry = watchers().lock().expect("watcher registry");
-    if registry
-        .get(&session_id)
-        .is_some_and(|handle| !handle.inner().is_finished())
-    {
+    if let Some(watcher) = registry.get_mut(&session_id) {
+        watcher.subscribers = watcher.subscribers.saturating_add(1);
         return;
     }
     let watched = session_id.clone();
@@ -485,7 +514,13 @@ fn start_watch(app: AppHandle, session_id: String) {
             backoff = (backoff * 2).min(MAX_BACKOFF);
         }
     });
-    registry.insert(session_id, handle);
+    registry.insert(
+        session_id,
+        Watcher {
+            handle,
+            subscribers: 1,
+        },
+    );
 }
 
 fn watch_state(session_id: &str, state: &str) -> serde_json::Value {
@@ -544,16 +579,14 @@ pub async fn session_model(
     // The session knows which project it belongs to, and the model catalogue is per directory.
     // Taken from the session rather than from the caller: a chat tab opened for an opencode
     // session does not always carry a directory, and an empty catalogue would offer no models.
-    let directory = directory
-        .map(str::to_string)
-        .or_else(|| {
-            session
-                .get("data")
-                .and_then(|data| data.get("location"))
-                .and_then(|location| location.get("directory"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        });
+    let directory = directory.map(str::to_string).or_else(|| {
+        session
+            .get("data")
+            .and_then(|data| data.get("location"))
+            .and_then(|location| location.get("directory"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    });
     let directory = directory.as_deref();
 
     // The variants are per model, and the catalogue is per directory: a model offered in one
@@ -649,9 +682,7 @@ pub async fn models_for(
         .into_iter()
         .filter_map(|item| {
             let id = item.get("id").and_then(serde_json::Value::as_str)?;
-            let provider = item
-                .get("providerID")
-                .and_then(serde_json::Value::as_str)?;
+            let provider = item.get("providerID").and_then(serde_json::Value::as_str)?;
             let variants: Vec<String> = item
                 .get("variants")
                 .and_then(serde_json::Value::as_array)
@@ -780,9 +811,13 @@ pub async fn turns(
             turns.push(super::conversation::TurnStat {
                 at_ms: self.last_created,
                 ms: (end - started).max(0),
-                active_ms: self.streamed_all.then_some(self.stream).filter(|ms| *ms > 0),
+                active_ms: self
+                    .streamed_all
+                    .then_some(self.stream)
+                    .filter(|ms| *ms > 0),
                 tokens: std::mem::take(&mut self.tokens),
                 model: self.model.take(),
+                turn_id: None,
             });
             self.last_created = 0;
             self.last_completed = 0;
@@ -885,7 +920,10 @@ pub async fn turn_output_tokens(
         .and_then(serde_json::Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let mut usage = super::conversation::TurnUsage { output: 0, model: None };
+    let mut usage = super::conversation::TurnUsage {
+        output: 0,
+        model: None,
+    };
     for message in &items {
         let created = message
             .get("time")
@@ -990,7 +1028,11 @@ pub async fn context_usage(
     if let (Some(directory), Some(model), Some(provider)) =
         (directory, model.as_deref(), provider.as_deref())
     {
-        let url = format!("{}/api/model?directory={}", service.url, urlencode(directory));
+        let url = format!(
+            "{}/api/model?directory={}",
+            service.url,
+            urlencode(directory)
+        );
         if let Ok(catalogue) = read_json(
             client
                 .get(url)
@@ -1006,7 +1048,8 @@ pub async fn context_usage(
                 .and_then(serde_json::Value::as_array)
                 .and_then(|items| {
                     items.iter().find_map(|item| {
-                        let same = item.get("id").and_then(serde_json::Value::as_str) == Some(model)
+                        let same = item.get("id").and_then(serde_json::Value::as_str)
+                            == Some(model)
                             && item.get("providerID").and_then(serde_json::Value::as_str)
                                 == Some(provider);
                         if !same {
@@ -1129,14 +1172,7 @@ pub async fn chat_set_model(
     variant: Option<String>,
 ) -> Result<(), String> {
     let service = endpoint()?;
-    set_session_model(
-        &service,
-        &session_id,
-        &provider,
-        &model,
-        variant.as_deref(),
-    )
-    .await
+    set_session_model(&service, &session_id, &provider, &model, variant.as_deref()).await
 }
 
 /// The agents a session can run as, and the one it runs as now.
@@ -1287,7 +1323,11 @@ pub async fn chat_interrupt(session_id: String) -> Result<bool, String> {
 
 async fn list_forms(service: &ServiceEndpoint, session_id: &str) -> Result<Vec<Value>, String> {
     let response = client(Some(ONESHOT_TIMEOUT))?
-        .get(format!("{}/api/session/{}/form", service.url, path_segment(session_id)))
+        .get(format!(
+            "{}/api/session/{}/form",
+            service.url,
+            path_segment(session_id)
+        ))
         .basic_auth(SERVICE_USER, Some(&service.password))
         .send()
         .await
@@ -1347,7 +1387,22 @@ pub async fn chat_form_reply(
     form_id: String,
     answer: Option<Map<String, Value>>,
 ) -> Result<(), String> {
+    // Dispatcher tests route only their unique synthetic session to a loopback fixture,
+    // never the user's service discovery file or running service.
+    #[cfg(test)]
+    {
+        let service = reply_test_endpoints().lock().unwrap().get(&session_id).cloned();
+        if let Some(service) = service {
+            return reply_form(&service, &session_id, &form_id, answer.as_ref()).await;
+        }
+    }
     reply_form(&endpoint()?, &session_id, &form_id, answer.as_ref()).await
+}
+
+#[cfg(test)]
+fn reply_test_endpoints() -> &'static Mutex<HashMap<String, ServiceEndpoint>> {
+    static ENDPOINTS: OnceLock<Mutex<HashMap<String, ServiceEndpoint>>> = OnceLock::new();
+    ENDPOINTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[tauri::command]
@@ -1375,19 +1430,234 @@ pub async fn chat_watch(app: AppHandle, session_id: String) -> Result<(), String
 #[tauri::command]
 pub async fn chat_unwatch(session_id: String) -> Result<(), String> {
     let mut registry = watchers().lock().expect("watcher registry");
-    if let Some(handle) = registry.remove(&session_id) {
-        handle.abort();
+    let should_abort = registry
+        .get_mut(&session_id)
+        .is_some_and(|watcher| release_watcher(&mut watcher.subscribers));
+    if should_abort {
+        if let Some(watcher) = registry.remove(&session_id) {
+            watcher.handle.abort();
+        }
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    /// One request a fixture service received.
+    pub(crate) struct NativeFixture {
+        id: String,
+        skip: bool,
+        retry: bool,
+        fixture: Fixture,
+    }
+
+    impl NativeFixture {
+        pub fn new(skip: bool) -> Self {
+            let fixture = native_form_service(false);
+            let id = format!(
+                "isolated-native-{}-{}",
+                if skip { "skip" } else { "submit" },
+                fixture.url.rsplit(':').next().unwrap()
+            );
+            reply_test_endpoints()
+                .lock()
+                .unwrap()
+                .insert(id.clone(), fixture.endpoint());
+            Self {
+                id,
+                skip,
+                retry: false,
+                fixture,
+            }
+        }
+
+        pub fn new_retry() -> Self {
+            let fixture = native_form_service(true);
+            let id = format!(
+                "isolated-native-retry-{}",
+                fixture.url.rsplit(':').next().unwrap()
+            );
+            reply_test_endpoints()
+                .lock()
+                .unwrap()
+                .insert(id.clone(), fixture.endpoint());
+            Self {
+                id,
+                skip: true,
+                retry: true,
+                fixture,
+            }
+        }
+
+        pub fn command(&self) -> &'static str {
+            "chat_form_reply"
+        }
+
+        pub fn body(&self) -> Value {
+            if self.skip {
+                serde_json::json!({
+                    "sessionId": self.id,
+                    "formId": "frm_skip",
+                    "answer": Value::Null,
+                })
+            } else {
+                serde_json::json!({
+                    "sessionId": self.id,
+                    "formId": "frm_submit",
+                    "answer": { "choice": "Brief", "confirm": false },
+                })
+            }
+        }
+
+        pub fn verify(&self) {
+            let all_requests = self.fixture.requests();
+            let queries: Vec<_> = all_requests.iter().filter(|r| r.method == "GET").collect();
+            assert_eq!(queries.len(), if self.retry { 3 } else { 2 });
+            for query in queries {
+                assert_eq!(query.path, format!("/api/session/{}/form", self.id));
+            }
+            let requests: Vec<_> = all_requests.iter().filter(|r| r.method != "GET").collect();
+            let expected_len = if self.retry { 2 } else { 1 };
+            assert_eq!(
+                requests.len(),
+                expected_len,
+                "expected exactly {expected_len} OpenCode HTTP request(s)"
+            );
+            for request in &requests {
+                assert_eq!(
+                    request.authorization, "Basic b3BlbmNvZGU6cHc=",
+                    "expected Basic auth header"
+                );
+                if self.skip {
+                    assert_eq!(request.method, "DELETE");
+                    assert_eq!(
+                        request.path,
+                        format!("/api/session/{}/form/frm_skip", self.id)
+                    );
+                    assert!(request.body.is_empty(), "DELETE body must be empty");
+                } else {
+                    assert_eq!(request.method, "POST");
+                    assert_eq!(
+                        request.path,
+                        format!("/api/session/{}/form/frm_submit/reply", self.id)
+                    );
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&request.body).expect("OpenCode JSON body"),
+                        serde_json::json!({ "answer": { "choice": "Brief", "confirm": false } })
+                    );
+                }
+            }
+        }
+    }
+
+    impl Drop for NativeFixture {
+        fn drop(&mut self) {
+            reply_test_endpoints().lock().unwrap().remove(&self.id);
+        }
+    }
+
+    pub(crate) async fn native_pending(session_id: String) -> Result<Vec<Value>, String> {
+        let endpoint = reply_test_endpoints().lock().unwrap().get(&session_id)
+            .cloned().ok_or("unknown isolated session")?;
+        list_forms(&endpoint, &session_id).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires captured ChatPane IPC fixture and an isolated output directory"]
+    async fn question_ipc_probe_opencode() {
+        let fixture_path =
+            std::env::var_os("VERTA_QUESTION_IPC_FIXTURE").expect("IPC fixture path");
+        let calls: Vec<Value> =
+            serde_json::from_slice(&std::fs::read(fixture_path).expect("read IPC fixture"))
+                .expect("IPC fixture array");
+        assert_eq!(calls.len(), 6, "submit and skip for each agent");
+        let calls: Vec<_> = calls
+            .iter()
+            .filter(|call| call["command"] == "chat_form_reply")
+            .collect();
+        assert_eq!(calls.len(), 2);
+        let fixture = fixture_service(vec![(204, ""), (204, "")]);
+        for (call, skip) in calls.into_iter().zip([false, true]) {
+            let form_id = if skip { "frm_skip" } else { "frm_submit" };
+            let answer = if skip {
+                Value::Null
+            } else {
+                serde_json::json!({ "format": "Brief", "sections": ["API", "Notes"] })
+            };
+            assert_eq!(
+                call["args"],
+                serde_json::json!({
+                    "sessionId": "isolated-opencode", "formId": form_id, "answer": answer,
+                })
+            );
+            let args = &call["args"];
+            reply_form(
+                &fixture.endpoint(),
+                args["sessionId"].as_str().unwrap(),
+                args["formId"].as_str().unwrap(),
+                args["answer"].as_object(),
+            )
+            .await
+            .expect("send captured OpenCode answer to loopback fixture");
+        }
+        let output: Vec<_> = fixture.requests().into_iter().map(|request| serde_json::json!({
+            "method": request.method, "path": request.path,
+            "body": if request.body.is_empty() { Value::Null } else { serde_json::from_str::<Value>(&request.body).expect("OpenCode JSON body") },
+        })).collect();
+        assert_eq!(output.len(), 2);
+        let directory = std::path::PathBuf::from(
+            std::env::var_os("VERTA_QUESTION_RPC_OUTPUT").expect("RPC output directory"),
+        );
+        std::fs::create_dir_all(&directory).expect("create probe output directory");
+        std::fs::write(
+            directory.join("opencode.json"),
+            serde_json::to_vec_pretty(&output).unwrap(),
+        )
+        .expect("write OpenCode probe output");
+    }
+
+    /// The complete OpenCode reply command path uses the registered dispatcher and a loopback service.
+    #[test]
+    fn opencode_reply_dispatcher_routes_submit_skip_and_failure() {
+        let fixture = fixture_service(vec![(204, ""), (404, "withdrawn"), (204, "")]);
+        let id = format!("isolated-dispatch-{}", fixture.url.rsplit(':').next().unwrap());
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { reply_test_endpoints().lock().unwrap().remove(&self.0); }
+        }
+        reply_test_endpoints().lock().unwrap().insert(id.clone(), fixture.endpoint());
+        let _cleanup = Cleanup(id.clone());
+        let app = tauri::test::mock_builder()
+            .invoke_handler(tauri::generate_handler![chat_form_reply])
+            .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+        let invoke = |body| tauri::webview::InvokeRequest {
+            cmd: "chat_form_reply".into(), callback: tauri::ipc::CallbackFn(0), error: tauri::ipc::CallbackFn(1),
+            url: "http://tauri.localhost".parse().unwrap(), body: tauri::ipc::InvokeBody::Json(body),
+            headers: Default::default(), invoke_key: tauri::test::INVOKE_KEY.into(),
+        };
+        let malformed = tauri::test::get_ipc_response(&webview, invoke(serde_json::json!({"sessionId":id,"formId":"frm_bad","answer":[]})));
+        assert!(malformed.is_err());
+        assert!(fixture.requests().is_empty());
+        let answer = serde_json::json!({"choice":"Brief", "confirm":false});
+        tauri::test::assert_ipc_response(&webview, invoke(serde_json::json!({"sessionId":id,"formId":"frm_submit","answer":answer})), Ok::<_, Value>(Value::Null));
+        let skip = serde_json::json!({"sessionId":id,"formId":"frm_skip","answer":null});
+        assert!(tauri::test::get_ipc_response(&webview, invoke(skip.clone())).is_err());
+        tauri::test::assert_ipc_response(&webview, invoke(skip), Ok::<_, Value>(Value::Null));
+        let requests = fixture.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, format!("/api/session/{id}/form/frm_submit/reply"));
+        assert_eq!(serde_json::from_str::<Value>(&requests[0].body).unwrap(), serde_json::json!({"answer":answer}));
+        for request in &requests[1..] {
+            assert_eq!(request.method, "DELETE");
+            assert_eq!(request.path, format!("/api/session/{id}/form/frm_skip"));
+        }
+    }
+
     #[derive(Debug, Clone)]
     struct Recorded {
         method: String,
@@ -1425,19 +1695,31 @@ mod tests {
 
     /// A loopback server answering `responses` in order, recording what it was asked.
     fn fixture_service(responses: Vec<(u16, &'static str)>) -> Fixture {
+        fixture_service_inner(responses, false)
+    }
+
+    fn native_form_service(retry: bool) -> Fixture {
+        fixture_service_inner(if retry { vec![(500, "temporary failure"), (204, "")] }
+            else { vec![(204, "")] }, true)
+    }
+
+    fn fixture_service_inner(responses: Vec<(u16, &'static str)>, stateful: bool) -> Fixture {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback server");
         listener.set_nonblocking(true).expect("nonblocking accept");
         let address = listener.local_addr().expect("server address");
         let seen: Arc<Mutex<Vec<Recorded>>> = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&seen);
         let server = std::thread::spawn(move || {
-            for (status, body) in responses {
-                let deadline = Instant::now() + Duration::from_secs(5);
+            let mut responses = responses.into_iter();
+            let mut pending = true;
+            loop {
+                let deadline = Instant::now() + Duration::from_secs(120);
                 let mut stream = loop {
                     match listener.accept() {
                         Ok((stream, _)) => break stream,
                         Err(error)
-                            if error.kind() == std::io::ErrorKind::WouldBlock
+                            if (error.kind() == std::io::ErrorKind::WouldBlock
+                                || error.raw_os_error() == Some(10035))
                                 && Instant::now() < deadline =>
                         {
                             std::thread::sleep(Duration::from_millis(5));
@@ -1458,6 +1740,21 @@ mod tests {
                 let mut parts = start.split(' ');
                 let method = parts.next().unwrap_or_default().to_string();
                 let path = parts.next().unwrap_or_default().to_string();
+                let is_query = stateful && method == "GET";
+                let (status, body) = if is_query {
+                    let session_id = path.split('/').nth(3).unwrap();
+                    let forms = if pending { vec![serde_json::json!({
+                        "id": if session_id.contains("submit") { "frm_submit" } else { "frm_skip" },
+                        "sessionID": session_id, "title": "Synthetic question", "fields": [],
+                    })] } else { vec![] };
+                    (200, serde_json::json!({"data": forms}).to_string())
+                } else {
+                    match responses.next() {
+                        Some((status, body)) => (status, body.to_string()),
+                        None => break,
+                    }
+                };
+                if stateful && !is_query && status < 300 { pending = false; }
                 let authorization = lines
                     .filter_map(|line| {
                         let (name, value) = line.split_once(':')?;
@@ -1480,6 +1777,9 @@ mod tests {
                 );
                 eprintln!("[fixture] sending: {:?}", response);
                 let _ = stream.write_all(response.as_bytes());
+                if stateful {
+                    if is_query && !pending { break; }
+                } else if responses.len() == 0 { break; }
             }
         });
         Fixture {
@@ -1541,12 +1841,22 @@ mod tests {
         let seen = fixture.requests();
         // The bytes stay on disk: the service is local and opens the path itself.
         assert!(
-            seen[0].body.contains("\"uri\":\"file:///D:/work/my%20spec.pdf\""),
+            seen[0]
+                .body
+                .contains("\"uri\":\"file:///D:/work/my%20spec.pdf\""),
             "{}",
             seen[0].body
         );
-        assert!(seen[0].body.contains("\"name\":\"my spec.pdf\""), "{}", seen[0].body);
-        assert!(seen[0].body.contains("\"text\":\"read this\""), "{}", seen[0].body);
+        assert!(
+            seen[0].body.contains("\"name\":\"my spec.pdf\""),
+            "{}",
+            seen[0].body
+        );
+        assert!(
+            seen[0].body.contains("\"text\":\"read this\""),
+            "{}",
+            seen[0].body
+        );
     }
 
     #[tokio::test]
@@ -1587,7 +1897,11 @@ mod tests {
         assert_eq!(seen["variant"], "max");
         assert_eq!(seen["variants"], serde_json::json!(["high", "max"]));
         // The catalogue is asked about this session's directory: a model need not exist in another.
-        assert!(fixture.requests()[1].path.contains("directory="), "{:?}", fixture.requests()[1].path);
+        assert!(
+            fixture.requests()[1].path.contains("directory="),
+            "{:?}",
+            fixture.requests()[1].path
+        );
     }
 
     #[tokio::test]
@@ -1630,7 +1944,10 @@ mod tests {
         assert_eq!(turns.len(), 1, "the second prompt has no answer yet");
         assert_eq!(turns[0].tokens, 180, "output and reasoning of every step");
         assert_eq!(turns[0].active_ms, Some(1_000), "the two windows added up");
-        assert_eq!(turns[0].ms, 4_200, "the prompt's created to the last message's completed");
+        assert_eq!(
+            turns[0].ms, 4_200,
+            "the prompt's created to the last message's completed"
+        );
         assert_eq!(turns[0].at_ms, 4_000);
         assert_eq!(turns[0].model.as_deref(), Some("glm-5.3-flash"));
     }
@@ -1651,7 +1968,10 @@ mod tests {
         )]);
         let turns = turns(&fixture.endpoint(), "ses_1").await.expect("turns");
         assert_eq!(turns[0].tokens, 120, "the tokens are still counted");
-        assert_eq!(turns[0].active_ms, None, "a step with no window leaves no honest rate");
+        assert_eq!(
+            turns[0].active_ms, None,
+            "a step with no window leaves no honest rate"
+        );
     }
 
     #[tokio::test]
@@ -1673,7 +1993,10 @@ mod tests {
         )]);
         let turns = turns(&fixture.endpoint(), "ses_1").await.expect("turns");
         assert_eq!(turns.len(), 1, "one visible turn, one stat");
-        assert_eq!(turns[0].tokens, 140, "the answer after the notice is the same turn");
+        assert_eq!(
+            turns[0].tokens, 140,
+            "the answer after the notice is the same turn"
+        );
     }
 
     #[test]
@@ -1703,6 +2026,94 @@ mod tests {
             .expect_err("refused");
         assert!(error.contains("maybe"), "{error}");
         assert!(fixture.requests().is_empty(), "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn chunked_service_json_is_bounded_even_without_content_length() {
+        use std::io::Write;
+
+        for size in [128, 4 * 1024 * 1024, 4 * 1024 * 1024 + 1] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback server");
+            let address = listener.local_addr().expect("server address");
+            let server = std::thread::spawn(move || -> std::io::Result<()> {
+                let (mut stream, _) = listener.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                let _ = read_request(&mut stream);
+                stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )?;
+                let json = "{\"ok\":true}";
+                let body = format!("{json}{}", " ".repeat(size - json.len()));
+                for chunk in body.as_bytes().chunks(32 * 1024) {
+                    write!(stream, "{:X}\r\n", chunk.len())?;
+                    stream.write_all(chunk)?;
+                    stream.write_all(b"\r\n")?;
+                }
+                stream.write_all(b"0\r\n\r\n")
+            });
+            let response = client(Some(ONESHOT_TIMEOUT))
+                .expect("client")
+                .get(format!("http://{address}/large"))
+                .send()
+                .await
+                .expect("response");
+            assert_eq!(response.content_length(), None);
+            let result = read_json(response).await;
+            // An oversized response may be dropped before the fixture finishes writing.
+            let written = server.join().expect("server thread");
+            if size <= 4 * 1024 * 1024 {
+                written.expect("complete allowed response");
+                assert_eq!(
+                    result.expect("allowed body"),
+                    serde_json::json!({"ok": true})
+                );
+            } else {
+                let error = result.expect_err("oversized body refused");
+                assert!(error.contains("more than this endpoint should"), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_chunked_error_body_is_bounded_before_formatting_service_error() {
+        use std::io::Write;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback server");
+        let address = listener.local_addr().expect("server address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .expect("write timeout");
+            let _ = read_request(&mut stream);
+            stream
+                .write_all(b"HTTP/1.1 500 Error\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                .expect("chunked response header");
+            let json = "{\"message\":\"service failure\"}";
+            let body = format!("{json}{}", " ".repeat(4 * 1024 * 1024 + 1 - json.len()));
+            for chunk in body.as_bytes().chunks(32 * 1024) {
+                write!(stream, "{:X}\r\n", chunk.len()).expect("chunk size");
+                stream.write_all(chunk).expect("chunk body");
+                stream.write_all(b"\r\n").expect("chunk end");
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        });
+        let response = client(Some(ONESHOT_TIMEOUT))
+            .expect("client")
+            .get(format!("http://{address}/error"))
+            .send()
+            .await
+            .expect("response");
+        assert_eq!(response.content_length(), None);
+        let error = read_json(response)
+            .await
+            .expect_err("oversized error body refused");
+        assert!(error.contains("more than this endpoint should"), "{error}");
+        server.join().expect("server thread");
     }
 
     #[tokio::test]
@@ -1736,7 +2147,9 @@ mod tests {
         ] {
             let fixture = fixture_service(vec![(200, body)]);
             assert_eq!(
-                interrupt(&fixture.endpoint(), "ses_1").await.expect("answer"),
+                interrupt(&fixture.endpoint(), "ses_1")
+                    .await
+                    .expect("answer"),
                 expected,
                 "{body}"
             );
@@ -1776,6 +2189,15 @@ mod tests {
     }
 
     #[test]
+    fn an_open_code_watcher_stays_until_the_last_panel_unsubscribes() {
+        let mut subscribers = 2;
+        assert!(!release_watcher(&mut subscribers));
+        assert_eq!(subscribers, 1);
+        assert!(release_watcher(&mut subscribers));
+        assert_eq!(subscribers, 0);
+    }
+
+    #[test]
     fn an_event_is_routed_by_the_session_it_names() {
         assert_eq!(
             event_session(r#"{"data":{"sessionID":"ses_1"}}"#),
@@ -1792,7 +2214,10 @@ mod tests {
     #[tokio::test]
     async fn forms_are_listed_answered_and_cancelled_within_their_own_session() {
         let fixture = fixture_service(vec![
-            (200, r#"{"data":[{"id":"frm_1","sessionID":"ses_1","title":"Question","fields":[]},{"id":"frm_other","sessionID":"ses_other","title":"Other","fields":[]}]}"#),
+            (
+                200,
+                r#"{"data":[{"id":"frm_1","sessionID":"ses_1","title":"Question","fields":[]},{"id":"frm_other","sessionID":"ses_other","title":"Other","fields":[]}]}"#,
+            ),
             (204, ""),
             (204, ""),
         ]);
@@ -1812,7 +2237,10 @@ mod tests {
         assert_eq!(requests[0].path, "/api/session/ses_1/form");
         assert_eq!(requests[1].path, "/api/session/ses_1/form/frm_1/reply");
         assert_eq!(requests[1].method, "POST");
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&requests[1].body).unwrap()["answer"], answer);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[1].body).unwrap()["answer"],
+            answer
+        );
         assert_eq!(requests[2].path, "/api/session/ses_1/form/frm_2");
         assert_eq!(requests[2].method, "DELETE");
     }

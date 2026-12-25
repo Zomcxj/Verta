@@ -45,8 +45,7 @@ pub fn window_backdrop_kind() -> Backdrop {
 ///
 /// `None` until the frontend asks for one, which is also the honest answer while
 /// the user has the effect switched off.
-static ACTIVE_BACKDROP: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
+static ACTIVE_BACKDROP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn active_code(backdrop: Backdrop) -> u8 {
     match backdrop {
@@ -294,9 +293,9 @@ const ACRYLIC_TINT_ALPHA: u32 = 0x4d;
 /// run time (linking to it would break startup where the export is missing).
 #[cfg(target_os = "windows")]
 mod accent {
+    use windows_sys::core::BOOL;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    use windows_sys::core::BOOL;
 
     /// `WCA_ACCENT_POLICY`.
     const ATTRIBUTE: u32 = 0x13;
@@ -318,8 +317,7 @@ mod accent {
         size: usize,
     }
 
-    type SetWindowCompositionAttribute =
-        unsafe extern "system" fn(HWND, *mut Data) -> BOOL;
+    type SetWindowCompositionAttribute = unsafe extern "system" fn(HWND, *mut Data) -> BOOL;
 
     fn resolve() -> Option<SetWindowCompositionAttribute> {
         unsafe {

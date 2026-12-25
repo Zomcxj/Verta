@@ -1,12 +1,15 @@
 pub mod types;
 
 mod archive;
+pub mod attachment;
 pub mod chat_service;
 mod claude;
-pub mod attachment;
 pub mod claude_chat;
-mod codex;
 mod claude_status;
+mod codex;
+pub mod codex_chat;
+mod codex_history;
+mod codex_rollout;
 pub mod conversation;
 mod delete;
 mod dsh;
@@ -15,15 +18,15 @@ pub mod panel;
 mod pi;
 pub mod pi_chat;
 mod procs;
-mod workbuddy;
-mod zcode;
 mod service_turns;
 pub mod stats;
 pub mod usage;
 mod usage_cache;
 pub mod usage_refresh;
 pub mod watch;
+mod workbuddy;
 mod wsl;
+mod zcode;
 
 use std::path::PathBuf;
 
@@ -70,9 +73,7 @@ pub struct RunningSessions {
 /// timeout. A failure of the blocking pool itself reads as "could not ask" for both tools - the
 /// inner `Option` is what the caller acts on, and it decides nothing from an error.
 #[tauri::command]
-pub async fn agent_sessions_running(
-    distro: Option<String>,
-) -> Result<RunningSessions, String> {
+pub async fn agent_sessions_running(distro: Option<String>) -> Result<RunningSessions, String> {
     let asked = crate::modules::fs::blocking(move || {
         let opencode = match distro.as_deref() {
             None => match dirs::home_dir() {
@@ -89,8 +90,9 @@ pub async fn agent_sessions_running(
         // boundary yet: no answer is the honest one, and those rows keep the write window.
         let claude = match distro {
             Some(_) => None,
-            None => claude::config_dir()
-                .and_then(|config| claude_status::busy_session_ids(&config)),
+            None => {
+                claude::config_dir().and_then(|config| claude_status::busy_session_ids(&config))
+            }
         };
         Ok(RunningSessions { opencode, claude })
     })
@@ -609,7 +611,10 @@ mod tests {
     fn keeps_rows_that_only_look_alike() {
         // Different ids, same title: two sessions, not one.
         let payload = AgentSessionsPayload {
-            sessions: vec![row("a", None, 2, "daily task"), row("b", None, 1, "daily task")],
+            sessions: vec![
+                row("a", None, 2, "daily task"),
+                row("b", None, 1, "daily task"),
+            ],
             warnings: vec![],
         };
         assert_eq!(one_row_per_session(payload).sessions.len(), 2);
@@ -638,9 +643,7 @@ mod usage_tests {
             r#"{"type":"assistant","timestamp":"2026-11-12T10:00:00.000Z","message":{"model":"m-a","usage":{"input_tokens":10}}}"#,
         );
         write(
-            &dir
-                .path()
-                .join("pi/--proj--/sess/6f0a/run-0/session.jsonl"),
+            &dir.path().join("pi/--proj--/sess/6f0a/run-0/session.jsonl"),
             r#"{"type":"message","message":{"role":"assistant","provider":"prov","model":"m-b","timestamp":1794580000000,"usage":{"totalTokens":90}}}"#,
         );
         let db = dir.path().join("opencode.db");
@@ -787,7 +790,6 @@ mod usage_tests {
         assert_eq!(payload.days[1].label, usage::day_label(1));
     }
 }
-
 
 #[cfg(test)]
 mod real_store_probe {

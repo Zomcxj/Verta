@@ -18,6 +18,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { toast } from "sonner";
 import { Spinner } from "@/components/ui/spinner";
 import { BlockView, MachinerySummary } from "./BlockView";
 import { Composer } from "./Composer";
@@ -26,17 +27,21 @@ import { QuestionRail } from "./QuestionRail";
 import { PermissionCards } from "./PermissionCards";
 import { SessionSettings } from "./SessionSettings";
 import { applyClaudeLine, applyEvent, applyPiRecord, emptyLive, type LiveState, readChatEvent } from "./lib/live";
+import { applyCodexRecord, codexQuestionForm } from "./lib/codexLive";
+import { mountCodexPanel } from "./lib/codexWriter";
 import { useChatActivityStore } from "./lib/activity";
 import { panelKey, useChatPanelSession, useChatPanelStore } from "./lib/panelStore";
-import { questionText, transcriptItems, useDensity, userQuestions } from "./lib/density";
+import { transcriptItems, useDensity, userQuestions } from "./lib/density";
 import { optimisticUser } from "./lib/optimistic";
 import { mergeOlder, readRecentHistory, shouldStickToBottom } from "./lib/paging";
 import { resolveActiveQuestionLine } from "./lib/questionRail";
-import { isRecalled, loadRecalled, rememberRecalled, type Recall, turnOf } from "./lib/recall";
-import { loadLastTurn, pairTurns, rememberLastTurn, type TurnRecord } from "./lib/turnLog";
+import { isRecalled, loadRecalled, recallTurn, rememberRecalled, type Recall } from "./lib/recall";
+import { loadLastTurn, pairTurns, rememberLastTurn, rememberedMatches, turnEnds, type TurnRecord } from "./lib/turnLog";
+import { clearTurnStatsAfterRecall } from "./lib/turnCache";
 import { elapsedLabel, turnRate } from "./lib/turnTime";
 import { borrowable, loadWatched, rememberWatched, sameTurn, watchRecord } from "./lib/turnWatch";
 import { CLAUDE_QUESTION_TOOL, claudeFields, mergeReceipts, piQuestionForm, questionReceipt } from "./lib/questions";
+import { retainAsyncSubscription } from "./lib/serviceWatch";
 
 /** No run is open, which is the state of every transcript at first. */
 const NO_RUNS: ReadonlySet<string> = new Set();
@@ -118,8 +123,13 @@ export function ChatPane({
   const terminalFont = useTerminalFont();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [live, setLive] = useState<LiveState>(() => emptyLive([]));
+  const codexEventVersion = useRef(0);
   const [forms, setForms] = useState<SessionForm[]>([]);
   const [piSettings, setPiSettings] = useState<ConversationPage["piSettings"]>();
+  const [piStateVersion, setPiStateVersion] = useState(0);
+  const [codexStateVersion, setCodexStateVersion] = useState(0);
+  const codexStateVersionRef = useRef(codexStateVersion);
+  codexStateVersionRef.current = codexStateVersion;
   const [receipts, setReceipts] = useState<ConversationBlock[]>([]);
   const [recalled, setRecalled] = useState<Recall[]>(() => loadRecalled(tab.tool, tab.sessionId));
   const formRead = useRef(0);
@@ -258,6 +268,10 @@ export function ChatPane({
    * not.
    */
   const [turnStats, setTurnStats] = useState<TurnStat[]>([]);
+  const turnsRead = useRef(0);
+  const turnIdentity = `${tab.tool}:${tab.sessionId}`;
+  const turnIdentityRef = useRef(turnIdentity);
+  turnIdentityRef.current = turnIdentity;
   /**
    * The newest turn this pane did not watch, read from what the last visit measured.
    *
@@ -279,9 +293,12 @@ export function ChatPane({
    */
   const reloadTurns = useCallback(
     (measured?: number | null, basis: "text" | "reasoning" = "text") => {
+      const request = ++turnsRead.current;
+      const identity = turnIdentity;
       void native
         .chatTurns(tab.tool, tab.sessionId)
         .then((stats) => {
+          if (request !== turnsRead.current || identity !== turnIdentityRef.current) return;
           const newest = stats[stats.length - 1];
           if (newest === undefined) {
             setTurnStats(stats);
@@ -293,12 +310,7 @@ export function ChatPane({
           // text: for a model that thinks a lot the pane's span is far shorter than the call, and
           // dividing the call's tokens by it read three times too fast. So the store's window wins.
           const measuredMs = measured ?? 0;
-          const timed =
-            measuredMs > 0 && !((newest.activeMs ?? 0) > 0)
-              ? stats.map((stat, index) =>
-                  index === stats.length - 1 ? { ...stat, activeMs: measuredMs } : stat,
-                )
-              : stats;
+          const timed = stats;
           // The measurement is kept with this turn's own clock, so a later re-read can tell whether
           // the newest turn is still the one that was watched. Without the clock it is only kept
           // when it can never be borrowed - a store that records its own window.
@@ -312,8 +324,9 @@ export function ChatPane({
           }
           // A turn this pane did not watch has no measurement of its own: what an earlier visit
           // timed is borrowed only when the store's clock says it is the same turn.
-          const carried = sameTurn(loadWatched(tab.tool, tab.sessionId), newest.ms)
-            ? loadWatched(tab.tool, tab.sessionId)
+          const watched = loadWatched(tab.tool, tab.sessionId);
+          const carried = sameTurn(watched, newest.ms)
+            ? watched
             : null;
           const borrowed = measuredMs > 0 ? null : carried;
           const patched =
@@ -332,13 +345,15 @@ export function ChatPane({
             activeMs: (last.activeMs ?? 0) > 0 ? (last.activeMs as number) : 0,
             tokens: last.tokens > 0 ? last.tokens : null,
             model: last.model,
+            atMs: last.atMs,
+            turnId: last.turnId,
           };
           setRemembered(kept);
           rememberLastTurn(tab.tool, tab.sessionId, kept);
         })
         .catch(() => undefined);
     },
-    [tab.tool, tab.sessionId],
+    [tab.tool, tab.sessionId, turnIdentity],
   );
   useEffect(() => {
     setTurnStats([]);
@@ -375,54 +390,31 @@ export function ChatPane({
   /**
    * The cost line under each answer, matched to the transcript row it belongs under.
    *
-   * A turn's last row is the row whose block was written last, and the store's stat carries that
-   * same timestamp, so a stat lands under its own answer. A turn still running has no last row
-   * yet, so its stat waits until it ends - the clock under the transcript covers it meanwhile.
+   * A turn runs from the reader's message that opened it to its own last row, and the store's stat
+   * is stamped inside that span; `turnEnds` finds the spans and `pairTurns` is what turns the two
+   * into pairs. A turn still running has no last row yet, so its stat waits until it ends - the
+   * clock under the transcript covers it meanwhile.
    */
   type TurnLine = { turn: TurnRecord; answer: string };
   const turnLines = useMemo(() => {
     const lines = new Map<number, TurnLine>();
-    const ends: { index: number; atMs: number; answer: string }[] = [];
-    let last = -1;
-    let lastAt = 0;
-    let answer = "";
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      if (item === undefined) continue;
-      // Only a message the reader typed starts a turn: a question card's receipt and a file are
-      // the reader's words too, but they belong to the turn the agent is already answering.
-      if (item.kind === "block" && questionText(item.block) !== "") {
-        if (last >= 0) ends.push({ index: last, atMs: lastAt, answer });
-        last = -1;
-        answer = "";
-      } else {
-        last = i;
-        lastAt =
-          item.kind === "block"
-            ? item.block.atMs
-            : (item.blocks[item.blocks.length - 1]?.atMs ?? 0);
-        // The answer is what the turn's copy button hands back: the assistant's prose, not the
-        // tool output or the thoughts between it.
-        if (
-          item.kind === "block" &&
-          item.block.role === "assistant" &&
-          item.block.kind === "text" &&
-          item.block.text
-        ) {
-          answer = answer === "" ? item.block.text : `${answer}\n\n${item.block.text}`;
-        }
-      }
-    }
-    if (!live.running && last >= 0) ends.push({ index: last, atMs: lastAt, answer });
+    const ends = turnEnds(items, live.running);
     if (turnStats.length === 0) {
       const newest = ends[ends.length - 1];
-      if (remembered !== null && newest !== undefined) {
+      const newestFromMs = newest?.fromMs;
+      if (
+        remembered !== null &&
+        newest !== undefined &&
+        newestFromMs != null &&
+        rememberedMatches(remembered, newest, ends) &&
+        !loadRecalled(tab.tool, tab.sessionId).some((entry) => entry.atMs >= newestFromMs)
+      ) {
         lines.set(newest.index, { turn: remembered, answer: newest.answer });
       }
       return lines;
     }
-    // The stat that belongs to each turn, paired from the newest back: see `pairTurns` for why the
-    // timestamps alone are not enough.
+    // The stat that belongs to each turn, matched by the turn's own interval: see `pairTurns` for
+    // why neither position nor the nearest stamp is ownership.
     for (const [index, best] of pairTurns(ends, turnStats)) {
       const end = ends.find((item) => item.index === index);
       if (end === undefined) continue;
@@ -437,7 +429,7 @@ export function ChatPane({
       });
     }
     return lines;
-  }, [items, live.running, turnStats, remembered]);
+  }, [items, live.running, turnStats, remembered, tab.tool, tab.sessionId]);
   /** The line under an answer: what wrote it, how long it took, and how fast it wrote. */
   const turnLineText = useCallback(
     (turn: TurnRecord) => {
@@ -539,6 +531,7 @@ export function ChatPane({
   );
 
   const refreshForms = useCallback(() => {
+    if (tab.tool !== "opencode") return;
     window.clearTimeout(formRetry.current);
     const read = ++formRead.current;
     const load = (delay: number) => {
@@ -550,7 +543,7 @@ export function ChatPane({
       });
     };
     load(500);
-  }, [tab.sessionId]);
+  }, [tab.sessionId, tab.tool]);
 
   /**
    * Read the newest history again and put it on screen.
@@ -572,34 +565,58 @@ export function ChatPane({
       });
   }, [readPage]);
 
+  /** One recall at a time: a second click while the store is moving must not repeat it. */
+  const recallBusy = useRef(false);
+
+  /**
+   * A recall is one transaction: the store moves first, and the pane hides the turn, restores the
+   * words and stops the turn only once that removal is durable. A failed recall, or one the store
+   * says removed nothing, leaves the transcript, the running turn and the draft exactly as they
+   * were and shows the failure instead of drawing a recall that did not happen.
+   */
   const recall = useCallback((block: ConversationBlock) => {
-    // One message is one turn: its own words, and everything the agent wrote before the next
-    // message from the reader. Taking the answer with the question is what "recall" means here.
-    const turn = turnOf(blocks, block);
-    setRecalled(rememberRecalled(tab.tool, tab.sessionId, turn));
-    // The words come back to the box they were written in, so a recall ends with the message
-    // ready to be sent differently rather than retyped.
-    const words = block.role === "user" ? (block.text ?? "").trim() : "";
-    if (words !== "") setRestore({ text: words, at: Date.now() });
+    if (recallBusy.current) return;
+    recallBusy.current = true;
     // A recall that stops a turn in flight is a turn ending too, and the effect below restarts the
     // terminal for it: asking here as well would start it twice.
     const streaming = wasRunning.current;
-    // Every tool's turn ends with the recall: the store's turn is gone, and a pane that kept
-    // drawing "replying" would show a reply to a message that no longer exists. The backend stops
-    // the turn as well - a service turn is interrupted before its message is reverted, and a
-    // claude or pi process is closed, which takes its turn with it.
-    setLive((current) => ({ ...current, running: false }));
-    void native
-      .chatRecall(tab.tool, tab.sessionId, turn.map((item) => item.id))
-      .then(() => {
+    // The store is rewritten, not just hidden here: a terminal view on the same session reads that
+    // store once, and a recall it still shows as an interrupted turn is not a recall. Each backend
+    // owns its rewind and process lifecycle; Pi preserves background work, while Claude still closes
+    // its process tree.
+    void recallTurn(block, blocks, {
+      readLatest: () => readPage(null).then((page) => page.blocks),
+      remove: (ids) => native.chatRecall(tab.tool, tab.sessionId, [...ids]),
+    })
+      .then((attempt) => {
+        if (!attempt.ok) {
+          setError(attempt.reason);
+          return;
+        }
+        setError(null);
+        setRecalled(rememberRecalled(tab.tool, tab.sessionId, attempt.turn));
+        clearTurnStatsAfterRecall(true, tab.tool, tab.sessionId, () => {
+          setTurnStats([]);
+          setRemembered(null);
+        }, () => reloadTurns());
+        // The words come back to the box they were written in, so a recall ends with the message
+        // ready to be sent differently rather than retyped.
+        const words = block.role === "user" ? (block.text ?? "").trim() : "";
+        if (words !== "") setRestore({ text: words, at: Date.now() });
+        setLive((current) => ({ ...current, running: false }));
+        if (tab.tool === "pi") setPiStateVersion((version) => version + 1);
+        if (tab.tool === "codex") setCodexStateVersion((version) => version + 1);
         resync();
         // The store lost a turn, and the terminal view's own process still holds it in memory: it
         // reads the session once, when it starts. OpenCode's terminal is a second process on the
         // same session and reads it the same way, so it is restarted for every tool.
         if (tab.tool === "opencode" || !streaming) storeMovedRef.current();
       })
-      .catch((failure: unknown) => setError(String(failure)));
-  }, [blocks, resync, tab.sessionId, tab.tool]);
+      .catch((failure: unknown) => setError(String(failure)))
+      .finally(() => {
+        recallBusy.current = false;
+      });
+  }, [blocks, readPage, reloadTurns, resync, tab.sessionId, tab.tool]);
 
   // Coming back to a pane is not the same as never having left it: the session's store may have
   // moved - another view typed into it, another process wrote to it, an agent recorded a message
@@ -748,16 +765,63 @@ export function ChatPane({
       for (const off of unlisten) off();
       // Closing the pane closes the turn: a process left behind keeps spending quota.
       if (tab.tool === "claude") void native.claudeClose(tab.sessionId).catch(() => undefined);
-      else void native.piClose(tab.sessionId).catch(() => undefined);
+      else void native.piClose(tab.sessionId).catch((failure: unknown) => toast.error(String(failure)));
     };
   }, [tab.tool, tab.sessionId, resync]);
+
+  // Settings effects run before the pane's passive effects. Admit their first state read
+  // at layout, but revoke the panel even when switching views keeps the component mounted.
+  useLayoutEffect(() => {
+    if (tab.tool !== "codex" || tab.view === "terminal") return;
+    return mountCodexPanel(tab.sessionId, () => native.codexClose(tab.sessionId)
+      .catch((failure: unknown) => { toast.error(String(failure)); }));
+  }, [tab.tool, tab.sessionId, tab.view]);
+
+  useEffect(() => {
+    if (tab.tool !== "codex") return;
+    let disposed = false;
+    const subscriptions = [
+      listen<{ sessionId: string; record: unknown }>("codex://event", (event) => {
+        if (disposed || event.payload.sessionId !== tab.sessionId) return;
+        codexEventVersion.current += 1;
+        setLive((current) => applyCodexRecord(current, event.payload.record));
+      }),
+      listen<{ sessionId: string }>("codex://exit", (event) => {
+        if (disposed || event.payload.sessionId !== tab.sessionId) return;
+        setLive((current) => ({ ...current, running: false, permissions: [] }));
+        resync();
+      }),
+    ];
+    return () => {
+      disposed = true;
+      for (const subscription of subscriptions) void subscription.then((off) => off());
+    };
+  }, [resync, tab.sessionId, tab.tool]);
+
+  useEffect(() => {
+    if (tab.tool !== "codex" || !visible || !tab.cwd) return;
+    let cancelled = false;
+    const before = codexEventVersion.current;
+    const refreshVersion = codexStateVersion;
+    void native.codexState(tab.sessionId, tab.cwd).then((state) => {
+      if (cancelled) return;
+      if (refreshVersion !== codexStateVersionRef.current) return;
+      if (before === codexEventVersion.current) setLive((current) => state.pending.reduce<LiveState>((next, record) => applyCodexRecord(next, record), { ...current, running: state.running }));
+    }).catch((failure: unknown) => { if (!cancelled) setError(String(failure)); });
+    return () => { cancelled = true; };
+  }, [codexStateVersion, tab.cwd, tab.sessionId, tab.tool, visible]);
+
+  useEffect(() => {
+    if (live.error) setError(live.error);
+  }, [live.error]);
 
   // The service's stream: held for the pane's lifetime, like the other two. A subscription is a
   // socket the service already keeps per session, so hiding the tab is not a reason to drop it -
   // and dropping it is what loses a turn's `started` event.
   useEffect(() => {
-    if (tab.tool === "claude" || tab.tool === "pi") return;
+    if (tab.tool !== "opencode") return;
     let disposed = false;
+    let releaseWatch: (() => void) | undefined;
     const unlisten: Array<() => void> = [];
     const keep = (promise: Promise<() => void>) => {
       void promise.then((off) => {
@@ -782,14 +846,18 @@ export function ChatPane({
     keep(events);
     keep(watch);
     void Promise.all([events, watch]).then(() => {
-      if (!disposed) return native.chatWatch(tab.sessionId);
+      if (disposed) return;
+      releaseWatch = retainAsyncSubscription(
+        () => native.chatWatch(tab.sessionId),
+        () => native.chatUnwatch(tab.sessionId),
+      );
     }).catch(() => undefined);
     return () => {
       disposed = true;
       formRead.current += 1;
       window.clearTimeout(formRetry.current);
       for (const off of unlisten) off();
-      void native.chatUnwatch(tab.sessionId).catch(() => undefined);
+      releaseWatch?.();
     };
   }, [tab.tool, tab.sessionId, resync, refreshForms]);
 
@@ -1046,6 +1114,16 @@ export function ChatPane({
   const send = useCallback(
     async (text: string, attachments: Attachment[]) => {
       pinnedQuestionRef.current = null;
+      if (tab.tool === "codex") {
+        if (!tab.cwd) throw new Error(t("chat.cwdUnknown"));
+        await native.codexSend(tab.sessionId, tab.cwd, text, attachments);
+        setStopped(false);
+        setError(null);
+        setLive((current) => current.blocks.some((block) => block.id.startsWith("live:codex:") && block.role === "user" && block.text === text)
+          ? current
+          : { ...current, blocks: [...current.blocks, optimisticUser(text, Date.now())] });
+        return;
+      }
       if (tab.tool === "claude") {
         if (tab.cwd === undefined) throw new Error(t("chat.cwdUnknown"));
         await native.claudeSend(tab.sessionId, tab.cwd, text, attachments);
@@ -1093,6 +1171,11 @@ export function ChatPane({
   );
 
   const stop = useCallback(async () => {
+    if (tab.tool === "codex") {
+      await native.codexInterrupt(tab.sessionId);
+      setStopped(true);
+      return;
+    }
     // claude's stop is a process kill; the session stays resumable, so nothing is lost.
     if (tab.tool === "claude") {
       await native.claudeStop(tab.sessionId);
@@ -1152,11 +1235,17 @@ export function ChatPane({
   );
 
   const replyClaude = useCallback(async (requestId: string, decision: "allow" | "deny", answers?: string[][]) => {
-    await native.claudePermissionReply(tab.sessionId, requestId, decision, answers);
-    setLive((current) => ({
+    const remove = () => setLive((current) => ({
       ...current,
       permissions: current.permissions.filter((item) => item.id !== requestId),
     }));
+    try {
+      await native.claudePermissionReply(tab.sessionId, requestId, decision, answers);
+    } catch (failure) {
+      if (String(failure).includes("no longer pending")) remove();
+      throw failure;
+    }
+    remove();
   }, [tab.sessionId]);
 
   const replyPermission = useCallback(
@@ -1167,6 +1256,12 @@ export function ChatPane({
       if (tab.tool === "claude") {
         if (decision !== "allow" && decision !== "deny") return;
         await replyClaude(requestId, decision);
+        return;
+      }
+      if (tab.tool === "codex") {
+        if (decision === "allow" || decision === "deny") return;
+        await native.codexPermissionReply(tab.sessionId, requestId, decision);
+        setLive((current) => ({ ...current, permissions: current.permissions.filter((request) => request.id !== requestId) }));
         return;
       }
       if (decision === "allow" || decision === "deny") return;
@@ -1206,6 +1301,9 @@ export function ChatPane({
   const prompts = useMemo(() => tab.tool === "pi" ? live.permissions.flatMap((request) => {
     const form = piQuestionForm(request);
     return form ? [form] : [];
+  }) : tab.tool === "codex" ? live.permissions.flatMap((request) => {
+    const form = codexQuestionForm(request);
+    return form ? [form] : [];
   }) : tab.tool !== "claude" ? forms : live.permissions
     .filter((request) => request.action === CLAUDE_QUESTION_TOOL)
     .map((request) => ({ id: request.id, title: "", fields: claudeFields(request.input) })),
@@ -1239,6 +1337,15 @@ export function ChatPane({
         }
         await replyPiDialog(form.id, response);
       }
+    } else if (tab.tool === "codex") {
+      const remove = () => setLive((current) => ({ ...current, permissions: current.permissions.filter((request) => request.id !== form.id) }));
+      try {
+        await native.codexPermissionReply(tab.sessionId, form.id, answer === null ? "reject" : "once", answer);
+      } catch (failure) {
+        if (String(failure).includes("no longer pending")) remove();
+        throw failure;
+      }
+      remove();
     } else if (tab.tool === "claude") {
       const answers = answer === null ? undefined : form.fields.map(({ key }) => {
         const value = answer[key];
@@ -1246,11 +1353,18 @@ export function ChatPane({
       });
       await replyClaude(form.id, answer === null ? "deny" : "allow", answers);
     } else {
-      await native.chatFormReply(tab.sessionId, form.id, answer);
+      try {
+        await native.chatFormReply(tab.sessionId, form.id, answer);
+      } catch (failure) {
+        // The agent may have withdrawn the form. Reconcile with the authoritative list;
+        // a transient reply failure must not discard a form that is still pending.
+        refreshForms();
+        throw failure;
+      }
       setForms((current) => current.filter(({ id }) => id !== form.id));
       refreshForms();
     }
-    if (answer !== null) {
+    if (answer !== null && !form.fields.some((field) => field.type === "string" && field.secret)) {
       const receipt = questionReceipt(form, answer, submittedAt);
       setReceipts((current) => current.some(({ id }) => id === receipt.id) ? current : [...current, receipt]);
     }
@@ -1398,7 +1512,7 @@ export function ChatPane({
           : claude?.busy === true && !live.running
             ? t("chat.claudeBusy")
             : null;
-  const unavailable = tab.tool === "pi" && tab.cwd === undefined ? t("chat.cwdUnknown") : claudeUnavailable;
+  const unavailable = (tab.tool === "pi" || tab.tool === "codex") && tab.cwd === undefined ? t("chat.cwdUnknown") : claudeUnavailable;
 
   return (
     <div
@@ -1519,7 +1633,7 @@ export function ChatPane({
           </p>
         ) : null}
         <PermissionCards
-          requests={live.permissions.filter((request) => tab.tool !== "pi" && (tab.tool !== "claude" || request.action !== CLAUDE_QUESTION_TOOL))}
+          requests={live.permissions.filter((request) => tab.tool !== "pi" && request.action !== "item/tool/requestUserInput" && (tab.tool !== "claude" || request.action !== CLAUDE_QUESTION_TOOL))}
           answers={tab.tool === "claude" ? "two" : "three"}
           onReply={replyPermission}
         />
@@ -1631,19 +1745,19 @@ export function ChatPane({
         // Inside the box, on its own row: what the next turn runs with belongs with the message
         // about to be sent, not in the header above the transcript.
         settings={
-          tab.tool === "claude" || tab.tool === "opencode" || tab.tool === "pi" ? (
-            <SessionSettings
-              tool={tab.tool}
-              sessionId={tab.sessionId}
-              cwd={tab.cwd}
-              reported={live.model}
-              piSettings={piSettings}
-              visible={visible}
-              running={live.running}
-              // The app restarts the terminal behind the transcript, where nobody is watching it.
-              onTerminalStale={() => storeMovedRef.current()}
-            />
-          ) : undefined
+          <SessionSettings
+            tool={tab.tool}
+            sessionId={tab.sessionId}
+            cwd={tab.cwd}
+            reported={live.model}
+            piSettings={piSettings}
+            piStateVersion={piStateVersion}
+            codexStateVersion={codexStateVersion}
+            visible={visible}
+            running={live.running}
+            // The app restarts the terminal behind the transcript, where nobody is watching it.
+            onTerminalStale={() => storeMovedRef.current()}
+          />
         }
       />
     </div>

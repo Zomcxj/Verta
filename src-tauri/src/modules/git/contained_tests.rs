@@ -106,5 +106,8 @@ fn answers_in_the_spelling_the_caller_used() {
 fn a_repository_keep_name_is_reported_at_the_folder_itself() {
     // The scan walks canonical directories; the answer has to be the caller's spelling of them.
     let local = Path::new("D:/VsPro/Verta");
-    assert_eq!(display_path(local, "D://VsPro//Verta", local), "D://VsPro//Verta");
+    assert_eq!(
+        display_path(local, "D://VsPro//Verta", local),
+        "D://VsPro//Verta"
+    );
 }

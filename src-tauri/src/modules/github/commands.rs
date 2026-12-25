@@ -19,11 +19,11 @@ use tauri::{AppHandle, Emitter, State};
 use crate::modules::fs::blocking;
 use crate::modules::proc::hide_console;
 
-use super::activity::parse_latest_activity;
 use super::actions::{
     cap_lines, clamp_limit, classify_run_probe, parse_jobs, parse_log, parse_runs, RunProbe,
     MAX_LOG_LINES,
 };
+use super::activity::parse_latest_activity;
 use super::auth;
 use super::ci::parse_latest_run;
 use super::ci::parse_repo_slug;
@@ -40,7 +40,7 @@ use super::repos::{
 use super::types::{
     AuthActionPayload, AuthLoginProgress, AuthStatusPayload, IssueActionResult, IssueDetailPayload,
     IssueListPayload, PullRequestCommit, ReleaseDownloadProgress, ReleaseDownloadResult,
-    ReleaseEditResult, RemoteRepo, RemoteReposPayload, RepoActionRunsPayload, RepoActionResult,
+    ReleaseEditResult, RemoteRepo, RemoteReposPayload, RepoActionResult, RepoActionRunsPayload,
     RepoActivityPayload, RepoCiPayload, RepoPermissionPayload, RepoReleasesPayload,
     RepoRunActionResult, RepoRunJobsPayload, RepoRunLogPayload, RepoSettingsPayload, KIND_ERROR,
 };
@@ -316,11 +316,7 @@ fn read_repo_settings(repo: &str) -> RepoSettingsPayload {
         Ok(output) => output,
         Err(GhRunError::NotInstalled) => return RepoSettingsPayload::not_installed(&slug),
         Err(GhRunError::Io(error)) => {
-            return RepoSettingsPayload::failed(
-                KIND_ERROR,
-                &slug,
-                format!("运行 gh 失败：{error}"),
-            )
+            return RepoSettingsPayload::failed(KIND_ERROR, &slug, format!("运行 gh 失败：{error}"))
         }
     };
 
@@ -428,11 +424,7 @@ fn repo_create(
         Ok(output) => output,
         Err(GhRunError::NotInstalled) => return RepoActionResult::not_installed(trimmed),
         Err(GhRunError::Io(error)) => {
-            return RepoActionResult::failed(
-                KIND_ERROR,
-                trimmed,
-                format!("运行 gh 失败：{error}"),
-            )
+            return RepoActionResult::failed(KIND_ERROR, trimmed, format!("运行 gh 失败：{error}"))
         }
     };
 
@@ -488,11 +480,7 @@ fn repo_admin(repo: &str, action: RepoAdmin) -> RepoActionResult {
         Ok(output) => output,
         Err(GhRunError::NotInstalled) => return RepoActionResult::not_installed(&slug),
         Err(GhRunError::Io(error)) => {
-            return RepoActionResult::failed(
-                KIND_ERROR,
-                &slug,
-                format!("运行 gh 失败：{error}"),
-            )
+            return RepoActionResult::failed(KIND_ERROR, &slug, format!("运行 gh 失败：{error}"))
         }
     };
 
@@ -587,7 +575,10 @@ pub async fn github_auth_status() -> Result<AuthStatusPayload, String> {
 }
 
 fn read_auth_status() -> AuthStatusPayload {
-    let output = match gh::run(&["auth", "status", "--json", "hosts"], gh::USER_TIMEOUT_SECS) {
+    let output = match gh::run(
+        &["auth", "status", "--json", "hosts"],
+        gh::USER_TIMEOUT_SECS,
+    ) {
         Ok(output) => output,
         Err(GhRunError::NotInstalled) => return AuthStatusPayload::not_installed(),
         Err(GhRunError::Io(error)) => {
@@ -606,10 +597,7 @@ fn read_auth_status() -> AuthStatusPayload {
             if !output.is_ok() && matches!(classify_failure(&text), Failure::NotLoggedIn) {
                 AuthStatusPayload::none()
             } else {
-                AuthStatusPayload::failed(format!(
-                    "{error}（gh 原话：{}）",
-                    error_excerpt(&text)
-                ))
+                AuthStatusPayload::failed(format!("{error}（gh 原话：{}）", error_excerpt(&text)))
             }
         }
     }
@@ -646,9 +634,7 @@ fn login_with_token(token: &str) -> AuthActionPayload {
             AuthActionPayload::failed(format!("gh 没接受这个 token：{}", error_excerpt(&text)))
         }
         Err(GhRunError::NotInstalled) => AuthActionPayload::not_installed(),
-        Err(GhRunError::Io(error)) => {
-            AuthActionPayload::failed(format!("运行 gh 失败：{error}"))
-        }
+        Err(GhRunError::Io(error)) => AuthActionPayload::failed(format!("运行 gh 失败：{error}")),
     }
 }
 
@@ -739,10 +725,7 @@ fn login_with_web(app: &AppHandle, state: &AuthLoginState) -> AuthActionPayload 
     // Give the reader threads time to drain the tail of the pipes.
     std::thread::sleep(Duration::from_millis(300));
 
-    let output = sink
-        .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_default();
+    let output = sink.lock().map(|guard| guard.clone()).unwrap_or_default();
     if cancelled {
         return AuthActionPayload::cancelled(Some(output));
     }
@@ -780,19 +763,13 @@ fn logout(login: Option<&str>) -> AuthActionPayload {
             AuthActionPayload::failed(format!("登出没成功：{}", error_excerpt(&text)))
         }
         Err(GhRunError::NotInstalled) => AuthActionPayload::not_installed(),
-        Err(GhRunError::Io(error)) => {
-            AuthActionPayload::failed(format!("运行 gh 失败：{error}"))
-        }
+        Err(GhRunError::Io(error)) => AuthActionPayload::failed(format!("运行 gh 失败：{error}")),
     }
 }
 
 /// During browser auth, append a chunk of gh output to the aggregate and push it
 /// to the UI.
-fn emit_auth_text(
-    sink: &std::sync::Arc<std::sync::Mutex<String>>,
-    app: &AppHandle,
-    text: &str,
-) {
+fn emit_auth_text(sink: &std::sync::Arc<std::sync::Mutex<String>>, app: &AppHandle, text: &str) {
     if let Ok(mut guard) = sink.lock() {
         guard.push_str(text);
     }
@@ -1241,10 +1218,7 @@ fn read_issues(repo: &str, state: &str, limit: Option<usize>) -> IssueListPayloa
 /// needs the PR's head sha, so both come afterwards. A PR detail therefore takes
 /// three round trips, a plain issue one.
 #[tauri::command]
-pub async fn github_issue_detail(
-    repo: String,
-    number: u64,
-) -> Result<IssueDetailPayload, String> {
+pub async fn github_issue_detail(repo: String, number: u64) -> Result<IssueDetailPayload, String> {
     blocking(move || Ok(read_issue_detail(&repo, number))).await
 }
 
@@ -1421,9 +1395,7 @@ pub async fn github_issue_comment(
 fn issue_comment(repo: &str, number: u64, body: &str) -> IssueActionResult {
     let slug = match parse_repo_slug(repo) {
         Ok(slug) => slug,
-        Err(message) => {
-            return IssueActionResult::failed(KIND_ERROR, repo.trim(), number, message)
-        }
+        Err(message) => return IssueActionResult::failed(KIND_ERROR, repo.trim(), number, message),
     };
     if let Some(problem) = issues::number_problem(number) {
         return IssueActionResult::failed(KIND_ERROR, &slug, number, problem);
@@ -1466,9 +1438,7 @@ pub async fn github_issue_set_state(
 fn issue_set_state(repo: &str, number: u64, state: &str) -> IssueActionResult {
     let slug = match parse_repo_slug(repo) {
         Ok(slug) => slug,
-        Err(message) => {
-            return IssueActionResult::failed(KIND_ERROR, repo.trim(), number, message)
-        }
+        Err(message) => return IssueActionResult::failed(KIND_ERROR, repo.trim(), number, message),
     };
     if let Some(problem) = issues::number_problem(number) {
         return IssueActionResult::failed(KIND_ERROR, &slug, number, problem);
@@ -1525,9 +1495,7 @@ pub async fn github_pr_merge(
 fn pr_merge(repo: &str, number: u64, method: &str, head_sha: &str) -> IssueActionResult {
     let slug = match parse_repo_slug(repo) {
         Ok(slug) => slug,
-        Err(message) => {
-            return IssueActionResult::failed(KIND_ERROR, repo.trim(), number, message)
-        }
+        Err(message) => return IssueActionResult::failed(KIND_ERROR, repo.trim(), number, message),
     };
     if let Some(problem) = issues::number_problem(number) {
         return IssueActionResult::failed(KIND_ERROR, &slug, number, problem);
@@ -1596,9 +1564,7 @@ pub async fn github_pr_review(
 fn pr_review(repo: &str, number: u64, event: &str, body: &str) -> IssueActionResult {
     let slug = match parse_repo_slug(repo) {
         Ok(slug) => slug,
-        Err(message) => {
-            return IssueActionResult::failed(KIND_ERROR, repo.trim(), number, message)
-        }
+        Err(message) => return IssueActionResult::failed(KIND_ERROR, repo.trim(), number, message),
     };
     if let Some(problem) = issues::number_problem(number) {
         return IssueActionResult::failed(KIND_ERROR, &slug, number, problem);
@@ -1669,14 +1635,19 @@ fn issue_create(repo: &str, title: &str, body: &str, labels: &str) -> IssueActio
     }
 
     let args = ["api", "--method", "POST", &path, "--input", "-"];
-    let output = match gh::run_with_stdin(&args, &payload.to_string(), gh::ISSUE_ACTION_TIMEOUT_SECS)
-    {
-        Ok(output) => output,
-        Err(GhRunError::NotInstalled) => return IssueActionResult::not_installed(&slug, 0),
-        Err(GhRunError::Io(error)) => {
-            return IssueActionResult::failed(KIND_ERROR, &slug, 0, format!("运行 gh 失败：{error}"))
-        }
-    };
+    let output =
+        match gh::run_with_stdin(&args, &payload.to_string(), gh::ISSUE_ACTION_TIMEOUT_SECS) {
+            Ok(output) => output,
+            Err(GhRunError::NotInstalled) => return IssueActionResult::not_installed(&slug, 0),
+            Err(GhRunError::Io(error)) => {
+                return IssueActionResult::failed(
+                    KIND_ERROR,
+                    &slug,
+                    0,
+                    format!("运行 gh 失败：{error}"),
+                )
+            }
+        };
 
     if !output.is_ok() {
         let text = output.failure_text();
@@ -1707,9 +1678,7 @@ pub async fn github_issue_delete(repo: String, number: u64) -> Result<IssueActio
 fn issue_delete(repo: &str, number: u64) -> IssueActionResult {
     let slug = match parse_repo_slug(repo) {
         Ok(slug) => slug,
-        Err(message) => {
-            return IssueActionResult::failed(KIND_ERROR, repo.trim(), number, message)
-        }
+        Err(message) => return IssueActionResult::failed(KIND_ERROR, repo.trim(), number, message),
     };
     if let Some(problem) = issues::number_problem(number) {
         return IssueActionResult::failed(KIND_ERROR, &slug, number, problem);

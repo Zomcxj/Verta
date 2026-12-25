@@ -53,9 +53,9 @@ export function PermissionCards({ requests, answers, onReply }: Props) {
             <span className="text-muted-foreground">
               {t("chat.permissionTitle")}
             </span>
-            <span className="truncate font-mono">{request.action}</span>
+            <span className="break-all font-mono">{request.action}</span>
             {request.resources.length > 0 ? (
-              <span className="truncate font-mono text-muted-foreground">
+              <span className="whitespace-pre-wrap break-all font-mono text-muted-foreground">
                 {request.resources.join(" · ")}
               </span>
             ) : null}
@@ -74,7 +74,7 @@ export function PermissionCards({ requests, answers, onReply }: Props) {
                   ["always", t("chat.permissionAllowAlways")],
                   ["reject", t("chat.permissionReject")],
                 ] as const)
-            ).map(([decision, label]) => (
+            ).filter(([decision]) => request.canApprove !== false || decision === "reject" || decision === "deny").map(([decision, label]) => (
               <button
                 key={decision}
                 type="button"

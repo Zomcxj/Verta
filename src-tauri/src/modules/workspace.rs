@@ -175,10 +175,7 @@ pub fn authorize_parent(registry: &WorkspaceRegistry, path: &Path) -> Result<(),
         }
         ancestor = dir.parent();
     }
-    Err(format!(
-        "path has no accessible parent: {}",
-        path.display()
-    ))
+    Err(format!("path has no accessible parent: {}", path.display()))
 }
 
 // A saved cwd can be stale or from another environment (e.g. a Windows path in
@@ -1077,7 +1074,10 @@ mod auth_tests {
         };
         let canonical = fs::canonicalize(volume).expect("the volume exists");
         let refused = refuse_volume_root(&canonical);
-        assert!(refused.is_err(), "a volume root was accepted as a workspace");
+        assert!(
+            refused.is_err(),
+            "a volume root was accepted as a workspace"
+        );
         assert!(refused.unwrap_err().contains("volume root"));
     }
 
@@ -1324,13 +1324,22 @@ mod appimage_tests {
         let env = reader(&[
             ("LD_LIBRARY_PATH", "/tmp/.mount_Verta_X/usr/lib:/usr/lib"),
             ("PATH", "/tmp/.mount_Verta_X/usr/bin:/usr/bin:/bin"),
-            ("GST_PLUGIN_SYSTEM_PATH", "/tmp/.mount_Verta_X/usr/lib/gstreamer-1.0"),
+            (
+                "GST_PLUGIN_SYSTEM_PATH",
+                "/tmp/.mount_Verta_X/usr/lib/gstreamer-1.0",
+            ),
             ("APPDIR", "/tmp/.mount_Verta_X"),
         ]);
         let out = compute_appimage_env_overrides(appdir, env);
 
-        assert_eq!(find(&out, "LD_LIBRARY_PATH"), Some(&Some(OsString::from("/usr/lib"))));
-        assert_eq!(find(&out, "PATH"), Some(&Some(OsString::from("/usr/bin:/bin"))));
+        assert_eq!(
+            find(&out, "LD_LIBRARY_PATH"),
+            Some(&Some(OsString::from("/usr/lib")))
+        );
+        assert_eq!(
+            find(&out, "PATH"),
+            Some(&Some(OsString::from("/usr/bin:/bin")))
+        );
         // Only an APPDIR entry, so the var is removed entirely.
         assert_eq!(find(&out, "GST_PLUGIN_SYSTEM_PATH"), Some(&None));
         assert_eq!(find(&out, "APPDIR"), Some(&None));
@@ -1354,9 +1363,16 @@ mod appimage_tests {
     fn unsets_value_vars_only_when_pointing_into_appdir() {
         let appdir = Path::new("/tmp/.mount_Verta_X");
         let into = reader(&[("LD_PRELOAD", "/tmp/.mount_Verta_X/usr/lib/x.so")]);
-        assert_eq!(find(&compute_appimage_env_overrides(appdir, into), "LD_PRELOAD"), Some(&None));
+        assert_eq!(
+            find(&compute_appimage_env_overrides(appdir, into), "LD_PRELOAD"),
+            Some(&None)
+        );
 
         let outside = reader(&[("FONTCONFIG_FILE", "/etc/fonts/fonts.conf")]);
-        assert!(find(&compute_appimage_env_overrides(appdir, outside), "FONTCONFIG_FILE").is_none());
+        assert!(find(
+            &compute_appimage_env_overrides(appdir, outside),
+            "FONTCONFIG_FILE"
+        )
+        .is_none());
     }
 }

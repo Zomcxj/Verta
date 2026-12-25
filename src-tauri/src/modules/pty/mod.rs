@@ -299,6 +299,207 @@ pub fn pty_resize(
     result
 }
 
+#[cfg(any(windows, test))]
+fn checked_handoff(
+    owner: Option<&str>,
+    caller: &str,
+    has_job: bool,
+    signal: impl FnOnce() -> Result<(), String>,
+    mut empty: impl FnMut() -> Result<bool, String>,
+    mut again: impl FnMut() -> bool,
+) -> Result<(), String> {
+    if owner != Some(caller) || !has_job {
+        return Err("无法确认该终端的进程组归属，未切换到面板".into());
+    }
+    signal()?;
+    while !empty()? {
+        if !again() {
+            return Err("等待终端进程组退出超时，请重试".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+enum ExitOwner {
+    #[default]
+    Shell,
+    Waiter,
+    Handoff,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Handoff(std::sync::Mutex<ExitOwner>);
+
+#[cfg(any(windows, test))]
+impl Handoff {
+    fn signal(&self, terminate: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        // Serialize only the signal with the waiter's decision, never the verification wait.
+        let mut owner = self.0.lock().expect("PTY exit owner");
+        match *owner {
+            ExitOwner::Waiter => return Err("终端已退出，无法核实进程组".into()),
+            ExitOwner::Handoff => return Ok(()),
+            ExitOwner::Shell => {}
+        }
+        terminate()?;
+        *owner = ExitOwner::Handoff;
+        Ok(())
+    }
+
+    fn publish_exit(&self) -> bool {
+        let mut owner = self.0.lock().expect("PTY exit owner");
+        if matches!(*owner, ExitOwner::Handoff) {
+            return false;
+        }
+        *owner = ExitOwner::Waiter;
+        true
+    }
+}
+
+#[tauri::command]
+pub async fn pty_codex_handoff(
+    webview: tauri::Webview,
+    state: tauri::State<'_, PtyState>,
+    id: u32,
+) -> Result<(), String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (webview, state, id);
+        Err("此平台无法核实终端进程组已退出".into())
+    }
+    #[cfg(windows)]
+    {
+        use std::time::{Duration, Instant};
+
+        let caller = webview.label().to_owned();
+        let session = state.sessions.read().unwrap().get(&id).cloned();
+        tauri::async_runtime::spawn_blocking(move || {
+            let owner = session.as_ref().map(|s| s.owner.as_ref());
+            let job = session.as_ref().and_then(|s| s.job.as_ref());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            checked_handoff(
+                owner,
+                &caller,
+                job.is_some(),
+                || {
+                    session.as_ref().ok_or("终端不存在")?.handoff.signal(|| {
+                        job.ok_or("终端没有进程组")?
+                            .terminate()
+                            .map_err(|e| format!("终止终端进程组失败：{e}"))
+                    })
+                },
+                || {
+                    job.ok_or("终端没有进程组")?
+                        .is_empty()
+                        .map_err(|e| format!("查询终端进程组失败：{e}"))
+                },
+                || {
+                    thread::sleep(Duration::from_millis(20));
+                    Instant::now() < deadline
+                },
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::{checked_handoff, Handoff};
+
+    #[test]
+    fn handoff_refuses_unknown_foreign_or_jobless_terminals_before_signalling() {
+        for (owner, job) in [(None, true), (Some("other"), true), (Some("main"), false)] {
+            assert!(checked_handoff(
+                owner,
+                "main",
+                job,
+                || panic!("not authorized"),
+                || Ok(true),
+                || false
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn handoff_requires_observed_empty_job_not_a_shell_signal() {
+        let mut queries = 0;
+        checked_handoff(
+            Some("main"),
+            "main",
+            true,
+            || Ok(()),
+            || {
+                queries += 1;
+                Ok(queries == 3)
+            },
+            || true,
+        )
+        .unwrap();
+        assert_eq!(queries, 3);
+        for result in [Ok(false), Err("unreadable".into())] {
+            assert!(checked_handoff(
+                Some("main"),
+                "main",
+                true,
+                || Ok(()),
+                || result.clone(),
+                || false
+            )
+            .is_err());
+        }
+        assert!(checked_handoff(
+            Some("main"),
+            "main",
+            true,
+            || Err("signal".into()),
+            || Ok(true),
+            || false
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn handoff_keeps_the_job_registered_across_waiter_exit_and_verification_retry() {
+        let handoff = Handoff::default();
+        let attempt = |empty: Result<bool, String>| {
+            checked_handoff(
+                Some("main"),
+                "main",
+                true,
+                || handoff.signal(|| Ok(())),
+                || empty.clone(),
+                || false,
+            )
+        };
+        assert!(attempt(Ok(false)).is_err());
+        assert!(
+            !handoff.publish_exit(),
+            "the waiter cannot remove our retry target"
+        );
+        assert!(attempt(Err("query failed".into())).is_err());
+        assert!(attempt(Ok(true)).is_ok());
+        assert!(
+            !handoff.publish_exit(),
+            "only disposal of the old leaf reaps this PTY"
+        );
+    }
+
+    #[test]
+    fn an_unsignalled_shell_keeps_ordinary_exit_and_an_already_published_exit_refuses_handoff() {
+        let handoff = Handoff::default();
+        assert!(handoff.signal(|| Err("signal failed".into())).is_err());
+        assert!(handoff.publish_exit());
+        assert!(handoff
+            .signal(|| panic!("the waiter already owns this exit"))
+            .is_err());
+    }
+}
+
 #[tauri::command]
 pub fn pty_close(state: tauri::State<PtyState>, id: u32) -> Result<(), String> {
     // Detached drop: on Windows `ClosePseudoConsole` can block until conhost

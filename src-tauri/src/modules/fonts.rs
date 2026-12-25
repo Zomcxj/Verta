@@ -64,8 +64,8 @@ pub fn parse_fc_list(stdout: &str) -> Vec<String> {
 /// is the font file name, not a family, so it is skipped). Finding no family at all is an
 /// error (the UI then falls back to a free-text field).
 pub fn parse_system_profiler_json(stdout: &str) -> Result<Vec<String>, String> {
-    let value: Value = serde_json::from_str(stdout)
-        .map_err(|e| format!("system_profiler 的输出无法解析：{e}"))?;
+    let value: Value =
+        serde_json::from_str(stdout).map_err(|e| format!("system_profiler 的输出无法解析：{e}"))?;
     let mut families = Vec::new();
     collect_families(&value, &mut families);
     let families = normalize(families);
@@ -101,7 +101,7 @@ fn collect_families(value: &Value, out: &mut Vec<String>) {
 #[cfg(target_os = "windows")]
 pub fn enumerate_installed() -> Result<Vec<String>, String> {
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, DEFAULT_CHARSET, DeleteDC, EnumFontFamiliesExW, LOGFONTW,
+        CreateCompatibleDC, DeleteDC, EnumFontFamiliesExW, DEFAULT_CHARSET, LOGFONTW,
     };
 
     /// GDI calls this once per family; push the name into the Vec behind `lparam` and

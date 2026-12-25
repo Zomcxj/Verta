@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { withCodexPanel } from "@/modules/chat/lib/codexWriter";
 import type { ChatTool } from "@/modules/chat/lib/tools";
 import { envForPath, type WorkspaceEnv } from "@/modules/workspace";
 
@@ -950,6 +951,7 @@ export type ConversationToolBlock = {
  */
 export type ConversationBlock = {
   id: string;
+  turnId?: string;
   /** `user` / `assistant` / `tool`. */
   role: string;
   kind: "text" | "reasoning" | "tool" | "file" | "patch" | "question-answer" | "unknown";
@@ -972,6 +974,7 @@ export type TurnStat = {
   activeMs: number | null;
   tokens: number;
   model: string | null;
+  turnId?: string;
 };
 
 /** One page of a transcript, oldest first. */
@@ -997,6 +1000,8 @@ export type PermissionRequest = {
   message: string | null;
   /** The arguments the tool would run with; claude's allow hands them back unchanged. */
   input: unknown;
+  /** Whether the request contains enough verified scope to offer an approval action. */
+  canApprove?: boolean;
   /** When Pi auto-answers a timed dialog, the pane must stop offering it. */
   timeoutMs?: number;
   receivedAt?: number;
@@ -1014,7 +1019,7 @@ export type QuestionField = {
   hidden?: boolean;
   when?: { key: string; op: "eq" | "neq"; value: string | number | boolean }[];
 } & (
-  | { type: "string"; options?: QuestionOption[]; custom?: boolean; default?: string; placeholder?: string; multiline?: boolean; allowBlank?: boolean }
+  | { type: "string"; options?: QuestionOption[]; custom?: boolean; default?: string; placeholder?: string; multiline?: boolean; allowBlank?: boolean; secret?: boolean }
   | { type: "multiselect"; options: QuestionOption[]; custom?: boolean; default?: string[]; minItems?: number; maxItems?: number }
   | { type: "boolean"; default?: boolean }
   | { type: "number" | "integer"; default?: number; minimum?: number; maximum?: number }
@@ -1054,6 +1059,24 @@ export type PiState = {
   isStreaming: boolean;
   models: { id: string; name: string; provider: string; reasoning?: boolean }[];
   contextUsage: { tokens: number | null; contextWindow: number | null; percent: number | null } | null;
+};
+
+export type CodexState = {
+  installed: boolean;
+  running: boolean;
+  model: string | null;
+  effort: string | null;
+  models: {
+    id: string;
+    model: string;
+    displayName: string;
+    hidden: boolean;
+    supportedReasoningEfforts: { reasoningEffort: string; description: string }[];
+    defaultReasoningEffort: string;
+  }[];
+  contextUsage: ContextUsage | null;
+  pending: unknown[];
+  catalogueError: string | null;
 };
 
 export type PiExtensionRequest = {
@@ -1203,8 +1226,10 @@ export const native = {
    * Take a sent message and the agent's reply to it out of the session store. The pane keeps its
    * own tombstone too, so an optimistic message that has no store row yet stays recalled.
    */
-  chatRecall: (tool: ChatTool, sessionId: string, blockIds: string[]) =>
-    invoke<RecallOutcome>("chat_recall", { tool, sessionId, blockIds }),
+  chatRecall: (tool: ChatTool, sessionId: string, blockIds: string[]) => {
+    const recall = () => invoke<RecallOutcome>("chat_recall", { tool, sessionId, blockIds });
+    return tool === "codex" ? withCodexPanel(sessionId, recall) : recall();
+  },
   /**
    * Output tokens the agent wrote after `sinceMs`: one turn's worth, for the speed it ran at.
    *
@@ -1356,7 +1381,7 @@ export const native = {
   /** Stop one background task a claude session started, through the CLI that owns it. */
   claudeStopTask: (sessionId: string, taskId: string) =>
     invoke<void>("claude_stop_task", { sessionId, taskId }),
-  /** Stop a shell pi left running: the pid must be under this session's own pi process. */
+  /** Stop a shell pi left running: the pid must still be the process the command started. */
   piKillProcess: (sessionId: string, pid: number) =>
     invoke<void>("pi_kill_process", { sessionId, pid }),
   /** What a background subagent did, from its own transcript. */
@@ -1584,6 +1609,18 @@ export const native = {
   ),
   piState: (sessionId: string, cwd: string) =>
     invoke<PiState>("pi_state", { sessionId, cwd }),
+  codexState: (sessionId: string, cwd: string) =>
+    withCodexPanel(sessionId, () => invoke<CodexState>("codex_state", { sessionId, cwd })),
+  codexSend: (sessionId: string, cwd: string, text: string, attachments: Attachment[]) =>
+    withCodexPanel(sessionId, () => invoke<void>("codex_send", { sessionId, cwd, text, attachments })),
+  ptyCodexHandoff: (id: number) => invoke<void>("pty_codex_handoff", { id }),
+  codexInterrupt: (sessionId: string) =>
+    withCodexPanel(sessionId, () => invoke<void>("codex_interrupt", { sessionId })),
+  codexClose: (sessionId: string) => invoke<void>("codex_close", { sessionId }),
+  codexSetOptions: (sessionId: string, model: string, effort: string | null) =>
+    withCodexPanel(sessionId, () => invoke<void>("codex_set_options", { sessionId, model, effort })),
+  codexPermissionReply: (sessionId: string, requestId: string, decision: "once" | "always" | "reject", answers?: QuestionAnswer | null) =>
+    withCodexPanel(sessionId, () => invoke<void>("codex_permission_reply", { sessionId, requestId, decision, answers: answers ?? null })),
   piSend: (sessionId: string, cwd: string, text: string, attachments?: Attachment[]) =>
     invoke<void>("pi_send", { sessionId, cwd, text, attachments: attachments ?? null }),
   piAbort: (sessionId: string) => invoke<void>("pi_abort", { sessionId }),

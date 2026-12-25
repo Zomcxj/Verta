@@ -37,7 +37,8 @@ pub(crate) fn read_clr_map(xml: &str) -> HashMap<String, String> {
                 }
                 // Every attribute of the map is a role, whatever it is called.
                 for attribute in element.attributes().flatten() {
-                    let role = String::from_utf8_lossy(attribute.key.local_name().as_ref()).to_string();
+                    let role =
+                        String::from_utf8_lossy(attribute.key.local_name().as_ref()).to_string();
                     if let Ok(slot) = attribute.unescape_value() {
                         map.insert(role, slot.into_owned());
                     }
@@ -88,7 +89,8 @@ pub(crate) fn read_theme(xml: &str) -> Theme {
                 }
                 b"srgbClr" if in_colours => {
                     if let Some(slot) = pending_slot.take() {
-                        if let Some(colour) = attr(&element, b"val").as_deref().and_then(srgb_color) {
+                        if let Some(colour) = attr(&element, b"val").as_deref().and_then(srgb_color)
+                        {
                             slots.push((slot, colour));
                         }
                     }
@@ -247,7 +249,10 @@ pub(crate) fn read_master_styles(xml: &str) -> MasterStyles {
 /// applied to a whole part, which is what the tests use to pin the two paths together.
 #[cfg(test)]
 pub(crate) fn read_list_style(xml: &str) -> Option<LevelStyles> {
-    read_level_lists(xml).into_iter().next().map(|(_, levels)| levels)
+    read_level_lists(xml)
+        .into_iter()
+        .next()
+        .map(|(_, levels)| levels)
 }
 
 /// The `a:lvlNpPr` lists a part holds, and which of a master's three they are.
@@ -311,8 +316,9 @@ fn read_level_lists(xml: &str) -> Vec<(List, LevelStyles)> {
                     }
                     name => {
                         let name = String::from_utf8_lossy(name).to_string();
-                        if let Some(digit) =
-                            name.strip_prefix("lvl").and_then(|rest| rest.strip_suffix("pPr"))
+                        if let Some(digit) = name
+                            .strip_prefix("lvl")
+                            .and_then(|rest| rest.strip_suffix("pPr"))
                         {
                             if let Ok(depth) = digit.parse::<usize>() {
                                 level = Some(depth.saturating_sub(1));
@@ -459,11 +465,12 @@ pub(crate) fn read_background_gradient(xml: &str, theme: &Theme) -> Option<Strin
                             .map(super::pptx_color::ColorRef::Srgb);
                     }
                     b"schemeClr" if in_gradient => {
-                        reference =
-                            attr(&element, b"val").map(|role| super::pptx_color::ColorRef::Scheme {
+                        reference = attr(&element, b"val").map(|role| {
+                            super::pptx_color::ColorRef::Scheme {
                                 role,
                                 modifiers: Vec::new(),
-                            });
+                            }
+                        });
                     }
                     // A modifier of the stop's own colour, the same ones a shape's colour carries.
                     b"lumMod" | b"lumOff" | b"tint" | b"shade" if in_gradient => {
@@ -617,7 +624,6 @@ pub(crate) fn read_placeholder_boxes(
     Ok(boxes)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,8 +742,7 @@ mod tests {
             r#"<p:bg><p:bgPr><a:solidFill><a:schemeClr val="bg1"/></a:solidFill></p:bgPr></p:bg>"#;
         assert_eq!(read_background(named, &theme), Some("#ffffff".to_string()));
         // A background that references the theme's fill list is not read this round.
-        let by_ref =
-            r#"<p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg>"#;
+        let by_ref = r#"<p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg>"#;
         assert_eq!(read_background(by_ref, &theme), None);
         assert_eq!(read_background("", &theme), None);
     }

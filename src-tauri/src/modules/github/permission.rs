@@ -25,7 +25,10 @@ pub fn write_allowed(permission: Option<&str>) -> bool {
     let Some(level) = permission else {
         return true;
     };
-    !matches!(level.trim().to_ascii_uppercase().as_str(), "TRIAGE" | "READ")
+    !matches!(
+        level.trim().to_ascii_uppercase().as_str(),
+        "TRIAGE" | "READ"
+    )
 }
 
 /// Whether the repository settings may be changed (edit description / toggle visibility

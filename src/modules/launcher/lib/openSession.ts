@@ -18,12 +18,13 @@ export type SessionOpenPlan = {
  * row twice used to start a second agent on the same session. Clicking a row that is already open
  * means "go back to it", so the caller returns to that tab instead of starting another.
  */
-export function openTabForSession<T extends { kind: string; sessionId?: string }>(
+export function openTabForSession<T extends { kind: string; sessionId?: string; tool?: string }>(
   tabs: readonly T[],
   sessionId: string,
 ): T | undefined {
   return tabs.find(
-    (tab) => tab.kind === "terminal" && tab.sessionId === sessionId,
+    (tab) => tab.sessionId === sessionId &&
+      (tab.kind === "terminal" || (tab.kind === "chat" && tab.tool === "codex")),
   );
 }
 

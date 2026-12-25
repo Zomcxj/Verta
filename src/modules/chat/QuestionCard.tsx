@@ -32,7 +32,7 @@ export function QuestionCard({ form, onReply, continueValue, focusText }: {
   const [step, setStep] = useState(0);
   const active = activeFields(form.fields, values);
   const visibleFields = active.filter((field) => !field.hidden);
-  const unsupported = form.fields.length === 0 || active.some((field) => field.type === "external");
+  const unsupported = visibleFields.length === 0 || active.some((field) => field.type === "external");
   // Only what is on screen is answered, and every question on screen has to be answered: the card
   // goes back as one answer or not at all.
   const answer = unsupported ? null : completeAnswer(visibleFields, values);
@@ -155,7 +155,7 @@ function QuestionInput({ field, value, onChange, disabled, hideLegend }: FieldPr
           <option value="true">{t("chat.questionYes")}</option>
           <option value="false">{t("chat.questionNo")}</option>
         </select>
-      ) : field.type === "string" && field.multiline ? (
+      ) : field.type === "string" && field.multiline && !field.secret ? (
         <textarea
           aria-label={title}
           className="min-h-20 w-full resize-y rounded-md border border-input bg-background px-2 py-1 text-xs"
@@ -167,7 +167,7 @@ function QuestionInput({ field, value, onChange, disabled, hideLegend }: FieldPr
         <Input
           aria-label={title}
           className="h-7 rounded-md text-xs"
-          type={numeric ? "number" : "text"}
+          type={numeric ? "number" : field.type === "string" && field.secret ? "password" : "text"}
           value={typeof value === "string" || typeof value === "number" ? value : ""}
           placeholder={field.type === "string" ? field.placeholder : undefined}
           min={numeric ? field.minimum : undefined}
@@ -252,10 +252,15 @@ function ChoiceInput({ field, value, onChange }: FieldProps & {
             aria-label={t("chat.questionCustom")}
             className="size-3.5 shrink-0 accent-primary"
             checked={customChosen}
-            onChange={(event) => setCustomChosen(event.currentTarget.checked)}
+            onChange={(event) => {
+              const chosen = event.currentTarget.checked;
+              setCustomChosen(chosen);
+              if (!multiple && chosen) onChange(custom.trim() || undefined);
+            }}
           />
           <Input
             ref={customRef}
+            type={field.type === "string" && field.secret ? "password" : "text"}
             aria-label={t("chat.questionCustom")}
             placeholder={t("chat.questionCustom")}
             className="h-7 rounded-md text-xs"

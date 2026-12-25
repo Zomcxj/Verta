@@ -4,6 +4,13 @@ import { transcriptItems, userQuestions } from "./density";
 import { PI_OTHER_OPTION, activeFields, claudeFields, completeAnswer, formAnswer, mergeReceipts, piQuestionForm, questionReceipt } from "./questions";
 
 describe("interactive questions", () => {
+  it("does not submit an empty answer when no questions are visible", () => {
+    expect(completeAnswer([], new Map())).toBeNull();
+    expect(completeAnswer([{ key: "hidden", type: "string", hidden: true }], new Map())).toBeNull();
+    const gated: QuestionField[] = [{ key: "detail", type: "string", when: [{ key: "expand", op: "eq", value: true }] }];
+    expect(completeAnswer(activeFields(gated, new Map()), new Map())).toBeNull();
+  });
+
   it("shows one Pi question once and keeps the receipt to question plus answer", () => {
     const request = { id: "pi-2", action: "select", resources: ["One", "Two"], message: null, input: { title: "问题一 · 习惯\n\n你写东西时更偏向哪种习惯？" } };
     const form = piQuestionForm(request);
@@ -56,6 +63,11 @@ describe("interactive questions", () => {
     ]);
     expect(fields[0]).toHaveProperty("options.0", { label: "Brief", value: "Brief", description: "Short" });
     expect(claudeFields({ questions: [{ question: "Missing choices" }] })).toEqual([]);
+  });
+
+  it("refuses Claude questions whose duplicate text cannot be keyed separately", () => {
+    const duplicate = { question: "Which format?", options: [{ label: "Brief" }] };
+    expect(claudeFields({ questions: [duplicate, duplicate] })).toEqual([]);
   });
 
   it("answers a card as a whole, so a half-filled card is never sent", () => {

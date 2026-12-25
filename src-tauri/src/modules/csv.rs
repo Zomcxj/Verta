@@ -539,7 +539,8 @@ mod tests {
 
         // A value with a comma of its own is quoted, and the quotes already around the field stay.
         let guard = super::guard_of(&std::fs::metadata(&file).unwrap());
-        write_csv_cell_sync(&file, 0, 1, "say \"hi\", ok", &guard).expect("the cell should be written");
+        write_csv_cell_sync(&file, 0, 1, "say \"hi\", ok", &guard)
+            .expect("the cell should be written");
         let after = std::fs::read_to_string(&file).unwrap();
         assert_eq!(after, "a,\"say \"\"hi\"\", ok\",\r\n1,B,3");
         assert_eq!(parse_csv(&after, false).rows[0][1], "say \"hi\", ok");

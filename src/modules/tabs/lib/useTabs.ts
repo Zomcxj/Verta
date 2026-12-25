@@ -821,7 +821,7 @@ export function attachChatPane(
         ? {
             ...t,
             cwd,
-            paneTree: { kind: "leaf", id: leafId, cwd },
+            paneTree: { kind: "leaf", id: leafId, cwd, ...(t.tool === "codex" && { workspace: { kind: "local" as const } }) },
             activeLeafId: leafId,
           }
         : t,
@@ -858,7 +858,7 @@ export function restartChatPane(
         ? {
             ...t,
             cwd,
-            paneTree: { kind: "leaf" as const, id: leafId, cwd },
+            paneTree: { kind: "leaf" as const, id: leafId, cwd, ...(t.tool === "codex" && { workspace: { kind: "local" as const } }) },
             activeLeafId: leafId,
           }
         : t,

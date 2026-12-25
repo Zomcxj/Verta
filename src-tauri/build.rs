@@ -1,6 +1,14 @@
 fn main() {
     configure_sidecar();
-    tauri_build::build()
+    tauri_build::build();
+    // The test-only resource link must also work when Tauri does not add this
+    // directory for its static CRT override (e.g. Windows ARM64).
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!(
+            "cargo:rustc-link-search=native={}",
+            std::env::var("OUT_DIR").unwrap()
+        );
+    }
 }
 
 fn configure_sidecar() {

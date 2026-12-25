@@ -57,7 +57,10 @@ pub fn parse_status(stdout: &str) -> Result<Option<AuthAccount>, String> {
                 host: text("host").unwrap_or_else(|| host.clone()),
                 login: text("login"),
                 state: text("state").unwrap_or_else(|| "unknown".to_string()),
-                active: object.get("active").and_then(Value::as_bool).unwrap_or(false),
+                active: object
+                    .get("active")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 token_source: text("tokenSource"),
                 git_protocol: text("gitProtocol"),
                 scopes: text("scopes")
@@ -180,7 +183,9 @@ mod tests {
             None
         );
         assert_eq!(
-            token_problem("github_pat_11ABCDEFG0abcdefghijkl_abcdefghijklmnopqrstuvwxyz0123456789ABCD"),
+            token_problem(
+                "github_pat_11ABCDEFG0abcdefghijkl_abcdefghijklmnopqrstuvwxyz0123456789ABCD"
+            ),
             None
         );
         // Surrounding whitespace is normal when pasting, so trim before judging.

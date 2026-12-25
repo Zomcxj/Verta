@@ -233,7 +233,12 @@ impl Http {
 async fn gh_release() -> Option<Release> {
     let path = format!("repos/{REPO}/releases/latest");
     let text = crate::modules::fs::blocking(move || {
-        let args = ["api", path.as_str(), "-H", "Accept: application/vnd.github+json"];
+        let args = [
+            "api",
+            path.as_str(),
+            "-H",
+            "Accept: application/vnd.github+json",
+        ];
         match crate::modules::github::gh::run(&args, READ_TIMEOUT_SECS) {
             Ok(output) if output.is_ok() => Ok(output.stdout),
             Ok(_) | Err(_) => Err(String::new()),
@@ -241,7 +246,9 @@ async fn gh_release() -> Option<Release> {
     })
     .await
     .ok()?;
-    (!text.trim().is_empty()).then(|| parse_release(&text)).flatten()
+    (!text.trim().is_empty())
+        .then(|| parse_release(&text))
+        .flatten()
 }
 
 /// The latest published release, by whichever route answers. `None` when the repository has none.
@@ -295,7 +302,10 @@ mod tests {
     #[test]
     fn versions_are_compared_field_by_field_as_numbers() {
         assert!(is_newer("1.0.0", "1.0.1"));
-        assert!(is_newer("1.0.9", "1.0.10"), "10 comes after 9, not before it");
+        assert!(
+            is_newer("1.0.9", "1.0.10"),
+            "10 comes after 9, not before it"
+        );
         assert!(is_newer("1.9.0", "1.10.0"));
         assert!(is_newer("1.0.0", "2.0.0"));
         assert!(!is_newer("1.0.1", "1.0.0"));

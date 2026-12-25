@@ -4,7 +4,9 @@ import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { Composer } from "./Composer";
 import { PermissionCards } from "./PermissionCards";
+import { applyCodexRecord } from "./lib/codexLive";
 import { draftKey, saveDraft } from "./lib/drafts";
+import { emptyLive } from "./lib/live";
 
 /** The browser's storage, in a test runner that has no window. */
 function memoryStorage(): Storage {
@@ -121,6 +123,22 @@ describe("Composer", () => {
 });
 
 describe("PermissionCards", () => {
+  it("does not offer blind acceptance for a file change whose scope is unavailable", () => {
+    const state = applyCodexRecord(emptyLive([]), {
+      id: 4,
+      method: "item/fileChange/requestApproval",
+      params: { itemId: "missing", reason: "update", grantRoot: null },
+    });
+    const html = renderToString(createElement(PermissionCards, {
+      requests: state.permissions,
+      answers: "three",
+      onReply: async () => {},
+    }));
+    expect(eitherLanguage("chat.permissionReject").some((label) => html.includes(label))).toBe(true);
+    const enabled = (html.match(/<button\b[^>]*>/g) ?? []).filter((tag) => !tag.includes(" disabled="));
+    expect(enabled).toHaveLength(1);
+  });
+
   it("renders one card per pending permission with three answers", () => {
     const html = renderToString(
       createElement(PermissionCards, {

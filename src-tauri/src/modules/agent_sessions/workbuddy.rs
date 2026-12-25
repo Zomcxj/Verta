@@ -93,9 +93,7 @@ pub(crate) fn usage_events_at(
         Some(super::usage_cache::FileEvent {
             key: None,
             event: OwnedUsageEvent {
-                at_ms: value
-                    .get("timestamp")
-                    .and_then(serde_json::Value::as_i64)?,
+                at_ms: value.get("timestamp").and_then(serde_json::Value::as_i64)?,
                 tool: TOOL,
                 provider: usage.provider,
                 model: usage.model,

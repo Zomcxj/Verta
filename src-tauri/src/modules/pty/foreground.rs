@@ -285,7 +285,11 @@ mod tests {
             proc(12, 11, "bash.exe"),
             proc(13, 12, "bash.exe"),
         ];
-        assert_eq!(descend_to_shell(&list, 11), 13, "still a terminal, not a job");
+        assert_eq!(
+            descend_to_shell(&list, 11),
+            13,
+            "still a terminal, not a job"
+        );
     }
 
     #[test]

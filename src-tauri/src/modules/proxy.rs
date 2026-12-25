@@ -85,9 +85,16 @@ pub fn parse_proxy_server(raw: &str) -> Option<String> {
 /// The proxy from environment variables. Case-insensitive; an empty string counts as
 /// unset.
 pub fn from_env() -> Option<String> {
-    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
-        .into_iter()
-        .find_map(|key| normalize(std::env::var(key).ok().as_deref()))
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .into_iter()
+    .find_map(|key| normalize(std::env::var(key).ok().as_deref()))
 }
 
 /// The proxy actually used for this call: explicit > environment > system settings.
@@ -111,9 +118,7 @@ pub fn apply(cmd: &mut Command, proxy: Option<&str>) {
 /// The proxy from system settings.
 #[cfg(windows)]
 pub fn from_system() -> Option<String> {
-    use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, RegGetValueW, RRF_RT_REG_DWORD,
-    };
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
     const KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 
@@ -246,7 +251,10 @@ mod tests {
         assert_eq!(parse_proxy_server("   "), None);
         assert_eq!(normalize(Some("  ")), None);
         assert_eq!(normalize(None), None);
-        assert_eq!(normalize(Some(" http://a:1 ")).as_deref(), Some("http://a:1"));
+        assert_eq!(
+            normalize(Some(" http://a:1 ")).as_deref(),
+            Some("http://a:1")
+        );
     }
 
     #[test]

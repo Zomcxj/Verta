@@ -37,7 +37,10 @@ pub(crate) fn needs_shell_translation(path: &str) -> bool {
 /// relative path comes back exactly as it went in - and neither is anything that is not a Windows
 /// path, so both are refused rather than passed on as if they were an answer.
 pub(crate) fn windows_form(stdout: &str) -> Option<String> {
-    let line = stdout.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let line = stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
     let is_windows = line.starts_with("\\\\")
         || matches!(line.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
     if !is_windows {
@@ -47,7 +50,11 @@ pub(crate) fn windows_form(stdout: &str) -> Option<String> {
     // repair produces `C:/Users/x`), and one trailing separator is what `cygpath -w /` prints.
     let slashed = line.replace('\\', "/");
     let trimmed = slashed.trim_end_matches('/');
-    Some(if trimmed.ends_with(':') { format!("{trimmed}/") } else { trimmed.to_string() })
+    Some(if trimmed.ends_with(':') {
+        format!("{trimmed}/")
+    } else {
+        trimmed.to_string()
+    })
 }
 
 /// Where `cygpath.exe` would be, for a bash out of a Git for Windows install.
@@ -83,7 +90,10 @@ fn translate(path: &str, shell: Option<&str>) -> Result<Option<String>, String> 
     let Some(bash) = msys_bash(shell) else {
         return Ok(None);
     };
-    let Some(cygpath) = cygpath_candidates(&bash).into_iter().find(|at| at.is_file()) else {
+    let Some(cygpath) = cygpath_candidates(&bash)
+        .into_iter()
+        .find(|at| at.is_file())
+    else {
         return Ok(None);
     };
     let mut cmd = std::process::Command::new(cygpath);
@@ -164,7 +174,10 @@ mod tests {
         );
         // The root keeps its separator: `C:` alone is not a place, `C:/` is.
         assert_eq!(windows_form("C:\\\r\n").as_deref(), Some("C:/"));
-        assert_eq!(windows_form("\\\\server\\share\\x\n").as_deref(), Some("//server/share/x"));
+        assert_eq!(
+            windows_form("\\\\server\\share\\x\n").as_deref(),
+            Some("//server/share/x")
+        );
     }
 
     #[test]
@@ -177,7 +190,10 @@ mod tests {
         // Only the first non-empty line is read, and it has to be the path: `cygpath` writes its
         // warnings to stderr, and a stream that got merged anyway must not have a path picked out of
         // a sentence about the path.
-        assert_eq!(windows_form("cygpath: something to say\nC:\\Users\\x\n"), None);
+        assert_eq!(
+            windows_form("cygpath: something to say\nC:\\Users\\x\n"),
+            None
+        );
         assert_eq!(
             windows_form("C:\\Users\\x\ncygpath: something to say\n").as_deref(),
             Some("C:/Users/x")
@@ -188,7 +204,10 @@ mod tests {
     fn the_translator_is_looked_for_beside_the_shell() {
         // Both spellings of the install find the tool Git for Windows actually ships, `usr\bin\cygpath.exe`:
         // measured here, there is no `cygpath.exe` in `Git\bin`.
-        for bash in [r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"] {
+        for bash in [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+        ] {
             let found = cygpath_candidates(Path::new(bash));
             assert!(
                 found.contains(&PathBuf::from(r"C:\Program Files\Git\usr\bin\cygpath.exe")),

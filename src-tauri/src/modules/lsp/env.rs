@@ -137,7 +137,6 @@ mod tests {
         assert!(resolve_binary("   ").is_none());
         assert!(resolve_binary("verta-definitely-not-a-real-binary").is_none());
     }
-
 }
 
 /// The rule itself, without a shell to resolve against: this has to hold on Windows, which is the
@@ -163,15 +162,26 @@ mod name_tests {
             // And the Windows spelling of the same idea.
             r".\sh",
         ] {
-            assert!(!is_bare_name(command), "{command} was accepted as a bare name");
+            assert!(
+                !is_bare_name(command),
+                "{command} was accepted as a bare name"
+            );
             assert!(resolve_binary(command).is_none(), "{command} resolved");
         }
     }
 
     #[test]
     fn a_bare_program_name_is_allowed_through() {
-        for command in ["rust-analyzer", "typescript-language-server", "gopls", "ruff"] {
-            assert!(is_bare_name(command), "{command} was refused as a bare name");
+        for command in [
+            "rust-analyzer",
+            "typescript-language-server",
+            "gopls",
+            "ruff",
+        ] {
+            assert!(
+                is_bare_name(command),
+                "{command} was refused as a bare name"
+            );
         }
         assert!(!is_bare_name(""));
         assert!(!is_bare_name("   "));

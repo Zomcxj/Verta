@@ -1,5 +1,17 @@
-import { describe, expect, it } from "vitest";
-import { borrowable, sameTurn, watchRecord } from "./turnWatch";
+import { describe, expect, it, vi } from "vitest";
+import { borrowable, clearWatched, loadWatched, rememberWatched, sameTurn, watchRecord } from "./turnWatch";
+
+function memoryStorage(): Storage {
+  const values = new Map<string, string>();
+  return {
+    get length() { return values.size; },
+    clear: () => values.clear(),
+    getItem: (key) => values.get(key) ?? null,
+    key: (index) => [...values.keys()][index] ?? null,
+    removeItem: (key) => { values.delete(key); },
+    setItem: (key, value) => { values.set(key, value); },
+  };
+}
 
 describe("what the pane measured of a turn", () => {
   it("is only kept for the turn whose clock the store recorded", () => {
@@ -9,7 +21,7 @@ describe("what the pane measured of a turn", () => {
     const kept = watchRecord(137_000, "text", 13_794);
     expect(kept).toEqual({ ms: 137_000, basis: "text", activeMs: 13_794 });
     expect(sameTurn(kept, 137_000)).toBe(true);
-    expect(sameTurn(kept, 137_900)).toBe(true);
+    expect(sameTurn(kept, 137_900)).toBe(false);
     expect(sameTurn(kept, 4_337)).toBe(false);
     expect(sameTurn(watchRecord(null, "text", 13_794), 137_000)).toBe(false);
     expect(sameTurn(null, 137_000)).toBe(false);
@@ -30,5 +42,21 @@ describe("what the pane measured of a turn", () => {
 
   it("is not kept when nothing was timed", () => {
     expect(watchRecord(137_000, "text", 0)).toBeNull();
+  });
+
+  it("clears only the recalled tool and session", () => {
+    const store = memoryStorage();
+    vi.stubGlobal("localStorage", store);
+    const entry = watchRecord(137_000, "text", 13_794);
+    if (entry === null) throw new Error("expected timed record");
+    rememberWatched("pi", "ses-a", entry);
+    rememberWatched("pi", "ses-b", entry);
+    rememberWatched("claude", "ses-a", entry);
+
+    clearWatched("pi", "ses-a");
+
+    expect(loadWatched("pi", "ses-a")).toBeNull();
+    expect(loadWatched("pi", "ses-b")).toEqual(entry);
+    expect(loadWatched("claude", "ses-a")).toEqual(entry);
   });
 });

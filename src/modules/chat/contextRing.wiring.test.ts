@@ -16,20 +16,48 @@ const select = readFileSync(
   "utf8",
 );
 
+/** The ContextUsageLabel body, up to the next top-level function. */
+function ringBody(): string {
+  const start = settings.indexOf("function ContextUsageLabel(");
+  return settings.slice(start, settings.indexOf("function ", start + 10));
+}
+
+/** The source inside TooltipTrigger, before the tooltip content. */
+function ringTrigger(): string {
+  const ring = ringBody();
+  const start = ring.indexOf("<TooltipTrigger");
+  const end = ring.indexOf("<TooltipContent");
+  return start === -1 || end === -1 ? "" : ring.slice(start, end);
+}
+
 describe("the context ring", () => {
   it("is a ring whose arc is how full the window is", () => {
-    const start = settings.indexOf("function ContextUsageLabel(");
-    const ring = settings.slice(start, settings.indexOf("function ", start + 10));
+    const ring = ringBody();
     expect(ring).toContain("strokeDasharray");
     expect(ring).toContain("contextPercent(usage)");
-    expect(ring).not.toContain("{label}\n");
+    // The figure is a text node in the popup only, never inside the trigger itself.
+    expect(ringTrigger()).not.toMatch(/>\s*\{label\}\s*</);
   });
 
-  it("keeps the figure one hover away", () => {
-    const start = settings.indexOf("function ContextUsageLabel(");
-    const ring = settings.slice(start, settings.indexOf("function ", start + 10));
-    expect(ring).toContain("title={label}");
-    expect(ring).toContain("data-chat-context={label}");
+  it("keeps the figure one hover away in the shared tooltip", () => {
+    const ring = ringBody();
+    const trigger = ringTrigger();
+    // A themed custom popup, because the browser's native title bubble ignores the app theme.
+    expect(ring).not.toContain("title={label}");
+    expect(ring).toContain("<TooltipContent");
+    expect(ring).toContain('side="top"');
+    expect(ring).toContain("sideOffset={6}");
+    expect(ring).toContain("data-chat-context-tooltip");
+    // The number is the same single label, rendered inside the content.
+    expect(ring.slice(ring.indexOf("<TooltipContent"))).toContain("{label}");
+    expect(ring).toContain("contextLabel(usage)");
+    // Keyboard reachable through a real button, not a noninteractive span with a tab index.
+    expect(trigger).toContain("TooltipTrigger asChild");
+    expect(trigger).toContain("<button");
+    expect(trigger).toContain('type="button"');
+    expect(trigger).not.toContain('role="img"');
+    expect(trigger).toContain("aria-label={label}");
+    expect(trigger).toContain("data-chat-context={label}");
   });
 
   it("shouts only when the window is nearly full", () => {
