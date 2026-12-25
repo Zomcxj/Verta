@@ -173,6 +173,10 @@ fn apply_common(
     cmd.env("OPENTUI_IMAGE_PROTOCOL", "blocks");
     if blocks {
         cmd.env("VERTA_BLOCKS", "1");
+    } else {
+        // A nested terminal inherits its parent's block-mode setting, and the
+        // scripts read the variable to decide who draws the prompt.
+        cmd.env_remove("VERTA_BLOCKS");
     }
     let appimage_overrides = workspace::appimage_env_overrides();
     let clean_path = match appimage_overrides.iter().find(|(key, _)| *key == "PATH") {
@@ -774,6 +778,9 @@ pub(crate) mod windows {
             }
             (ShellKind::Fish, WslShellIntegration::Fish) => {
                 args.push("env".to_string());
+                // `wsl.exe` does not carry this process's environment into the
+                // distro, so the variable the fish script checks for is named here.
+                args.push("VERTA_TERMINAL=1".to_string());
                 args.push("fish_features=no-mark-prompt".to_string());
                 args.push(shell_path.to_string());
                 args.push("-i".to_string());
@@ -1096,6 +1103,7 @@ pub(crate) mod windows {
                     "/home/vinicios/repo".to_string(),
                     "--exec".to_string(),
                     "env".to_string(),
+                    "VERTA_TERMINAL=1".to_string(),
                     "fish_features=no-mark-prompt".to_string(),
                     "/usr/bin/fish".to_string(),
                     "-i".to_string(),
@@ -1268,6 +1276,17 @@ mod tests {
                 .and_then(|path| std::env::split_paths(path).next()),
             Some(std::path::PathBuf::from("/app/bin"))
         );
+    }
+
+    #[test]
+    fn block_mode_follows_the_pane_even_if_the_parent_enabled_it() {
+        let mut command = CommandBuilder::new("shell");
+        command.env("VERTA_BLOCKS", "1");
+        apply_common(&mut command, None, false, None, None);
+        assert_eq!(command.get_env("VERTA_BLOCKS"), None);
+
+        apply_common(&mut command, None, true, None, None);
+        assert_eq!(command.get_env("VERTA_BLOCKS"), Some(OsStr::new("1")));
     }
 
     /// The spelling in a Git-Bash prompt is whatever `PWD` says, so what a shell is handed here is
