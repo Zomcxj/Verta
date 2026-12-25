@@ -76,6 +76,26 @@ swap in the new date, and drop the `open` from the day before.
   which is how the jump finds it.
 - `src/modules/i18n/messages.ts`: the search field texts in Chinese and English.
 
+
+**Selecting text in the terminal behaves like the pointer gestures people make**
+
+- `src/modules/terminal/ghostty/selection/TerminalSelectionController.ts`, `TerminalSelectionController.test.ts`:
+  releasing the primary button during a drag can arrive as a move rather than a pointerup (chorded buttons, and
+  a release the window missed); a move without the primary button now ends the drag and releases the pointer
+  capture instead of extending the selection.
+- `TerminalSelectionController.ts`: a mouse press that moved a pixel or two across a cell edge started a
+  one-character selection and swallowed the click; a drag now needs 3 px of movement, a click inside that
+  radius selects nothing, and once a drag has started a pointerup near the press point no longer snaps the focus
+  back.
+- `TerminalSelectionController.ts`: a second pointer pressed mid-drag replaced the first as the active pointer
+  and could change the selection mode; it is refused now so the drag stays on the pointer that started it.
+- `TerminalSelectionController.ts`: double and triple click selection by word and line is back - canceling
+  mouse pointerdown suppressed the browser's click count, so the mouse pointerdown is left uncanceled and a
+  second or third click is handled on mousedown.
+- `TerminalSelectionController.ts`: drag autoscroll scrolls in rows per second scaled by frame time (capped)
+  rather than a fixed number of rows per frame, so 60 Hz and 144 Hz displays scroll alike, and a tick whose
+  pointer is back inside the pane stops it.
+
 </details>
 
 <details>
