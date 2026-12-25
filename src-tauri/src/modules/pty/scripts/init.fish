@@ -28,17 +28,10 @@ end
 set -g __VERTA_HOST (uname -n 2>/dev/null; or echo localhost)
 
 # URL-encode a path keeping `/` intact so it stays valid inside file://.
+# `string escape` encodes the newline a path may hold; splitting on `/` and
+# joining again used to drop it, and with it everything after it.
 function __verta_urlencode_path
-    set -l parts (string split '/' -- $argv[1])
-    set -l out
-    for p in $parts
-        if test -n "$p"
-            set out $out (string escape --style=url -- $p)
-        else
-            set out $out ""
-        end
-    end
-    string join '/' $out
+    string escape --style=url -- $argv[1]
 end
 
 function __verta_restore_status
@@ -91,8 +84,11 @@ function __verta_install_prompt
             printf '\e]133;B\e\\'
             return
         end
-        __verta_restore_status $__verta_status
+        # `functions -q` is itself a command: restoring the status before it
+        # would hand the user's prompt the status of that test instead of the
+        # status of the command they just ran.
         if functions -q __verta_user_prompt
+            __verta_restore_status $__verta_status
             __verta_user_prompt
         else
             printf '%s > ' (prompt_pwd)

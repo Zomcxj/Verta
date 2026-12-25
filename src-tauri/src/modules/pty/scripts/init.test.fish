@@ -7,6 +7,13 @@ end
 
 source "$script_dir/init.fish"
 
+# `string escape` encodes a newline in a path; splitting on `/` and joining
+# again dropped everything from the newline on.
+set -l weird_path "/tmp/verta
+dir"
+test (__verta_urlencode_path "$weird_path") = '/tmp/verta%0Adir'; or exit 1
+test (__verta_urlencode_path '/tmp/a b') = '/tmp/a%20b'; or exit 1
+
 # Conda preserves the prompt installed from conf.d before wrapping it.
 functions -c fish_prompt __fish_prompt_orig
 function fish_prompt
@@ -37,3 +44,14 @@ test (string match -ra '133;D;' -- "$rendered" | count) -eq 1; or exit 1
 test (string match -ra '133;A' -- "$rendered" | count) -eq 1; or exit 1
 test (string match -ra '133;B' -- "$rendered" | count) -eq 1; or exit 1
 test (string match -ra '7;file://' -- "$rendered" | count) -eq 1; or exit 1
+
+# The user's own prompt sees the status of the command that just ran, not the
+# status of the `functions -q` test that decides whether to call it.
+functions -e __verta_user_prompt fish_prompt
+function fish_prompt
+    set -g seen_status $status
+end
+__verta_install_prompt
+false
+fish_prompt >/dev/null
+test "$seen_status" = 1; or exit 1
