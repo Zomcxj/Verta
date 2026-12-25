@@ -66,3 +66,18 @@ jobs:
       - name: rust tests
         working-directory: src-tauri
         run: cargo test -p verta --lib
+
+      # The shell-integration scripts are data files to cargo, so nothing else
+      # in the gates executes them. Each one drives itself against a fake HOME
+      # (PowerShell: a fresh process under StrictMode) and exits non-zero.
+      - name: bash shell integration
+        shell: bash
+        run: bash src-tauri/src/modules/pty/scripts/bashrc.test.bash
+
+      - name: PowerShell profile under StrictMode
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -NonInteractive -File src-tauri/src/modules/pty/scripts/profile.test.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell.exe -NoProfile -NonInteractive -File src-tauri/src/modules/pty/scripts/profile.test.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
