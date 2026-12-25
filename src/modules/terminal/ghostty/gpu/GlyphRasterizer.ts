@@ -4,7 +4,14 @@ import {
   isBuiltinGlyph,
 } from "./BuiltinGlyphs";
 import { hasIntrinsicColor } from "./glyphColor";
+import {
+  drawGlyph,
+  isExtendedSymbol,
+  layoutGlyph,
+  placeGlyph,
+} from "./GlyphPlacement";
 import { fontCss, type TerminalFontMetrics } from "./terminalVisuals";
+import { extendedSymbolsPending } from "@/lib/fonts";
 
 const RASTER_SIZE = 256;
 const GLYPH_PADDING = 2;
@@ -12,6 +19,17 @@ const CLEAR_MARGIN = 8;
 
 export const GLYPH_STYLE_BOLD = 1;
 export const GLYPH_STYLE_ITALIC = 2;
+
+/** One blank pixel: what a glyph whose face has not arrived is drawn as. */
+const EMPTY_GLYPH: RasterizedGlyph = {
+  width: 1,
+  height: 1,
+  bearingX: 0,
+  bearingY: 0,
+  intrinsicColor: false,
+  exact: false,
+  pixels: new Uint8Array(1),
+};
 
 export type RasterizedGlyph = {
   readonly width: number;
@@ -74,9 +92,18 @@ export class GlyphRasterizer {
     );
   }
 
-  rasterize(text: string, style: number): RasterizedGlyph {
+  /** `roomy`: a glyph that may take two cells has its second cell free (see `GlyphPlacement`). */
+  rasterize(text: string, style: number, roomy = true): RasterizedGlyph {
     const builtin = this.rasterizeBuiltin(text);
     if (builtin) return builtin;
+    // Until the icon face has loaded the glyph would be a missing-glyph box; the atlas is
+    // rebuilt when the face arrives (`symbolFontEpoch`).
+    const codepoint = text.codePointAt(0) ?? 0;
+    if (text.length === (codepoint > 0xffff ? 2 : 1)) {
+      if (isExtendedSymbol(codepoint) && extendedSymbolsPending()) {
+        return EMPTY_GLYPH;
+      }
+    }
     const context = this.ensureContext();
     const fontStyle = style & (GLYPH_STYLE_BOLD | GLYPH_STYLE_ITALIC);
     if (fontStyle !== this.activeStyle) {
@@ -87,25 +114,35 @@ export class GlyphRasterizer {
 
     const { deviceCellWidth, deviceCellHeight, deviceBaseline } = this.metrics;
     const measurement = context.measureText(text);
-    const left = Math.max(0, Math.ceil(measurement.actualBoundingBoxLeft || 0));
-    const right = Math.ceil(
-      measurement.actualBoundingBoxRight || deviceCellWidth,
+    const measure = {
+      advance: measurement.width,
+      left: measurement.actualBoundingBoxLeft || 0,
+      right: measurement.actualBoundingBoxRight || 0,
+      ascent: measurement.actualBoundingBoxAscent || 0,
+      descent: measurement.actualBoundingBoxDescent || 0,
+    };
+    // Private-use symbols get a constraint (icons keep their design, Powerline separators
+    // fill their cell exactly); ordinary text comes back unplaced and is measured as before.
+    const placement = placeGlyph(
+      text,
+      measure,
+      deviceCellWidth,
+      deviceCellHeight,
+      roomy,
     );
-    const ascent = Math.ceil(
-      measurement.actualBoundingBoxAscent || deviceBaseline,
-    );
-    const descent = Math.ceil(
-      measurement.actualBoundingBoxDescent || deviceCellHeight - deviceBaseline,
-    );
-    const width = Math.min(
+    const layout = layoutGlyph(
+      measure,
+      placement,
+      {
+        width: deviceCellWidth,
+        height: deviceCellHeight,
+        baseline: deviceBaseline,
+      },
+      GLYPH_PADDING,
       RASTER_SIZE,
-      Math.max(1, left + right + GLYPH_PADDING * 2),
     );
-    const height = Math.min(
-      RASTER_SIZE,
-      Math.max(1, ascent + descent + GLYPH_PADDING * 2),
-    );
-    context.fillText(text, GLYPH_PADDING + left, GLYPH_PADDING + ascent);
+    const { width, height } = layout;
+    drawGlyph(context, text, layout);
     this.dirtyWidth = Math.min(RASTER_SIZE, width + CLEAR_MARGIN);
     this.dirtyHeight = Math.min(RASTER_SIZE, height + CLEAR_MARGIN);
 
@@ -124,10 +161,10 @@ export class GlyphRasterizer {
     return {
       width,
       height,
-      bearingX: -left - GLYPH_PADDING,
-      bearingY: deviceBaseline - ascent - GLYPH_PADDING,
+      bearingX: layout.bearingX,
+      bearingY: layout.bearingY,
       intrinsicColor,
-      exact: false,
+      exact: layout.exact,
       pixels,
     };
   }
