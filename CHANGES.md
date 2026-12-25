@@ -13,6 +13,19 @@ fine as plain text. **The newest day is `open` by default**; when a new day star
 swap in the new date, and drop the `open` from the day before.
 
 <details open>
+<summary><strong>2026-12-26</strong></summary>
+
+**Terminal private-use glyphs are placed by their own outline, and the bundled symbol faces load before the first frame**
+
+- `src/modules/terminal/ghostty/gpu/GlyphPlacement.ts` (new), `src/modules/terminal/ghostty/gpu/GlyphRasterizer.ts`: private-use glyphs (Powerline separators, version-control and Material Design icons) are measured and placed by their own outlined box rather than the cell advance, so a two-cell Powerline triangle joins its neighbour without a seam and a one-cell icon sits centred instead of clipped to the cell; ordinary text keeps its identity placement.
+- `src/lib/fonts.ts`, `src/styles/fonts.css`, `src-tauri/tauri.conf.json`, `public/licenses/terminal-symbols.txt` (new), `src/assets/fonts/` (new): the app now bundles the Symbols Nerd Font (BMP and Material Design subset) as `verta-terminal-symbols*.woff2` behind a `unicode-range` face, so icons draw from a face shipped with the app instead of one the user may not have installed; the face's licence ships beside it.
+- `src/lib/fonts.ts`: the symbol face was requested with `document.fonts.load` and no sample text, and the default sample is one space, which lies outside the face's range, so nothing downloaded and the first atlas baked the missing-glyph boxes until a font switch rebuilt it; the request now names real codepoints inside the range so the face is in place before the first frame.
+- `src/modules/terminal/ghostty/gpu/terminalVisuals.ts`, `src/modules/terminal/ghostty/useGhosttyTerminalSession.ts`, `src/modules/terminal/ghostty/webgl/WebGlCellRenderer.ts`, `src/modules/terminal/ghostty/webgl/WebGlGlyphAtlas.ts`: the lazy Material Design face arrives after the first frame and a glyph drawn while it was still loading baked as a blank; the `symbolFontEpoch` is now part of the font key, the session subscribes to it, and both glyph atlases redraw once the face lands instead of staying blank until an unrelated font change.
+
+
+</details>
+
+<details>
 <summary><strong>2026-12-24</strong></summary>
 
 **Deleting a codex session no longer needs the `codex` command**
