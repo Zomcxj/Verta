@@ -162,6 +162,7 @@ export class GhosttyInputController {
   private lastSource: InputSource | null = null;
   private lastDataAt = 0;
   private wheelRemainder = 0;
+  private mouseWheelRemainder = 0;
   private lastMouseMotion: string | null = null;
   private disposed = false;
 
@@ -468,12 +469,27 @@ export class GhosttyInputController {
   };
 
   private readonly handleWheel = (event: WheelEvent): void => {
+    if (!Number.isFinite(event.deltaY) || event.deltaY === 0) return;
     if (this.options.model.modes().mouseTracking && !event.shiftKey) {
+      consume(event);
+      // A mode switch is a new gesture: the scrollback remainder the other
+      // route left behind must not count toward this one.
+      this.wheelRemainder = 0;
+      const delta =
+        event.deltaMode === WheelEvent.DOM_DELTA_PIXEL
+          ? event.deltaY / Math.max(1, this.options.cellSize().height)
+          : Math.sign(event.deltaY);
+      this.mouseWheelRemainder = accumulateMouseWheel(
+        this.mouseWheelRemainder,
+        delta,
+      );
+      const tick = Math.trunc(this.mouseWheelRemainder);
+      if (tick === 0) return;
+      this.mouseWheelRemainder -= tick;
       const position = this.mousePosition(event);
       if (!position) return;
-      consume(event);
       this.sendMouse(
-        event.deltaY < 0 ? 64 : 65,
+        tick < 0 ? 64 : 65,
         position.col,
         position.row,
         false,
@@ -482,6 +498,7 @@ export class GhosttyInputController {
       return;
     }
 
+    this.mouseWheelRemainder = 0;
     if (this.options.model.scrollPosition().history === 0) return;
     const cellHeight = Math.max(1, this.options.cellSize().height);
     const delta =
@@ -680,4 +697,14 @@ export function isPasteShortcut(event: KeyboardEvent, isMac: boolean): boolean {
 function consume(event: Event): void {
   event.preventDefault();
   event.stopPropagation();
+}
+
+function accumulateMouseWheel(remainder: number, delta: number): number {
+  if (!Number.isFinite(delta)) return 0;
+  // Mouse reports are wheel ticks, not rows: the TUI decides how far one tick
+  // scrolls. Small pixel motion accumulates, but a single event may never turn
+  // into more than one tick, and nothing is kept as a backlog; reversing the
+  // direction throws the old remainder away.
+  if (Math.sign(delta) !== Math.sign(remainder)) remainder = 0;
+  return remainder + Math.max(-1, Math.min(1, delta));
 }
