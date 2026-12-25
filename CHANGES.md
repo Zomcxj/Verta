@@ -43,6 +43,15 @@ swap in the new date, and drop the `open` from the day before.
 
 - `src/modules/markdown/lib/liveReload.ts` (new), `src/modules/markdown/useMarkdownDocument.ts` (new), `src/modules/markdown/MarkdownPreviewPane.tsx`, `docs/architecture.md`: the preview used to read its file once when the tab opened. It now watches the file and its directory while mounted and re-reads it after a short coalescing window when the file changes on disk or is written from the app - a burst of writes collapses into one reload, a reload never flashes the loading state and keeps the last good text if the file is caught mid-rewrite, an unchanged document is not re-rendered, a hidden tab only marks itself stale and catches up when shown, and the scroll position is kept across the swap.
 
+
+**The shells Verta starts get their own environment, and the integration scripts hold up in a stricter shell**
+
+- `src-tauri/src/modules/pty/shell_init.rs`: `VERTA_BLOCKS` was only ever set, never cleared, so a terminal started inside a block pane inherited block mode and the scripts handed its prompt to the host; `apply_common` now removes it when the pane is a regular one. Fish started inside WSL never saw `VERTA_TERMINAL` - `wsl.exe` does not forward this process's environment into the distro - so the launch spec names it beside `fish_features=no-mark-prompt`.
+- `src-tauri/src/modules/pty/scripts/bashrc.bash`, `src-tauri/src/modules/pty/scripts/bashrc.test.bash` (new): bash 5.1+ runs an array `PROMPT_COMMAND` element by element, and a prompt framework that promotes the old scalar into one entry got our hook a second time while a command that merely shared its prefix was mistaken for it; the registration now reads the array and matches an entry exactly. `PS0` carried readline's `\[ \]`, which are not prompt escapes there and reached the terminal as `\001 \002` in front of the command-start marker. `_verta_precmd` returned 0 instead of the status it was handed and read `PS1` and the `VERTA_*` variables without a default, so `set -u` aborted it.
+- `src-tauri/src/modules/pty/scripts/init.fish`, `src-tauri/src/modules/pty/scripts/init.test.fish`: the fish prompt restored the command's status before the `functions -q` test that picks between the user's prompt and the built-in one - a command of its own - so the user's prompt saw 0 instead of what they just ran; and the cwd encoder split the path on `/` and joined it again, dropping a newline in a directory name and everything after it.
+- `src-tauri/src/modules/pty/scripts/profile.ps1`, `src-tauri/src/modules/pty/scripts/profile.test.ps1` (new): the profile threw on its first line in a shell started with `Set-StrictMode`, `prompt` read `$LASTEXITCODE` and `$?` in a way Windows PowerShell 5.1 and 7 disagree about, and the 256-unit command label could be cut between the halves of an emoji.
+- `.github/workflows/ci.yml`, `docs/testing.md`: the script tests run in CI on the Windows gate (`bashrc.test.bash`, and `profile.test.ps1` under both PowerShell flavours); `init.test.fish` is documented as the one that needs fish installed.
+
 </details>
 
 <details>
