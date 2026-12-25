@@ -3,12 +3,14 @@
  * Copyright (c) 2017-2019 The xterm.js authors. MIT licensed.
  */
 
+import { extendedSymbolsPending } from "@/lib/fonts";
 import { CellFlags } from "@verta/ghostty-core/protocol";
 import {
   BuiltinGlyphRenderer,
   builtinLineThickness,
   isBuiltinGlyph,
 } from "../gpu/BuiltinGlyphs";
+import { isExtendedSymbol } from "../gpu/GlyphPlacement";
 import { hasIntrinsicColor } from "../gpu/glyphColor";
 import { SkylineAtlasAllocator } from "../gpu/SkylineAtlasAllocator";
 import { fontCss, type TerminalFontMetrics } from "../gpu/terminalVisuals";
@@ -307,6 +309,15 @@ export class WebGlGlyphAtlas {
   }
 
   private rasterize(text: string, flags: number): WebGlGlyphEntry {
+    // Until the lazy MDI face has arrived the glyph would bake as a missing-glyph box;
+    // draw nothing this frame and let `symbolFontEpoch` (threaded through the font key)
+    // rebuild the atlas once the face is in.
+    if (
+      isExtendedSymbol(text.codePointAt(0) ?? 0) &&
+      extendedSymbolsPending()
+    ) {
+      return NULL_GLYPH;
+    }
     const context = this.rasterContext;
     const bold = (flags & CellFlags.BOLD) !== 0;
     const italic = (flags & CellFlags.ITALIC) !== 0;

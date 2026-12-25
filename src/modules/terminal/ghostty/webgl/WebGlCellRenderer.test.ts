@@ -69,6 +69,20 @@ describe("rendererProfileKey", () => {
       }),
     );
   });
+
+  it("rebuilds the atlas when a lazy symbol face arrives", () => {
+    // Same face and geometry, different `symbols` epoch: a glyph drawn before the MDI
+    // face landed must be re-rasterised, so the key has to change with the epoch.
+    const before = profile();
+    const after: WebGlRendererProfile = {
+      ...before,
+      metrics: {
+        ...before.metrics,
+        font: { ...before.metrics.font, symbols: 1 },
+      },
+    };
+    expect(rendererProfileKey(before)).not.toBe(rendererProfileKey(after));
+  });
 });
 
 describe("resetGlyphGrid", () => {

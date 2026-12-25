@@ -7,6 +7,13 @@ export type TerminalFontSpec = {
   readonly lineHeight: number;
   readonly letterSpacing: number;
   readonly weight: string;
+  /**
+   * Which lazily loaded symbol faces had arrived (`symbolFontEpoch`). Part of every font
+   * key, so an atlas that rasterised a blank before the MDI face arrived is rebuilt when
+   * it does: the glyph is looked up again and drawn from the real face instead of the
+   * missing-glyph box it baked while the load was still in flight.
+   */
+  readonly symbols?: number;
 };
 
 /**
@@ -155,6 +162,7 @@ function fontSpecKey(font: TerminalFontSpec): string {
     font.lineHeight,
     font.letterSpacing,
     font.weight,
+    font.symbols ?? 0,
   ].join("|");
 }
 

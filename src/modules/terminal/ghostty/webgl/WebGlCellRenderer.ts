@@ -7,7 +7,6 @@ import type { TerminalDamage } from "@/modules/terminal/backend/contracts";
 import { CellFlags } from "@verta/ghostty-core/protocol";
 import type { Rgb, TerminalCellReader } from "../core/packedCells";
 import { faintAlpha } from "../faintInk";
-import { readableInk } from "../readableInk";
 import type { GhosttyTerminalModelApi } from "../GhosttyTerminalModel";
 import {
   CanvasBackingStore,
@@ -18,6 +17,7 @@ import type {
   TerminalFontMetrics,
   TerminalGpuTheme,
 } from "../gpu/terminalVisuals";
+import { readableInk } from "../readableInk";
 import {
   selectionBoundsContain,
   type TerminalSelectionBounds,
@@ -299,12 +299,7 @@ export class WebGlCellRenderer {
         this.gridWidth,
         this.gridHeight,
       );
-      this.gl.viewport(
-        viewport.x,
-        viewport.y,
-        viewport.width,
-        viewport.height,
-      );
+      this.gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
       this.viewportDirty = false;
       this.forceFullRedraw = true;
     }
@@ -594,13 +589,16 @@ export class WebGlCellRenderer {
           // pushes the picture's shading to a wall of pure black and white - measured on a real
           // session at 39% of cells sitting exactly on `INK_FLOOR` and 23% holding an extreme. The GPU
           // renderer already draws these without contrast (`GLYPH_ENTRY_FLAG_EXACT`).
-          const ink = glyph.exact ? foreground : readableInk(foreground, background);
+          const ink = glyph.exact
+            ? foreground
+            : readableInk(foreground, background);
           this.writeGlyph(
             glyphIndex,
             glyph,
             ink,
-            ((flags & CellFlags.FAINT) !== 0 && !glyph.exact ? faintAlpha(ink, background) : 1) *
-              ((flags & CellFlags.BLINK) !== 0 ? -1 : 1),
+            ((flags & CellFlags.FAINT) !== 0 && !glyph.exact
+              ? faintAlpha(ink, background)
+              : 1) * ((flags & CellFlags.BLINK) !== 0 ? -1 : 1),
             previousBackground !== background,
             gridWidth,
             gridHeight,
@@ -1224,6 +1222,7 @@ export function rendererProfileKey(profile: WebGlRendererProfile): string {
     font.weight,
     font.lineHeight,
     font.letterSpacing,
+    font.symbols ?? 0,
     profile.metrics.deviceCellWidth,
     profile.metrics.deviceCellHeight,
     profile.metrics.deviceBaseline,

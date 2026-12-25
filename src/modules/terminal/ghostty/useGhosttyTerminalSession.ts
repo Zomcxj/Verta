@@ -1,50 +1,61 @@
-import { loadSessionRenderer } from "@/modules/terminal/ghostty/loadSessionRenderer";
-import {
-  ensureGhosttyBlocks,
-  ghosttyBlocks,
-  disposeGhosttyBlocks,
-} from "@/modules/terminal/ghostty/ghosttyBlockSessions";
-import { initializeSessionGeneration as startSessionInitialization } from "@/modules/terminal/ghostty/sessionInitialization";
-import { replaceSessionSurface } from "@/modules/terminal/ghostty/replaceSessionSurface";
 import { openExternalUrl } from "@/lib/external-link";
 import {
   ensureMonoFontsLoaded,
   resolveFontStack,
+  subscribeSymbolFonts,
+  symbolFontEpoch,
 } from "@/lib/fonts";
 import { useT } from "@/modules/i18n";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import type { TerminalBackendKind } from "@/modules/terminal/backend/contracts";
-import type { WorkspaceEnv } from "@/modules/workspace";
+import {
+  disposeGhosttyBlocks,
+  ensureGhosttyBlocks,
+  ghosttyBlocks,
+} from "@/modules/terminal/ghostty/ghosttyBlockSessions";
+import { loadSessionRenderer } from "@/modules/terminal/ghostty/loadSessionRenderer";
+import { replaceSessionSurface } from "@/modules/terminal/ghostty/replaceSessionSurface";
+import { initializeSessionGeneration as startSessionInitialization } from "@/modules/terminal/ghostty/sessionInitialization";
+import { LatestClipboardWrite } from "@/modules/terminal/lib/LatestClipboardWrite";
 import { setLeafPresentation } from "@/modules/terminal/lib/ptyPresentation";
 import { PtyResizeDelivery } from "@/modules/terminal/lib/ptyResizeDelivery";
 import { useTerminalFont } from "@/modules/terminal/lib/useTerminalFont";
 import type { TerminalSearchController } from "@/modules/terminal/search/TerminalSearchController";
+import type { WorkspaceEnv } from "@/modules/workspace";
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { BoundedPtyWriter } from "../lib/BoundedPtyWriter";
 import { openPty, type PtyNotices, type PtySession } from "../lib/pty-bridge";
 import { writeTerminalClipboard } from "../lib/terminalClipboard";
-import { LatestClipboardWrite } from "@/modules/terminal/lib/LatestClipboardWrite";
 import { GhosttySemanticEventRouter } from "./core/GhosttySemanticEventRouter";
 import { getGhosttyCoreRuntime } from "./GhosttyCoreRuntime";
 import type { GhosttyTerminalModelApi } from "./GhosttyTerminalModel";
-import { isModelLive } from "./modelLiveness";
-import {
-  forgetLeafCommandState,
-  noteLeafCommandState,
-} from "./shellCommandState";
-import { DeferredSizeReports } from "./terminalSizeReports";
 import {
   measureTerminalFont,
   readTerminalGpuTheme,
   rgbToInt,
   type TerminalFontSpec,
 } from "./gpu/terminalVisuals";
-import { getWebGpuTerminalRuntime } from "./gpu/WebGpuTerminalRuntime";
-import { webGpuTerminalRuntimeDiagnostics } from "./gpu/WebGpuTerminalRuntime";
+import {
+  getWebGpuTerminalRuntime,
+  webGpuTerminalRuntimeDiagnostics,
+} from "./gpu/WebGpuTerminalRuntime";
 import { WebGpuTerminalSurface } from "./gpu/WebGpuTerminalSurface";
 import { GhosttyInputController } from "./input/GhosttyInputController";
 import { encodeTerminalSubmission } from "./input/terminalInputEncoding";
+import { isModelLive } from "./modelLiveness";
+import {
+  forgetLeafCommandState,
+  noteLeafCommandState,
+} from "./shellCommandState";
+import { DeferredSizeReports } from "./terminalSizeReports";
 import type {
   WebGlTerminalSurface,
   WebGlTerminalSurfaceOptions,
@@ -221,6 +232,10 @@ export function useGhosttyTerminalSession({
     (state) => state.terminalLetterSpacing,
   );
   const zoomLevel = usePreferencesStore((state) => state.zoomLevel);
+  // The lazy MDI symbol face arrives after the first frame that asks for one of its
+  // glyphs. Its epoch is part of the font key so any atlas that drew a blank is rebuilt
+  // when the face lands, instead of staying blank until an unrelated font change.
+  const symbols = useSyncExternalStore(subscribeSymbolFonts, symbolFontEpoch);
   const font = useMemo<TerminalFontSpec>(
     () => ({
       // Selected font → auto-detected Nerd Font (for icons) → fallback chain.
@@ -229,8 +244,9 @@ export function useGhosttyTerminalSession({
       lineHeight: 1.2,
       letterSpacing,
       weight: fontWeight,
+      symbols,
     }),
-    [fontFamily, fontSize, fontWeight, letterSpacing, zoomLevel],
+    [fontFamily, fontSize, fontWeight, letterSpacing, zoomLevel, symbols],
   );
   const fontRef = useRef(font);
   fontRef.current = font;
@@ -987,7 +1003,8 @@ async function initializeSessionGeneration(
         session.leafId,
         (frameCounts.get(session.leafId) ?? 0) + 1,
       );
-      for (const listener of frameListeners.get(session.leafId) ?? []) listener();
+      for (const listener of frameListeners.get(session.leafId) ?? [])
+        listener();
     },
     onRequestFocus: () => focusGhosttySession(session.leafId),
     onOpenLink: (uri: string) => {
@@ -1458,9 +1475,9 @@ function fontSpecKey(font: TerminalFontSpec): string {
     font.lineHeight,
     font.letterSpacing,
     font.weight,
+    font.symbols ?? 0,
   ].join("|");
 }
-
 
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
