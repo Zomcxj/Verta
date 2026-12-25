@@ -96,6 +96,28 @@ swap in the new date, and drop the `open` from the day before.
   rather than a fixed number of rows per frame, so 60 Hz and 144 Hz displays scroll alike, and a tick whose
   pointer is back inside the pane stops it.
 
+
+**Smaller terminal fixes, a ring buffer for PTY output, and the boot cleanup scoped to its window**
+
+- `src-tauri/src/modules/pty/queue.rs`: the pending output lived in a `Vec` with a `head` index; pushing
+  shifted the backlog once the taken bytes reached the retention threshold, and every take advanced the
+  index without freeing what it used. It is a `VecDeque` now: taken bytes are dropped as they are sent and a
+  take copies a wrapped frame from both slices in order. Credit and retention limits are unchanged.
+- `src-tauri/src/modules/pty/mod.rs`: `pty_close_all` drained every session in the process, which was right
+  while there was one window; the settings and usage windows are open beside the main one, so the command now
+  closes only the terminals the calling webview owns (`close_all(label)`), leaving the others alone.
+- `src/modules/terminal/ghostty/input/GhosttyInputController.ts`, `GhosttyInputController.test.ts`: on a Mac
+  laptop keyboard fn turns Backspace into forward Delete and the arrows into Home, End, PageUp and PageDown.
+  The browser reports the original key as `code` and the produced key as `key`; the key came from the code, so
+  fn+Backspace sent a backspace. On macOS the logical key wins for those five combinations.
+- `src/modules/terminal/lib/utf16.ts` (new), `src/modules/terminal/ghostty/core/accessibleTerminalText.ts`,
+  `src/modules/terminal/block/lib/outputCap.ts` (+ tests): screen reader announcements and attached block
+  output were cut with plain `slice()`, which could land inside a surrogate pair and leave half a character;
+  both now keep whole code points on either side of a cut and within the newest-text limit.
+- `src/lib/fonts.ts`, `src/lib/fonts.test.ts`: quoting a custom terminal font stripped every quote character,
+  so "Foo's Mono" became "Foos Mono" and no font was found. An apostrophe inside the name is kept, only double
+  quotes are removed, and a pair of single quotes around a pasted name is stripped.
+
 </details>
 
 <details>
