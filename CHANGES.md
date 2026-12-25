@@ -58,6 +58,23 @@ swap in the new date, and drop the `open` from the day before.
 - `src/modules/terminal/lib/BoundedPtyWriter.ts` (new), `src/modules/terminal/lib/BoundedPtyWriter.test.ts` (new), `src/modules/terminal/ghostty/useGhosttyTerminalSession.ts`: the writer moved out of the session hook and now cuts anything over 64 KiB (a large paste, a long agent reply) into ordered batches of at most that size; bytes a write still has in flight count toward the 256 KiB pending limit, which used to let the queue take another 256 KiB while the first 256 KiB was still being written.
 - `src/modules/terminal/ghostty/input/GhosttyInputController.ts`, `src/modules/terminal/ghostty/input/GhosttyInputController.test.ts`: in a program that tracks the mouse every wheel event sent a fixed tick, so a trackpad flick or one large wheel notch fired a burst of ticks the program has to scroll for - a tick now fires only when the accumulated motion reaches one, at most one per event, with a reversed gesture starting from zero. Zero and non-finite deltas are ignored, and switching between mouse reporting and scrollback (Shift, or the program turning tracking off) drops the other route's remainder.
 
+
+**The settings window switches pages from a sidebar, and settings can be searched**
+
+- `src/settings/SettingsApp.tsx`: the page tabs moved from a horizontal strip to a vertical sidebar (156 px
+  wide, starting under the drag bar so it lines up with the window controls), matching the layout of the
+  current release this fork follows: 32 px rows, an accent background on the selected one, and keyboard
+  navigation from Radix - arrow keys, Home and End all work in the list.
+- `src/settings/SettingsSearch.tsx` (new), `src/settings/lib/settingsSearch.ts` (new),
+  `src/settings/lib/settingsSearch.test.ts` (new): a field in the header searches the settings. Its catalog is
+  built from the i18n keys rather than a fixed English list, so a setting is found under either language and
+  renaming a label cannot make the search miss; results cover the page while there is a query, Enter jumps
+  to the row and highlights it, `/` or Ctrl+F focuses the field from anywhere in the window, and Escape
+  clears the query.
+- `src/settings/components/SettingRow.tsx`: a row carries the text it was searched for as `data-setting`,
+  which is how the jump finds it.
+- `src/modules/i18n/messages.ts`: the search field texts in Chinese and English.
+
 </details>
 
 <details>
