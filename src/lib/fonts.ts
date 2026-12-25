@@ -58,7 +58,12 @@ export const CJK_CHAIN = [
  */
 export const BUNDLED_MONO_FAMILY = "JetBrains Mono";
 
-export const FALLBACK_CHAIN = `"${BUNDLED_MONO_FAMILY}", SFMono-Regular, Menlo, ${CJK_CHAIN}`;
+/** A bundled terminal symbol face (`@font-face` in `styles/fonts.css`). */
+export const SYMBOLS_FAMILY = "Verta Terminal Symbols";
+/** The supplementary-plane half of the symbol face, fetched on first use. */
+export const EXTENDED_SYMBOLS_FAMILY = "Verta Terminal Symbols MDI";
+
+export const FALLBACK_CHAIN = `"${BUNDLED_MONO_FAMILY}", "Symbols Nerd Font Mono", "Symbols Nerd Font", "${SYMBOLS_FAMILY}", "${EXTENDED_SYMBOLS_FAMILY}", SFMono-Regular, Menlo, ${CJK_CHAIN}`;
 
 /** The resolved stack (with quoting and the fallback chain); the public API stays as it was. */
 let detected: string | null = null;
@@ -85,8 +90,58 @@ export function ensureMonoFontsLoaded(): Promise<void> {
     document.fonts.load('700 14px "JetBrains Mono"'),
     document.fonts.load('italic 400 14px "JetBrains Mono"'),
     document.fonts.load('italic 700 14px "JetBrains Mono"'),
+    // The bundled symbol face, so the first terminal does not bake the missing-glyph
+    // boxes into its atlas before the icons arrive. `FontFaceSet.load` with no text asks
+    // for a space (U+0020), which sits *outside* this face's `unicode-range` (U+E000-F8FF):
+    // the load resolves without fetching anything, the atlas measures the fallback, and
+    // every icon is drawn as a box until the face is forced in by switching fonts. Asking
+    // for real private-use samples inside the range is what actually downloads it.
+    document.fonts.load(
+      `400 14px "${SYMBOLS_FAMILY}"`,
+      "\ue0a0\ue0c0\ue718\uf07b\ue0a0",
+    ),
   ]).then(() => undefined);
   return monoReady;
+}
+
+let symbolEpoch = 0;
+const symbolListeners = new Set<() => void>();
+let extendedSymbols: "idle" | "loading" | "settled" = "idle";
+
+/** Increments each time a lazily loaded symbol face arrives (`useSyncExternalStore` snapshot). */
+export function symbolFontEpoch(): number {
+  return symbolEpoch;
+}
+
+export function subscribeSymbolFonts(listener: () => void): () => void {
+  symbolListeners.add(listener);
+  return () => symbolListeners.delete(listener);
+}
+
+/**
+ * True while the Material Design icon face is not yet usable, and starts loading it on the first
+ * call. The face is a separate ~350 kB file that only a prompt or tool using those icons ever needs,
+ * so it is fetched on demand; consumers draw nothing for such a glyph meanwhile and are told to
+ * rebuild their atlases when it arrives (`symbolFontEpoch`). A face that cannot load settles too, so
+ * the glyph falls back to the system.
+ */
+export function extendedSymbolsPending(): boolean {
+  if (extendedSymbols === "settled") return false;
+  if (extendedSymbols === "loading") return true;
+  if (typeof document === "undefined" || !document.fonts?.load) {
+    extendedSymbols = "settled";
+    return false;
+  }
+  extendedSymbols = "loading";
+  const settle = () => {
+    extendedSymbols = "settled";
+    symbolEpoch += 1;
+    for (const listener of [...symbolListeners]) listener();
+  };
+  document.fonts
+    .load(`400 14px "${EXTENDED_SYMBOLS_FAMILY}"`, "\u{f024b}")
+    .then(settle, settle);
+  return true;
 }
 
 export function resolveFontFamily(userInput: string): string {
@@ -147,7 +202,9 @@ export function familyResolves(family: string): boolean {
   // bytes are here the honest answer is "no evidence", which is the answer for a missing canvas too -
   // and nothing is remembered, so the real measurement still gets to decide.
   if (facePending(name)) {
-    void document.fonts?.load?.(`16px ${quotedFamily(name)}`)?.catch?.(() => undefined);
+    void document.fonts
+      ?.load?.(`16px ${quotedFamily(name)}`)
+      ?.catch?.(() => undefined);
     return true;
   }
   const key = name.toLowerCase();
@@ -171,7 +228,8 @@ function facePending(name: string): boolean {
   if (!fonts) return false;
   const wanted = name.replace(/['"]/g, "").trim().toLowerCase();
   for (const face of [...fonts]) {
-    if (face.family.replace(/['"]/g, "").trim().toLowerCase() !== wanted) continue;
+    if (face.family.replace(/['"]/g, "").trim().toLowerCase() !== wanted)
+      continue;
     if (face.status === "unloaded" || face.status === "loading") return true;
   }
   return false;
@@ -229,7 +287,8 @@ function familyToken(input: string): string | null {
 }
 
 function sameName(a: string, b: string): boolean {
-  const strip = (value: string) => value.replace(/['"]/g, "").trim().toLowerCase();
+  const strip = (value: string) =>
+    value.replace(/['"]/g, "").trim().toLowerCase();
   return strip(a) === strip(b);
 }
 
