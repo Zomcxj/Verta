@@ -78,6 +78,29 @@ impl PtyState {
         }
     }
 
+    /// Closes every terminal `label` owns (its page reloaded or a fresh boot
+    /// asked to clean up). Other webviews keep theirs: the settings and usage
+    /// windows are alive at the same time as the main one.
+    pub fn close_all(&self, label: &str) -> usize {
+        let drained: Vec<(u32, Arc<Session>)> = {
+            let mut sessions = self.sessions.write().unwrap();
+            let ids: Vec<u32> = sessions
+                .iter()
+                .filter(|(_, session)| &*session.owner == label)
+                .map(|(id, _)| *id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| sessions.remove(&id).map(|session| (id, session)))
+                .collect()
+        };
+        let count = drained.len();
+        for (id, session) in drained {
+            self.hub.submit(Command::Unregister { id });
+            reap(id, session, "close_all");
+        }
+        count
+    }
+
     /// The webview is gone: close every terminal it owned.
     pub fn destroy_webview(&self, label: &str) {
         self.hub.submit(Command::RemoveWebview {
@@ -360,16 +383,11 @@ pub fn pty_has_foreground_job(state: tauri::State<PtyState>, id: u32) -> Result<
 // A fresh webview load orphans the previous frontend's sessions in this still
 // running process; reap them on boot before any new tab spawns.
 #[tauri::command]
-pub fn pty_close_all(state: tauri::State<PtyState>) -> Result<usize, String> {
-    let drained: Vec<(u32, Arc<Session>)> = {
-        let mut sessions = state.sessions.write().unwrap();
-        sessions.drain().collect()
-    };
-    let count = drained.len();
-    for (id, session) in drained {
-        state.hub.submit(Command::Unregister { id });
-        reap(id, session, "close_all");
-    }
+pub fn pty_close_all(
+    webview: tauri::Webview,
+    state: tauri::State<PtyState>,
+) -> Result<usize, String> {
+    let count = state.close_all(webview.label());
     if count > 0 {
         log::info!("pty_close_all: reaped {count} orphaned session(s)");
     }
@@ -542,6 +560,24 @@ mod tests {
             if let Some(session) = state.take(id) {
                 reap(id, session, "test cleanup");
             }
+        }
+    }
+
+    #[test]
+    fn closing_all_ptys_spares_other_webviews() {
+        let state = Arc::new(PtyState::default());
+        open(&state, 1, "main");
+        open(&state, 2, "settings");
+
+        assert_eq!(state.close_all("main"), 1);
+        {
+            let sessions = state.sessions.read().unwrap();
+            assert!(!sessions.contains_key(&1));
+            assert!(sessions.contains_key(&2));
+        }
+
+        if let Some(session) = state.take(2) {
+            reap(2, session, "test cleanup");
         }
     }
 
