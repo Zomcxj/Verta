@@ -52,6 +52,12 @@ swap in the new date, and drop the `open` from the day before.
 - `src-tauri/src/modules/pty/scripts/profile.ps1`, `src-tauri/src/modules/pty/scripts/profile.test.ps1` (new): the profile threw on its first line in a shell started with `Set-StrictMode`, `prompt` read `$LASTEXITCODE` and `$?` in a way Windows PowerShell 5.1 and 7 disagree about, and the 256-unit command label could be cut between the halves of an emoji.
 - `.github/workflows/ci.yml`, `docs/testing.md`: the script tests run in CI on the Windows gate (`bashrc.test.bash`, and `profile.test.ps1` under both PowerShell flavours); `init.test.fish` is documented as the one that needs fish installed.
 
+
+**Terminal writes are batched, and the wheel behaves in a TUI that tracks the mouse**
+
+- `src/modules/terminal/lib/BoundedPtyWriter.ts` (new), `src/modules/terminal/lib/BoundedPtyWriter.test.ts` (new), `src/modules/terminal/ghostty/useGhosttyTerminalSession.ts`: the writer moved out of the session hook and now cuts anything over 64 KiB (a large paste, a long agent reply) into ordered batches of at most that size; bytes a write still has in flight count toward the 256 KiB pending limit, which used to let the queue take another 256 KiB while the first 256 KiB was still being written.
+- `src/modules/terminal/ghostty/input/GhosttyInputController.ts`, `src/modules/terminal/ghostty/input/GhosttyInputController.test.ts`: in a program that tracks the mouse every wheel event sent a fixed tick, so a trackpad flick or one large wheel notch fired a burst of ticks the program has to scroll for - a tick now fires only when the accumulated motion reaches one, at most one per event, with a reversed gesture starting from zero. Zero and non-finite deltas are ignored, and switching between mouse reporting and scrollback (Shift, or the program turning tracking off) drops the other route's remainder.
+
 </details>
 
 <details>
