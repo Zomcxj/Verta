@@ -12,6 +12,13 @@ Details are collapsed by date: the date itself is the summary of the collapsed b
 <details open>
 <summary><strong>2026-12-26</strong></summary>
 
+**The chat pane stops re-rendering for a clock it does not use, and a collapsed block's line is cut between characters**
+
+- `src/modules/chat/lib/panelStore.ts` (+ test): `setPanel` compares the read against the panel already on screen and keeps the entry when they say the same thing; the pane re-reads the panel every four seconds while it is visible and every read is a new object, so an entry replaced on each poll re-rendered the whole transcript on every poll while the session's background work had not changed. A recorded error still clears on the next good read.
+- `src/modules/chat/TurnClock.tsx` (new), `src/modules/chat/ChatPane.tsx` (+ test): the running turn's elapsed line keeps its own one-second clock, so the pane no longer re-renders the transcript once a second for the duration of a turn; the phrase cycle and the turn's own start offset are unchanged.
+- `src/modules/chat/lib/blocks.ts` (+ test): the one line a collapsed block shows cuts by code points the way `clampForDisplay` does, so a summary ending on an emoji no longer leaves half of a surrogate pair in the document.
+- `src/modules/chat/PermissionCards.test.tsx` (new), `src/modules/chat/lib/optimistic.test.ts` (new): cover the permission card's two- and three-answer protocols, its reject-only case when a request carries no verified scope, and the optimistic block's identity when two messages are sent in the same millisecond.
+
 **Terminal private-use glyphs are placed by their own outline, and the bundled symbol faces load before the first frame**
 
 - `src/modules/terminal/ghostty/gpu/GlyphPlacement.ts` (new), `src/modules/terminal/ghostty/gpu/GlyphRasterizer.ts`: private-use glyphs (Powerline separators, version-control and Material Design icons) are measured and placed by their own outlined box rather than the cell advance, so a two-cell Powerline triangle joins its neighbour without a seam and a one-cell icon sits centred instead of clipped to the cell; ordinary text keeps its identity placement.
