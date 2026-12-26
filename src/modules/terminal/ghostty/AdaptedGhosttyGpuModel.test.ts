@@ -4,9 +4,10 @@ import {
   GPU_CELL_BYTES,
   VertaGhostty,
 } from "@verta/ghostty-core/adapted";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { AdaptedGhosttyTerminalModel } from "./AdaptedGhosttyTerminalModel";
 import type { GhosttyGpuFrame } from "./GhosttyTerminalModel";
+import { GhosttySearchEngine } from "./search/GhosttySearchEngine";
 
 const encoder = new TextEncoder();
 
@@ -495,7 +496,49 @@ describe.each(["ghostty-vt", "ghostty-vt-scalar"])(
       }
     });
 
-    it("reuses empty glyph batches and survives WASM memory growth between update and frame", () => {
+    it("includes output coalesced with a search jump before the next draw", () => {
+      const { model, write, frame } = create(20, 4);
+      const search = new GhosttySearchEngine(model, vi.fn(), () => vi.fn());
+      const damage = vi.fn(() => search.invalidate());
+      try {
+        write("ready\r\n");
+        frame();
+        model.subscribeDamage(damage);
+        search.findNext("ready");
+        expect(search.matchAt(0, 0)).toBe(2);
+        write("ready\r\n");
+        expect(damage).toHaveBeenCalledOnce();
+        search.refreshOverlay();
+        expect(search.matchAt(1, 0)).toBe(1);
+        const step = vi.spyOn(model, "stepSearch");
+        frame();
+        search.refreshOverlay();
+        expect(step).not.toHaveBeenCalled();
+      } finally {
+        search.dispose();
+        model.dispose();
+      }
+    });
+
+    it("moves search highlights with a scroll coalesced into the same draw", () => {
+      const { model, write, frame } = create(20, 4);
+      const search = new GhosttySearchEngine(model, vi.fn(), () => vi.fn());
+      try {
+        write(`ready\r\n${"other\r\n".repeat(12)}`);
+        frame();
+        model.subscribeDamage(() => search.invalidate());
+        search.findNext("ready");
+        expect(search.matchAt(0, 0)).toBe(2);
+        expect(model.scrollToBottom()).toBe(true);
+        search.refreshOverlay();
+        expect(search.viewportMaskBytes()).toBeNull();
+      } finally {
+        search.dispose();
+        model.dispose();
+      }
+    });
+
+    it("survives WASM memory growth between update and frame (model)", () => {
       const { model, write, reader, frame: consume } = create(40, 6);
       try {
         write("persistent");

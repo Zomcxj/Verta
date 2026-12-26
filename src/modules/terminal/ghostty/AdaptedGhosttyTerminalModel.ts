@@ -1,7 +1,3 @@
-import {
-  detectTerminalLinks,
-  type TerminalTextLink,
-} from "@/modules/terminal/ghostty/core/terminalLinks";
 import type {
   PackedTerminalViewport,
   TerminalCursor,
@@ -10,6 +6,10 @@ import type {
   TerminalModes,
   TerminalRowRange,
 } from "@/modules/terminal/backend/contracts";
+import {
+  detectTerminalLinks,
+  type TerminalTextLink,
+} from "@/modules/terminal/ghostty/core/terminalLinks";
 import type {
   VertaGhostty,
   VertaGhosttyGpuRenderState,
@@ -24,12 +24,12 @@ import type {
 } from "@verta/ghostty-core/protocol";
 import { CellFlags } from "@verta/ghostty-core/protocol";
 import { PromptPresentationGate } from "./core/PromptPresentationGate";
-import { ResizePromptHold } from "./core/ResizePromptHold";
 import {
   CELL_STRIDE,
   type Rgb,
   type TerminalCellReader,
 } from "./core/packedCells";
+import { ResizePromptHold } from "./core/ResizePromptHold";
 import { SynchronizedOutputPresentationGate } from "./core/SynchronizedOutputPresentationGate";
 import {
   MIN_SCROLLBACK_BYTES,
@@ -121,6 +121,7 @@ export class AdaptedGhosttyTerminalModel implements GhosttyTerminalModelApi {
   private packedRenderVersion = -1;
   private renderVersion = 0;
   private contentRevision = 0;
+  private searchRevision = -1;
   private writeCount = 0;
   private renderStateUpdateCount = 0;
   private presentationResourcesReleased = false;
@@ -347,21 +348,36 @@ export class AdaptedGhosttyTerminalModel implements GhosttyTerminalModelApi {
 
   setSearchQuery(query: string): GhosttySearchStatus {
     this.assertLive();
-    return this.terminal.setSearchQuery(query);
+    const status = this.terminal.setSearchQuery(query);
+    this.searchRevision = status.complete ? this.contentRevision : -1;
+    return status;
   }
 
   clearSearch(): void {
     this.assertLive();
+    this.searchRevision = -1;
     this.terminal.clearSearch();
   }
 
   stepSearch(budget?: number): GhosttySearchStatus {
     this.assertLive();
-    return this.terminal.stepSearch(budget);
+    const status = this.terminal.stepSearch(budget);
+    this.searchRevision = status.complete ? this.contentRevision : -1;
+    return status;
+  }
+
+  searchNeedsRefresh(): boolean {
+    return this.searchRevision !== this.contentRevision;
   }
 
   selectSearchMatch(direction: "next" | "previous"): GhosttySearchStatus {
     this.assertLive();
+    // A write or resize can leave the previous screen's matches visible
+    // until the next search step. Do not follow stale buffer positions.
+    if (this.searchNeedsRefresh()) {
+      const current = this.stepSearch(1);
+      if (!current.complete || !current.totalMatches) return current;
+    }
     const status = this.terminal.selectSearchMatch(direction);
     this.invalidateRenderState();
     this.pendingDamage = FULL_DAMAGE;
@@ -603,6 +619,7 @@ export class AdaptedGhosttyTerminalModel implements GhosttyTerminalModelApi {
     if (next === current.offset) return false;
 
     this.terminal.scrollViewportTo(current.history - next);
+    this.searchRevision = -1;
     this.scrollPositionValue = { offset: next, history: current.history };
     this.scrollPositionCurrent = true;
     this.invalidateRenderState();

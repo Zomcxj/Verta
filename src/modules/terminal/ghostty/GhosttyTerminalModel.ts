@@ -4,13 +4,13 @@ import type {
   TerminalModel,
   TerminalRowRange,
 } from "@/modules/terminal/backend/contracts";
+import type { TerminalCellReader } from "@/modules/terminal/ghostty/core/packedCells";
 import type { VertaGhosttyGpuGlyph } from "@verta/ghostty-core/adapted";
 import type {
   GhosttyTerminalConfig,
   GhosttyTerminalEvent,
   KeyEvent,
 } from "@verta/ghostty-core/protocol";
-import type { TerminalCellReader } from "@/modules/terminal/ghostty/core/packedCells";
 
 export type GhosttyTerminalModelOptions = {
   readonly backend: Extract<TerminalBackendKind, `ghostty-${string}`>;
@@ -149,6 +149,7 @@ export interface GhosttyTerminalModelApi extends TerminalModel {
   setSearchQuery(query: string): GhosttySearchStatus;
   clearSearch(): void;
   stepSearch(budget?: number): GhosttySearchStatus;
+  searchNeedsRefresh?(): boolean;
   selectSearchMatch(direction: "next" | "previous"): GhosttySearchStatus;
   searchViewportMatches(): readonly GhosttySearchViewportSpan[];
   setCursorOptions(
