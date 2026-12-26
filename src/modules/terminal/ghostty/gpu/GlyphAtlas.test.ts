@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { loadLazyBuiltin } from "./builtin/lazyGlyphs";
 import {
   ATLAS_FULL,
   GLYPH_ENTRY_FLAG_COLOR,
@@ -9,6 +10,9 @@ import {
   GlyphAtlas,
 } from "./GlyphAtlas";
 import { deriveFontMetrics } from "./terminalVisuals";
+
+// Sextants, octants and legacy computing shapes draw from code that loads on first use.
+beforeAll(() => loadLazyBuiltin());
 
 const METRICS = deriveFontMetrics(
   {
@@ -248,6 +252,37 @@ describe("GlyphAtlas", () => {
     expect(layout).toEqual({ bytesPerRow: width, rowsPerImage: height });
     expect(size).toEqual([width, height, 1]);
     atlas.dispose();
+  });
+
+  it("keeps font fallback styles separate after lazy glyph loading fails", async () => {
+    vi.resetModules();
+    vi.doMock("./builtin/legacyComputing", () => {
+      throw new Error("chunk missing");
+    });
+    try {
+      const { GlyphAtlas: FreshAtlas } = await import("./GlyphAtlas");
+      const { loadLazyBuiltin: load } = await import("./builtin/lazyGlyphs");
+      const h = createHarness();
+      const atlas = new FreshAtlas(h.device, METRICS);
+      atlas.resolve("\u{1fb00}", 0);
+      expect(h.context.fillText).not.toHaveBeenCalled();
+      await load();
+      // The symbol epoch invalidates atlases that cached a pending blank.
+      atlas.flush();
+      const entries = [0, 1, 2, 3].map((style) =>
+        atlas.resolve("\u{1fb00}", style),
+      );
+      expect(new Set(entries).size).toBe(4);
+      expect(h.context.fillText).toHaveBeenCalledTimes(4);
+      for (let style = 0; style < 4; style++) {
+        expect(atlas.resolve("\u{1fb00}", style)).toBe(entries[style]);
+      }
+      expect(h.context.fillText).toHaveBeenCalledTimes(4);
+      atlas.dispose();
+    } finally {
+      vi.doUnmock("./builtin/legacyComputing");
+      vi.resetModules();
+    }
   });
 
   it("shares one cell-sized exact entry between styles for procedural glyphs", () => {

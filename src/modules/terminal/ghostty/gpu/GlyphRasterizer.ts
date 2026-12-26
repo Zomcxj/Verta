@@ -1,17 +1,18 @@
+import { extendedSymbolsPending } from "@/lib/fonts";
 import {
   BuiltinGlyphRenderer,
+  builtinGlyphPending,
   builtinGlyphSpec,
   isBuiltinGlyph,
 } from "./BuiltinGlyphs";
-import { hasIntrinsicColor } from "./glyphColor";
 import {
   drawGlyph,
   isExtendedSymbol,
   layoutGlyph,
   placeGlyph,
 } from "./GlyphPlacement";
+import { hasIntrinsicColor } from "./glyphColor";
 import { fontCss, type TerminalFontMetrics } from "./terminalVisuals";
-import { extendedSymbolsPending } from "@/lib/fonts";
 
 const RASTER_SIZE = 256;
 const GLYPH_PADDING = 2;
@@ -174,6 +175,8 @@ export class GlyphRasterizer {
     const codepoint = text.codePointAt(0) ?? 0;
     if (!isBuiltinGlyph(codepoint)) return null;
     if (text.length !== (codepoint > 0xffff ? 2 : 1)) return null;
+    // Blank until the drawing code has loaded; the atlas is rebuilt when it does.
+    if (builtinGlyphPending(codepoint)) return EMPTY_GLYPH;
     this.builtin ??= new BuiltinGlyphRenderer(builtinGlyphSpec(this.metrics));
     const pixels = this.builtin.render(codepoint);
     if (!pixels) return null;
