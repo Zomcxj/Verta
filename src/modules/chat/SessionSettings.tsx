@@ -714,8 +714,11 @@ function OpencodeSettingsControls({
   const [agent, setAgent] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `visible` is the reload trigger; the body does not read it, but the pane being shown again is when a service that was down can be asked once more
   useEffect(() => {
+    // A hidden pane asks nothing: every chat tab stays mounted behind the active one, and this
+    // loader retries a cold service every 1.5 s for up to half a minute, all of it for pickers
+    // nobody can see. Becoming visible reloads.
+    if (!visible) return;
     let cancelled = false;
     let attempts = 0;
     let timer: number | null = null;
