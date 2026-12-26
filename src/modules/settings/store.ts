@@ -1,22 +1,22 @@
 import type { LanguagePref } from "@/modules/i18n/language";
-import {
-  DEFAULT_RADIUS,
-  radiusOf,
-  type RadiusStop,
-} from "@/modules/theme/radius";
 import type { KeyBinding, ShortcutId } from "@/modules/shortcuts/shortcuts";
-import {
-  isShapeId,
-  SHAPE_AUTO,
-  type ShapePref,
-  shapeOf,
-} from "@/modules/theme/shape";
 import {
   type AgentStateDot,
   DEFAULT_STATE_COLOURS,
   STATE_COLOUR_TOKENS,
   type StateColourToken,
 } from "@/modules/terminal/agentStateColours";
+import {
+  DEFAULT_RADIUS,
+  type RadiusStop,
+  radiusOf,
+} from "@/modules/theme/radius";
+import {
+  isShapeId,
+  SHAPE_AUTO,
+  type ShapePref,
+  shapeOf,
+} from "@/modules/theme/shape";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { LazyStore } from "@tauri-apps/plugin-store";
 
@@ -261,7 +261,7 @@ export type Preferences = {
    * activation rather than sitting there as a bare shell.
    */
   restoreTabsOnLaunch: boolean;
-  terminalRenderer: "auto" | "webgl";
+  terminalRenderer: TerminalRendererSetting;
   terminalScreenReader: boolean;
   terminalCursorBlink: boolean;
   terminalCursorStyle: TerminalCursorStyle;
@@ -348,7 +348,12 @@ const KEY_ACRYLIC_EDGE = "acrylicEdge";
 const KEY_ACRYLIC_SHEEN = "acrylicSheen";
 
 /** A stored glass number, held to the range its slider offers. */
-function clampGlass(value: unknown, min: number, max: number, fallback: number) {
+function clampGlass(
+  value: unknown,
+  min: number,
+  max: number,
+  fallback: number,
+) {
   return typeof value === "number" && Number.isFinite(value)
     ? Math.min(max, Math.max(min, value))
     : fallback;
@@ -550,8 +555,7 @@ export async function loadPreferences(): Promise<Preferences> {
     // `boundless` used to be one of the shapes, so a settings file from before it became its own
     // axis says so through the shape id: read as the switch being on rather than as a lost sheet.
     boundless:
-      get<boolean>(KEY_BOUNDLESS) ??
-      get<string>(KEY_SHAPE_ID) === "boundless",
+      get<boolean>(KEY_BOUNDLESS) ?? get<string>(KEY_SHAPE_ID) === "boundless",
     // A stop this build does not know (an older or newer settings file) answers the default rather
     // than leaving the app without corners.
     cornerRadius: radiusOf(get<string>(KEY_CORNER_RADIUS)),
@@ -610,15 +614,18 @@ export async function loadPreferences(): Promise<Preferences> {
     taskbarAttentionFlash:
       get<boolean>(KEY_TASKBAR_ATTENTION_FLASH) ??
       DEFAULT_PREFERENCES.taskbarAttentionFlash,
-    updateCheckHours: coerceUpdateCheckHours(get<number>(KEY_UPDATE_CHECK_HOURS)),
+    updateCheckHours: coerceUpdateCheckHours(
+      get<number>(KEY_UPDATE_CHECK_HOURS),
+    ),
     desktopNotifications:
       get<boolean>(KEY_DESKTOP_NOTIFICATIONS) ??
       DEFAULT_PREFERENCES.desktopNotifications,
     restoreTabsOnLaunch:
       get<boolean>(KEY_RESTORE_TABS_ON_LAUNCH) ??
       DEFAULT_PREFERENCES.restoreTabsOnLaunch,
-    terminalRenderer:
-      get<string>(KEY_TERMINAL_RENDERER) === "webgl" ? "webgl" : "auto",
+    terminalRenderer: coerceTerminalRenderer(
+      get<string>(KEY_TERMINAL_RENDERER),
+    ),
     sessionListDensity: coerceSessionListDensity(
       get<string>(KEY_SESSION_LIST_DENSITY),
     ),
@@ -776,7 +783,6 @@ export async function setEditorFontSize(value: number): Promise<void> {
   await writePref(KEY_EDITOR_FONT_SIZE, clampEditorFontSize(value));
 }
 
-
 export async function setWindowVibrancy(value: boolean): Promise<void> {
   await writePref(KEY_WINDOW_VIBRANCY, value);
 }
@@ -786,7 +792,10 @@ export async function setBoundless(value: boolean): Promise<void> {
 }
 
 export async function setShapeId(value: ShapePref): Promise<void> {
-  await writePref(KEY_SHAPE_ID, value === SHAPE_AUTO ? SHAPE_AUTO : shapeOf(value));
+  await writePref(
+    KEY_SHAPE_ID,
+    value === SHAPE_AUTO ? SHAPE_AUTO : shapeOf(value),
+  );
 }
 
 export async function setCornerRadius(value: RadiusStop): Promise<void> {
@@ -811,16 +820,29 @@ export async function setMaterialParam(
   const [key, min, max, fallback] =
     shape === "acrylic"
       ? param === "paneOpacity"
-        ? [KEY_ACRYLIC_PANE_OPACITY, 0.02, 0.9, DEFAULT_PREFERENCES.acrylicPaneOpacity]
+        ? [
+            KEY_ACRYLIC_PANE_OPACITY,
+            0.02,
+            0.9,
+            DEFAULT_PREFERENCES.acrylicPaneOpacity,
+          ]
         : param === "edge"
           ? [KEY_ACRYLIC_EDGE, 0, 0.8, DEFAULT_PREFERENCES.acrylicEdge]
           : [KEY_ACRYLIC_SHEEN, 0, 0.5, DEFAULT_PREFERENCES.acrylicSheen]
       : param === "paneOpacity"
-        ? [KEY_GLASS_PANE_OPACITY, 0.02, 0.9, DEFAULT_PREFERENCES.glassPaneOpacity]
+        ? [
+            KEY_GLASS_PANE_OPACITY,
+            0.02,
+            0.9,
+            DEFAULT_PREFERENCES.glassPaneOpacity,
+          ]
         : param === "edge"
           ? [KEY_GLASS_EDGE, 0, 0.8, DEFAULT_PREFERENCES.glassEdge]
           : [KEY_GLASS_SHEEN, 0, 0.5, DEFAULT_PREFERENCES.glassSheen];
-  await writePref(key as string, clampGlass(value, min as number, max as number, fallback as number));
+  await writePref(
+    key as string,
+    clampGlass(value, min as number, max as number, fallback as number),
+  );
 }
 
 export async function setVimMode(value: boolean): Promise<void> {
@@ -885,9 +907,9 @@ export async function setWslShutdownOnDisable(value: boolean): Promise<void> {
 }
 
 export async function setTerminalRenderer(
-  value: "auto" | "webgl",
+  value: TerminalRendererSetting,
 ): Promise<void> {
-  await writePref(KEY_TERMINAL_RENDERER, value === "webgl" ? "webgl" : "auto");
+  await writePref(KEY_TERMINAL_RENDERER, coerceTerminalRenderer(value));
 }
 
 export async function setTerminalScreenReader(value: boolean): Promise<void> {
@@ -925,7 +947,9 @@ export async function setTerminalCursorStyle(value: unknown): Promise<void> {
  * fall back to rather than a blank row.
  */
 export function coerceSessionListDensity(value: unknown): SessionListDensity {
-  return value === "compact" ? "compact" : DEFAULT_PREFERENCES.sessionListDensity;
+  return value === "compact"
+    ? "compact"
+    : DEFAULT_PREFERENCES.sessionListDensity;
 }
 
 export async function setSessionListDensity(value: unknown): Promise<void> {
@@ -995,6 +1019,15 @@ export async function setTerminalFontFamily(value: string): Promise<void> {
 }
 
 const TERMINAL_FONT_WEIGHT_VALUES = new Set(["normal", "500", "600", "bold"]);
+
+/** Renderer for new terminals: WebGPU with WebGL fallback, WebGPU, or WebGL. */
+export type TerminalRendererSetting = "auto" | "webgpu" | "webgl";
+
+export function coerceTerminalRenderer(
+  value: unknown,
+): TerminalRendererSetting {
+  return value === "webgl" || value === "webgpu" ? value : "auto";
+}
 
 export function coerceFontWeight(value: string): string {
   const v = value.trim();

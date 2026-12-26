@@ -706,8 +706,10 @@ const zh = {
   "notifications.updates.upgrade": "升级 {name}",
   "notifications.updates.upgradeAll": "全部升级（{count} 个）",
   "notifications.updates.updateAll": "一键更新（{count}）",
-  "notifications.updates.upgradingOne": "正在更新 {name}…（网络慢时会等一会儿）",
-  "notifications.updates.upgradingMany": "正在更新 {count} 个组件…（网络慢时会等一会儿）",
+  "notifications.updates.upgradingOne":
+    "正在更新 {name}…（网络慢时会等一会儿）",
+  "notifications.updates.upgradingMany":
+    "正在更新 {count} 个组件…（网络慢时会等一会儿）",
   "notifications.updates.upgrading": "正在升级；从 GitHub 克隆仓库时要等一会儿",
   "notifications.updates.batchFailed": "{names} 升级失败：{detail}",
   "notifications.updates.rateLimited": "被限流（{code}）",
@@ -857,7 +859,8 @@ const zh = {
   "launcher.deleting": "删除中",
   "launcher.deleteConfirm": "删除会话",
   "launcher.deleteWarnChildren": "删除父会话会连带删除它的子会话。",
-  "launcher.resumeUnavailable": "无法在终端里恢复这个会话：{tool} 没有可从命令行调用的续接入口，请在它自己的客户端里打开。",
+  "launcher.resumeUnavailable":
+    "无法在终端里恢复这个会话：{tool} 没有可从命令行调用的续接入口，请在它自己的客户端里打开。",
   "launcher.deleteWarnArtifacts": "删除会话时会连同它的产物目录一起删除。",
   "launcher.deleteWarnActive": "其中包含当前已在终端打开的会话。",
   "launcher.deleteSubagents": "其中 {count} 条是子代理或分叉会话。",
@@ -873,7 +876,8 @@ const zh = {
   "launcher.copied": "已复制",
   "launcher.info": "会话信息",
   "launcher.infoDescription": "这一条会话本身，以及它派出的子代理。",
-  "launcher.infoDescriptionSubagent": "这一条是一个子代理：它由下面这个会话派出。",
+  "launcher.infoDescriptionSubagent":
+    "这一条是一个子代理：它由下面这个会话派出。",
   "launcher.infoTool": "来自",
   "launcher.infoId": "id",
   "launcher.infoDir": "目录",
@@ -885,7 +889,8 @@ const zh = {
   "launcher.worktree": "在 worktree 中打开",
   "launcher.worktreeNotRepository": "这个目录不是 git 仓库，建不了 worktree。",
   "launcher.worktreeFailed": "建 worktree 失败：{error}",
-  "launcher.worktreeCreatedNoTerminal": "worktree 已建在 {path}，但终端没能打开。你可以手动删除它。",
+  "launcher.worktreeCreatedNoTerminal":
+    "worktree 已建在 {path}，但终端没能打开。你可以手动删除它。",
   "launcher.worktreeAlreadyOpen": "该会话已在终端打开，先关掉它再开 worktree",
   "header.usage": "用量统计",
   "usage.title": "用量",
@@ -943,7 +948,8 @@ const zh = {
   "usage.statusLine": "{days} 天有记录 · {events} 条消息",
   "usage.updatedAt": "更新于 {time}",
   "usage.noData": "没有找到本机用量数据。",
-  "usage.noDataHint": "统计的是各 agent 自己写在磁盘上的会话记录（Claude Code、pi、opencode）。先用其中任意一个跑一轮对话，数字就会出现在这里。",
+  "usage.noDataHint":
+    "统计的是各 agent 自己写在磁盘上的会话记录（Claude Code、pi、opencode）。先用其中任意一个跑一轮对话，数字就会出现在这里。",
   "usage.unnamedModel": "未标注模型",
   "usage.unnamedProvider": "来源未知",
   "usage.loading": "读取中…",
@@ -982,7 +988,8 @@ const zh = {
   "settings.search.placeholder": "搜索设置",
   "settings.search.results": "找到的设置",
   "settings.search.page": "页面",
-  "settings.search.empty": "没有找到“{query}”，换个词试试，比如字体、主题或快捷键。",
+  "settings.search.empty":
+    "没有找到“{query}”，换个词试试，比如字体、主题或快捷键。",
   "settings.general.title": "通用",
   "settings.general.description": "外观模式、终端与启动行为。",
   "settings.mode.system": "跟随系统",
@@ -1043,8 +1050,9 @@ const zh = {
   "settings.terminal": "终端",
   "settings.terminalRenderer.title": "终端渲染器",
   "settings.terminalRenderer.description":
-    "「自动」优先使用 WebGPU，不可用时回退 WebGL；出现图形兼容性问题时可固定为 WebGL。仅对新开终端生效。",
+    "「自动」与「WebGPU」优先使用 WebGPU，不可用时回退 WebGL；WebGL 是兼容模式，占用更多 CPU，且每个窗口最多 12 个可见面板。仅对新开终端生效。",
   "settings.terminalRenderer.auto": "自动",
+  "settings.terminalRenderer.webgpu": "WebGPU",
   "settings.screenReader.title": "屏幕阅读器支持",
   "settings.screenReader.description":
     "将终端输出作为可访问文本暴露；输出区域获得焦点后，可用 Page Up / Page Down 浏览历史。",
@@ -1150,7 +1158,8 @@ const zh = {
   "settings.shape.radius": "圆角",
   "settings.shape.radiusHint": "所有圆角的总开关：面板、卡片、输入框一起变。",
   "settings.boundless.title": "无界",
-  "settings.boundless.description": "三个区域合成一整块：无缝隙、无内边距，圆角只留在窗口外沿。",
+  "settings.boundless.description":
+    "三个区域合成一整块：无缝隙、无内边距，圆角只留在窗口外沿。",
   "settings.shape.minimal": "极简",
   "settings.shape.cloud": "云朵",
   "settings.shape.emboss": "浮雕",
@@ -1159,10 +1168,12 @@ const zh = {
   "settings.shape.acrylic": "亚克力",
   "settings.shape.glass": "玻璃",
   "settings.shape.glassParams": "玻璃参数",
-  "settings.shape.glassParamsHint": "仅作用于「亚克力」与「玻璃」两项；切换外观后数值保留。",
+  "settings.shape.glassParamsHint":
+    "仅作用于「亚克力」与「玻璃」两项；切换外观后数值保留。",
   "settings.shape.glassReset": "恢复默认",
   "settings.shape.glassPaneOpacity": "窗格不透明度",
-  "settings.shape.glassPaneOpacityHint": "窗格保留自身底色的比例，其余部分由窗口材质填充。",
+  "settings.shape.glassPaneOpacityHint":
+    "窗格保留自身底色的比例，其余部分由窗口材质填充。",
   "settings.shape.glassEdge": "边缘光",
   "settings.shape.glassEdgeHint": "窗格上沿亮线与内描边的强度。",
   "settings.shape.glassSheen": "高光",
@@ -1546,7 +1557,8 @@ const zh = {
   "editor.docx.failed": "读不出这个 .docx",
   "editor.docx.empty": "这个文档没有可显示的内容",
   "editor.docx.truncated": "文档过长，只显示开头部分。",
-  "editor.docx.readOnly": "这份文档只能看，不能改（读取不完整，写回会丢掉后面的内容）。",
+  "editor.docx.readOnly":
+    "这份文档只能看，不能改（读取不完整，写回会丢掉后面的内容）。",
   "editor.docx.saving": "正在保存…",
   "editor.docx.saved": "已保存",
   "editor.docx.saveFailed": "保存失败：{error}",
@@ -1559,7 +1571,8 @@ const zh = {
   "editor.docx.endnote": "尾注：{text}",
   "editor.docx.comment": "批注：{text}",
   "editor.docx.commentBy": "批注（{author}）：{text}",
-  "editor.docx.undrawnPictures": "有 {count} 张图未能显示（格式不支持，或超出大小上限）。",
+  "editor.docx.undrawnPictures":
+    "有 {count} 张图未能显示（格式不支持，或超出大小上限）。",
   "editor.csv.summary": "{rows} 行 · {columns} 列",
   "editor.csv.delimiter": "分隔符 {delimiter}",
   "editor.csv.truncated": "文件过长，只显示开头部分。",
@@ -1578,11 +1591,13 @@ const zh = {
   "editor.pptx.unreadable": "读不出这个 .pptx",
   "editor.pptx.empty": "这个演示文稿里没有幻灯片",
   "editor.pptx.truncated": "内容超出预览上限，只显示开头部分。",
-  "editor.pptx.undrawnPictures": "有 {count} 张图未能显示（格式不支持，或超出大小上限）。",
+  "editor.pptx.undrawnPictures":
+    "有 {count} 张图未能显示（格式不支持，或超出大小上限）。",
   "editor.pptx.zoomIn": "放大",
   "editor.pptx.zoomOut": "缩小",
   "editor.pptx.fitWidth": "适应宽度",
-  "editor.docUnsupported": "旧版 .doc 需要 Word 打开；另存为 .docx 后可在此查看。",
+  "editor.docUnsupported":
+    "旧版 .doc 需要 Word 打开；另存为 .docx 后可在此查看。",
   "editor.image.previous": "上一张",
   "editor.image.next": "下一张",
   "editor.image.position": "第 {index} / 共 {count} 张",
@@ -2362,9 +2377,12 @@ const en: Record<MessageKey, string> = {
   "notifications.updates.upgrade": "Update {name}",
   "notifications.updates.upgradeAll": "Update all ({count})",
   "notifications.updates.updateAll": "Update all ({count})",
-  "notifications.updates.upgradingOne": "Updating {name}… (this waits on the network)",
-  "notifications.updates.upgradingMany": "Updating {count} components… (this waits on the network)",
-  "notifications.updates.upgrading": "Updating; cloning from GitHub takes a moment",
+  "notifications.updates.upgradingOne":
+    "Updating {name}… (this waits on the network)",
+  "notifications.updates.upgradingMany":
+    "Updating {count} components… (this waits on the network)",
+  "notifications.updates.upgrading":
+    "Updating; cloning from GitHub takes a moment",
   "notifications.updates.batchFailed": "{names} could not be updated: {detail}",
   "notifications.updates.rateLimited": "rate limited ({code})",
   "notifications.updates.httpFailed": "query failed ({code})",
@@ -2398,7 +2416,8 @@ const en: Record<MessageKey, string> = {
   "screenshot.insertPath": "Insert path",
   "screenshot.windowTitle": "Screenshot",
   "screenshot.failed": "Screenshot failed: {error}",
-  "screenshot.hotkeyFailed": "The global screenshot shortcut could not be registered: {error}",
+  "screenshot.hotkeyFailed":
+    "The global screenshot shortcut could not be registered: {error}",
   "header.commandPalette": "Command palette",
   "header.clearSearch": "Clear search",
 
@@ -2536,7 +2555,8 @@ const en: Record<MessageKey, string> = {
   "launcher.copied": "Copied",
   "launcher.info": "Session info",
   "launcher.infoDescription": "This session, and the subagents it started.",
-  "launcher.infoDescriptionSubagent": "This row is a subagent: the session below started it.",
+  "launcher.infoDescriptionSubagent":
+    "This row is a subagent: the session below started it.",
   "launcher.infoTool": "From",
   "launcher.infoId": "id",
   "launcher.infoDir": "Directory",
@@ -2546,10 +2566,13 @@ const en: Record<MessageKey, string> = {
   "launcher.infoChildren": "Started {count} subagents",
   "launcher.infoNoChildren": "No subagents",
   "launcher.worktree": "Open in worktree",
-  "launcher.worktreeNotRepository": "This folder is not a git repository, so it has no worktrees to make.",
+  "launcher.worktreeNotRepository":
+    "This folder is not a git repository, so it has no worktrees to make.",
   "launcher.worktreeFailed": "Could not create the worktree: {error}",
-  "launcher.worktreeCreatedNoTerminal": "The worktree was created at {path}, but the terminal did not open. You can delete it manually.",
-  "launcher.worktreeAlreadyOpen": "That session is already open in a terminal; close it before opening a worktree",
+  "launcher.worktreeCreatedNoTerminal":
+    "The worktree was created at {path}, but the terminal did not open. You can delete it manually.",
+  "launcher.worktreeAlreadyOpen":
+    "That session is already open in a terminal; close it before opening a worktree",
   "header.usage": "Usage",
   "usage.title": "Usage",
   "usage.windowTitle": "Usage",
@@ -2606,7 +2629,8 @@ const en: Record<MessageKey, string> = {
   "usage.statusLine": "{days} days · {events} messages",
   "usage.updatedAt": "updated {time}",
   "usage.noData": "No usage data found on this machine.",
-  "usage.noDataHint": "The numbers come from the session records each agent writes to disk (Claude Code, pi, opencode). Run one conversation with any of them and the figures appear here.",
+  "usage.noDataHint":
+    "The numbers come from the session records each agent writes to disk (Claude Code, pi, opencode). Run one conversation with any of them and the figures appear here.",
   "usage.unnamedModel": "Unnamed model",
   "usage.unnamedProvider": "unknown provider",
   "usage.loading": "Reading",
@@ -2646,7 +2670,8 @@ const en: Record<MessageKey, string> = {
   "settings.search.placeholder": "Search settings",
   "settings.search.results": "Found settings",
   "settings.search.page": "Page",
-  "settings.search.empty": "Nothing found for \"{query}\". Try another word, such as font, theme or shortcut.",
+  "settings.search.empty":
+    'Nothing found for "{query}". Try another word, such as font, theme or shortcut.',
   "settings.general.title": "General",
   "settings.general.description": "Mode, terminal, and startup.",
   "settings.mode.system": "System",
@@ -2708,8 +2733,9 @@ const en: Record<MessageKey, string> = {
   "settings.terminal": "Terminal",
   "settings.terminalRenderer.title": "Terminal renderer",
   "settings.terminalRenderer.description":
-    "Automatic uses WebGPU with WebGL fallback. Choose WebGL for graphics compatibility. Applies to new terminals.",
+    "Automatic and WebGPU draw with WebGPU and fall back to WebGL where the webview has none. WebGL is a compatibility mode: it uses more CPU and holds at most 12 visible panes per window. Applies to new terminals.",
   "settings.terminalRenderer.auto": "Automatic",
+  "settings.terminalRenderer.webgpu": "WebGPU",
   "settings.screenReader.title": "Screen reader support",
   "settings.screenReader.description":
     "Expose terminal output as accessible text. Page Up and Page Down browse history when the output region is focused.",
@@ -2803,7 +2829,8 @@ const en: Record<MessageKey, string> = {
   "settings.themes.description": "Theme, background image, and customization.",
   "settings.shape.title": "Appearance",
   "settings.shape.radius": "Corner radius",
-  "settings.shape.radiusHint": "One scale for every corner: panes, cards and inputs alike.",
+  "settings.shape.radiusHint":
+    "One scale for every corner: panes, cards and inputs alike.",
   "settings.boundless.title": "Boundless",
   "settings.boundless.description":
     "The sidebar, the workspace and the right panel become one sheet: no seams, no gutters, the rounding on the window's own edge.",
@@ -2815,14 +2842,18 @@ const en: Record<MessageKey, string> = {
   "settings.shape.acrylic": "Acrylic",
   "settings.shape.glass": "Glass",
   "settings.shape.glassParams": "Glass parameters",
-  "settings.shape.glassParamsHint": "Applies to the Acrylic and Glass presets; the values are kept when the appearance changes.",
+  "settings.shape.glassParamsHint":
+    "Applies to the Acrylic and Glass presets; the values are kept when the appearance changes.",
   "settings.shape.glassReset": "Reset to default",
   "settings.shape.glassPaneOpacity": "Pane opacity",
-  "settings.shape.glassPaneOpacityHint": "Share of the pane's own colour; the rest is filled by the window material.",
+  "settings.shape.glassPaneOpacityHint":
+    "Share of the pane's own colour; the rest is filled by the window material.",
   "settings.shape.glassEdge": "Edge light",
-  "settings.shape.glassEdgeHint": "Strength of the lit top edge and the inner hairline.",
+  "settings.shape.glassEdgeHint":
+    "Strength of the lit top edge and the inner hairline.",
   "settings.shape.glassSheen": "Sheen",
-  "settings.shape.glassSheenHint": "Strength of the diagonal highlight across the top of a pane.",
+  "settings.shape.glassSheenHint":
+    "Strength of the diagonal highlight across the top of a pane.",
   "settings.themes.editorTheme.title": "Editor colors",
   "settings.themes.editorTheme.description":
     "Syntax colors for the code editor. Auto follows the app theme.",
@@ -2959,7 +2990,8 @@ const en: Record<MessageKey, string> = {
   "scm.staging": "Staging…",
   "scm.unstaging": "Unstaging…",
   "scm.stageSelected": "Stage the ticked files.",
-  "scm.unstageSelected": "Unstage the ticked files; their edits stay in the working tree.",
+  "scm.unstageSelected":
+    "Unstage the ticked files; their edits stay in the working tree.",
   "scm.unknownError": "Unknown source control error",
   "scm.unstage": "Unstage",
   "scm.repository": "Repository",
@@ -3020,7 +3052,8 @@ const en: Record<MessageKey, string> = {
   "settings.themes.importImageFailed": "failed to import image",
   "settings.about.update.upToDate": "You're up to date",
   "settings.about.update.onVersion": "The newest release is v{version}.",
-  "settings.about.update.noRelease": "This repository has not published a release yet.",
+  "settings.about.update.noRelease":
+    "This repository has not published a release yet.",
   "settings.about.update.failed": "Check failed - click to retry",
   "settings.about.update.checking": "Checking…",
   "settings.about.update.check": "Check for updates",
@@ -3096,7 +3129,8 @@ const en: Record<MessageKey, string> = {
     "The v{version} installer has been downloaded. Choose Install now to install silently in place and restart.",
   "updater.openFolder": "Show in folder",
   "updater.installNow": "Install now",
-  "updater.installing": "Installing silently in place. Verta will restart when this completes…",
+  "updater.installing":
+    "Installing silently in place. Verta will restart when this completes…",
   "lsp.startHint": "Start {command} for this workspace",
   "lsp.enable": "Enable {name} LSP",
   "lsp.install": "Install {name} LSP",
@@ -3216,7 +3250,8 @@ const en: Record<MessageKey, string> = {
   "editor.syntaxDisabled": "syntax features disabled",
   "editor.previewUnsupported": "preview not supported",
   "editor.openAnyway": "Open anyway",
-  "editor.mermaid.failed": "This diagram could not be drawn - the source is below",
+  "editor.mermaid.failed":
+    "This diagram could not be drawn - the source is below",
   "editor.diagram.zoomIn": "Zoom in",
   "editor.diagram.zoomOut": "Zoom out",
   "editor.diagram.fit": "Fit width",
@@ -3224,11 +3259,13 @@ const en: Record<MessageKey, string> = {
   "editor.docx.failed": "This .docx could not be read",
   "editor.docx.empty": "This document has nothing to show",
   "editor.docx.truncated": "The document is long; only its beginning is shown.",
-  "editor.docx.readOnly": "This document is read-only here: the read was incomplete, and saving from it would drop what follows.",
+  "editor.docx.readOnly":
+    "This document is read-only here: the read was incomplete, and saving from it would drop what follows.",
   "editor.docx.saving": "Saving…",
   "editor.docx.saved": "Saved",
   "editor.docx.saveFailed": "Could not save: {error}",
-  "editor.docx.conflict": "The file changed on disk, so it was not overwritten. Reopen it and edit again.",
+  "editor.docx.conflict":
+    "The file changed on disk, so it was not overwritten. Reopen it and edit again.",
   "editor.docx.retry": "Retry",
   "editor.docx.reread": "Reopen",
   "editor.docx.deleteImage": "Delete this picture",
@@ -3237,10 +3274,12 @@ const en: Record<MessageKey, string> = {
   "editor.docx.endnote": "Endnote: {text}",
   "editor.docx.comment": "Comment: {text}",
   "editor.docx.commentBy": "Comment by {author}: {text}",
-  "editor.docx.undrawnPictures": "{count} pictures could not be shown: a format this pane does not decode, or one past the size cap.",
+  "editor.docx.undrawnPictures":
+    "{count} pictures could not be shown: a format this pane does not decode, or one past the size cap.",
   "editor.csv.summary": "{rows} rows · {columns} columns",
   "editor.csv.delimiter": "Delimiter {delimiter}",
-  "editor.csv.truncated": "The file is longer than this; only the beginning is shown.",
+  "editor.csv.truncated":
+    "The file is longer than this; only the beginning is shown.",
   "editor.csv.empty": "This file has nothing in it",
   "editor.csv.reading": "Reading the table…",
   "editor.csv.unreadable": "This .csv could not be read",
@@ -3248,15 +3287,18 @@ const en: Record<MessageKey, string> = {
   "editor.xlsx.reading": "Reading the workbook…",
   "editor.xlsx.unreadable": "This .xlsx could not be read",
   "editor.xlsx.empty": "This workbook has no sheets",
-  "editor.xlsx.truncated": "The sheet is longer than this; only the beginning is shown.",
+  "editor.xlsx.truncated":
+    "The sheet is longer than this; only the beginning is shown.",
   "editor.xlsx.sheetUnreadable": "This sheet could not be read",
-  "editor.xlsx.sheetsTruncated": "There are more sheets than this; only the first few are listed.",
+  "editor.xlsx.sheetsTruncated":
+    "There are more sheets than this; only the first few are listed.",
   "editor.pptx.page": "Slide {page} of {total}",
   "editor.pptx.reading": "Reading the slides…",
   "editor.pptx.unreadable": "This .pptx could not be read",
   "editor.pptx.empty": "This deck has no slides",
   "editor.pptx.truncated": "More than this fits; only the beginning is shown.",
-  "editor.pptx.undrawnPictures": "{count} pictures could not be shown: a format this pane does not decode, or one past the size cap.",
+  "editor.pptx.undrawnPictures":
+    "{count} pictures could not be shown: a format this pane does not decode, or one past the size cap.",
   "editor.pptx.zoomIn": "Zoom in",
   "editor.pptx.zoomOut": "Zoom out",
   "editor.pptx.fitWidth": "Fit width",

@@ -1,17 +1,21 @@
-import { BoundedResourceTrace } from "@/modules/terminal/lib/BoundedResourceTrace";
-import { subscribeWindowPresentation } from "@/modules/terminal/ghostty/windowPresentation";
-import { invoke } from "@tauri-apps/api/core";
-import { supportsWasmSimd } from "@verta/ghostty-core/adapted";
+import { usePreferencesStore } from "@/modules/settings/preferences";
+import { terminalRendererReport } from "@/modules/terminal/backend/selection";
 import { ghosttyCoreRuntimeDiagnostics } from "@/modules/terminal/ghostty/GhosttyCoreRuntime";
 import { webGpuTerminalRuntimeDiagnostics } from "@/modules/terminal/ghostty/gpu/WebGpuTerminalRuntime";
-import { webGlTerminalRuntimeDiagnostics } from "@/modules/terminal/ghostty/webgl/WebGlTerminalRuntime";
 import {
   ghosttySessionDiagnostics,
   ghosttySessionResourceTotals,
 } from "@/modules/terminal/ghostty/useGhosttyTerminalSession";
+import { webGlTerminalRuntimeDiagnostics } from "@/modules/terminal/ghostty/webgl/WebGlTerminalRuntime";
+import {
+  subscribeWindowPresentation,
+  windowPresentationDiagnostics,
+} from "@/modules/terminal/ghostty/windowPresentation";
+import { BoundedResourceTrace } from "@/modules/terminal/lib/BoundedResourceTrace";
 import { ptyTransportDiagnostics } from "@/modules/terminal/lib/pty-bridge";
 import { terminalResizeInteractionActive } from "@/modules/terminal/lib/terminalResizeInteraction";
-import { windowPresentationDiagnostics } from "@/modules/terminal/ghostty/windowPresentation";
+import { invoke } from "@tauri-apps/api/core";
+import { supportsWasmSimd } from "@verta/ghostty-core/adapted";
 
 export function terminalDebugStats() {
   return {
@@ -19,6 +23,9 @@ export function terminalDebugStats() {
     timestamp: Date.now(),
     presentation: windowPresentationDiagnostics(),
     wasmVariant: supportsWasmSimd() ? "simd" : "scalar",
+    renderer: terminalRendererReport(
+      usePreferencesStore.getState().terminalRenderer,
+    ),
     ptyTransport: ptyTransportDiagnostics(),
     ghosttyCore: ghosttyCoreRuntimeDiagnostics(),
     ghosttyWebGpu: webGpuTerminalRuntimeDiagnostics(),

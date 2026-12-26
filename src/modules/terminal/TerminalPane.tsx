@@ -1,8 +1,8 @@
 import { useT } from "@/modules/i18n";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import type { TerminalSearchController } from "@/modules/terminal/search/TerminalSearchController";
-import type { WorkspaceEnv } from "@/modules/workspace";
 import { useTheme } from "@/modules/theme";
+import type { WorkspaceEnv } from "@/modules/workspace";
 import {
   forwardRef,
   lazy,
@@ -14,13 +14,13 @@ import {
   useState,
 } from "react";
 import type { TerminalBackendKind } from "./backend/contracts";
-import { resolvedTerminalBackend } from "./backend/selection";
-import {
-  useGhosttyTerminalSession,
-  ghosttyBlockGeometry,
-} from "./ghostty/useGhosttyTerminalSession";
-import { isModelLive } from "./ghostty/modelLiveness";
+import { terminalBackendFor } from "./backend/selection";
 import { ghosttyBlocks } from "./ghostty/ghosttyBlockSessions";
+import { isModelLive } from "./ghostty/modelLiveness";
+import {
+  ghosttyBlockGeometry,
+  useGhosttyTerminalSession,
+} from "./ghostty/useGhosttyTerminalSession";
 
 export type TerminalPaneHandle = {
   write: (data: string) => void;
@@ -190,8 +190,7 @@ const GhosttyTerminalPane = memo(
         data-terminal-backend={backend}
       >
         <div ref={containerRef} className="absolute inset-0" />
-        <Suspense fallback={null}>
-        </Suspense>
+        <Suspense fallback={null}></Suspense>
         {screenReader && session.model && isModelLive(session.model) && (
           <Suspense fallback={null}>
             <TerminalAccessibleOutput
@@ -245,9 +244,7 @@ export const TerminalPane = memo(
   forwardRef<TerminalPaneHandle, TerminalPaneProps>(
     function TerminalPane(props, ref) {
       const [backend] = useState(() =>
-        usePreferencesStore.getState().terminalRenderer === "webgl"
-          ? ("ghostty-webgl" as const)
-          : resolvedTerminalBackend(),
+        terminalBackendFor(usePreferencesStore.getState().terminalRenderer),
       );
       return <GhosttyTerminalPane ref={ref} {...props} backend={backend} />;
     },
