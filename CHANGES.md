@@ -10,6 +10,15 @@ file upstream already had** must name that file (which file, what changed). No l
 Details are collapsed by date: the date itself is the summary of the collapsed block (`
 
 <details open>
+<summary><strong>2026-12-27</strong></summary>
+
+**The transcript draws each block through a memo, so a streaming answer stops redrawing every other row**
+
+- `src/modules/chat/BlockView.tsx`, `src/modules/chat/ChatPane.tsx` (+ test): `BlockView` is memoised and the pane hands it one `source` object built with `useMemo` instead of a fresh `{ tool, sessionId }` per render; while an answer streamed, every keystroke re-rendered every `BlockView` on screen because the inline source made each comparison a miss.
+
+</details>
+
+<details>
 <summary><strong>2026-12-26</strong></summary>
 
 **The panel's four-second read stops scanning the pi store, and a hidden chat tab stops asking for its context figure**
