@@ -1,5 +1,11 @@
 import { coverRuleFor } from "@/app/coverRule";
+import { useAgentAttentionFlash } from "@/app/hooks/useAgentAttentionFlash";
+import { useAgentNotifications } from "@/app/hooks/useAgentNotifications";
+import { useAgentStateJudge } from "@/app/hooks/useAgentStateJudge";
+import { useShellEdges } from "@/app/hooks/useShellEdges";
+import { useTrayStateDot } from "@/app/hooks/useTrayStateDot";
 import { RunCommandProvider } from "@/components/chat-code";
+import { FloatingScrim } from "@/components/ui/floating-scrim";
 import {
   ResizableHandle,
   ResizablePanel,
@@ -33,6 +39,7 @@ import {
   useEditorFileSync,
 } from "@/modules/editor";
 import { FileExplorer, type FileExplorerHandle } from "@/modules/explorer";
+import { folderSessionTarget } from "@/modules/explorer/lib/agentActions";
 import type { GitHistorySearchHandle } from "@/modules/git-history";
 import {
   Header,
@@ -40,6 +47,8 @@ import {
   type SearchInlineHandle,
   type SearchTarget,
 } from "@/modules/header";
+import { useT } from "@/modules/i18n";
+import type { AgentTool } from "@/modules/launcher";
 import {
   type AgentSession,
   LauncherPanel,
@@ -48,27 +57,15 @@ import {
   planSessionResume,
   workspaceForSession,
 } from "@/modules/launcher";
+import { newSessionCommand } from "@/modules/launcher/lib/resumeCommand";
 import { setLspNavigator } from "@/modules/lsp";
 import type { PreviewPaneHandle } from "@/modules/preview";
-import { openSettingsWindow } from "@/modules/settings/openSettingsWindow";
-import { openUsageWindow } from "@/usage/openUsageWindow";
-import { useAgentAttentionFlash } from "@/app/hooks/useAgentAttentionFlash";
-import { useAgentNotifications } from "@/app/hooks/useAgentNotifications";
-import { useTrayStateDot } from "@/app/hooks/useTrayStateDot";
-import { useAgentStateJudge } from "@/app/hooks/useAgentStateJudge";
-import { useShellEdges } from "@/app/hooks/useShellEdges";
-import { useT } from "@/modules/i18n";
 import {
-  basename as projectBasename,
   type ProjectEntry,
+  basename as projectBasename,
 } from "@/modules/projects";
-import { newSessionCommand } from "@/modules/launcher/lib/resumeCommand";
-import { folderSessionTarget } from "@/modules/explorer/lib/agentActions";
-import { launchLineDisplayed } from "@/modules/terminal/lib/launchLine";
-import { tabAgentIcon } from "@/modules/tabs/lib/tabAgentIcon";
-import { decideCwd, rememberCwd } from "@/modules/terminal/lib/spelledCwd";
-import type { AgentTool } from "@/modules/launcher";
 import { useGlobalScreenshotHotkey } from "@/modules/screenshot/useGlobalScreenshotHotkey";
+import { openSettingsWindow } from "@/modules/settings/openSettingsWindow";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import { setShowHidden } from "@/modules/settings/store";
 import {
@@ -95,8 +92,8 @@ import {
 import { StatusBar } from "@/modules/statusbar";
 import {
   type CloseTabsPlan,
-  type TerminalChoice,
   TabSwitcherHud,
+  type TerminalChoice,
   useTabPersistence,
   useTabRestore,
   useTabSwitcher,
@@ -104,6 +101,7 @@ import {
   useWindowTitle,
   useWorkspaceCwd,
 } from "@/modules/tabs";
+import { tabAgentIcon } from "@/modules/tabs/lib/tabAgentIcon";
 import {
   clearFocusedTerminal,
   disposeSession,
@@ -111,9 +109,9 @@ import {
   findLeafCwd,
   hasLeaf,
   isTerminalSurfaceTarget,
+  leafFrameCount,
   leafIds,
   leafOutputBytes,
-  leafFrameCount,
   leafScreenTail,
   leafUsesAlternateScreen,
   navigateFocusedBlocks,
@@ -126,8 +124,10 @@ import {
   writeToSession,
 } from "@/modules/terminal";
 import { bindTerminalWindowFocus } from "@/modules/terminal/ghostty/renderScheduling";
-import { pasteIntoSession } from "@/modules/terminal/lib/terminalSessionApi";
 import { subscribeWindowPresentation } from "@/modules/terminal/ghostty/windowPresentation";
+import { launchLineDisplayed } from "@/modules/terminal/lib/launchLine";
+import { decideCwd, rememberCwd } from "@/modules/terminal/lib/spelledCwd";
+import { pasteIntoSession } from "@/modules/terminal/lib/terminalSessionApi";
 import type { TerminalSearchController } from "@/modules/terminal/search/TerminalSearchController";
 import {
   LivePageResizeBridge,
@@ -146,11 +146,10 @@ import {
   type WorkspaceEnv,
   workspaceScopeKey,
 } from "@/modules/workspace";
+import { openUsageWindow } from "@/usage/openUsageWindow";
 import { listen } from "@tauri-apps/api/event";
-import { FloatingScrim } from "@/components/ui/floating-scrim";
 import { dirname, homeDir } from "@tauri-apps/api/path";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { toast } from "sonner";
 import {
   lazy,
   Suspense,
@@ -161,8 +160,8 @@ import {
   useRef,
   useState,
 } from "react";
+import { toast } from "sonner";
 import { CloseDialogs } from "./components/CloseDialogs";
-import { WorkspaceInputBar } from "./components/WorkspaceInputBar";
 import {
   addSessionOpening,
   dropSessionOpening,
@@ -170,6 +169,16 @@ import {
   sessionOpeningAlive,
   sessionOpeningOnScreen,
 } from "./components/sessionOpening";
+import { WorkspaceInputBar } from "./components/WorkspaceInputBar";
+import {
+  type ProjectsSub,
+  WorkspaceSurface,
+} from "./components/WorkspaceSurface";
+import { hasOpenPathTab, renamedPath } from "./hooks/tabCloseGuards";
+import { useAppCloseGuard } from "./hooks/useAppCloseGuard";
+import { useTabCloseGuards } from "./hooks/useTabCloseGuards";
+import { useTray } from "./hooks/useTray";
+import { useWorkspaceSwitcher } from "./hooks/useWorkspaceSwitcher";
 import {
   noteSessionOpeningLifted,
   noteSessionOpeningShown,
@@ -177,15 +186,6 @@ import {
   type SessionOpeningWait,
   sessionOpeningLeaf,
 } from "./sessionOpeningLog";
-import {
-  type ProjectsSub,
-  WorkspaceSurface,
-} from "./components/WorkspaceSurface";
-import { hasOpenPathTab, renamedPath } from "./hooks/tabCloseGuards";
-import { useAppCloseGuard } from "./hooks/useAppCloseGuard";
-import { useTray } from "./hooks/useTray";
-import { useTabCloseGuards } from "./hooks/useTabCloseGuards";
-import { useWorkspaceSwitcher } from "./hooks/useWorkspaceSwitcher";
 
 // Real-application benchmark driver (scripts/app-lab). `__VERTA_BENCH__` is the literal `false`
 // in a normal build, so this is `null` and neither the import nor its chunk is emitted.
@@ -347,7 +347,10 @@ async function waitForAgentUi(
     // `coverRuleFor` already refuses when the command is on screen. The paint is awaited and the
     // screen read a second time because the tick read it before the renderer caught up: the frame
     // that lands can be a cleared buffer, and that frame is the one the user would see.
-    if (rule !== null && (await paintsWithoutLaunchLine(leafId, command, sinceFrame))) {
+    if (
+      rule !== null &&
+      (await paintsWithoutLaunchLine(leafId, command, sinceFrame))
+    ) {
       trace?.push(
         rule === "silence"
           ? { t: elapsed, exit: rule, bytes, silentFor }
@@ -618,6 +621,12 @@ export default function App() {
       leaf.workspace ?? (leaf.cwd ? envForRoot(leaf.cwd, workspaceEnv) : null)
     );
   }, [activeTab, workspaceEnv]);
+
+  // The shell the active leaf runs, so the input bar names it rather than the machine's default.
+  const activeLeafShell = useMemo(() => {
+    if (activeTab?.kind !== "terminal") return null;
+    return findLeaf(activeTab.paneTree, activeTab.activeLeafId)?.shell ?? null;
+  }, [activeTab]);
 
   useEffect(() => {
     if (activeLeafEnv) void followTerminalEnv(activeLeafEnv);
@@ -1191,13 +1200,7 @@ export default function App() {
       })();
       return null;
     },
-    [
-      newAgentTab,
-      showSessionOpening,
-      hideSessionOpening,
-      setActiveId,
-      t,
-    ],
+    [newAgentTab, showSessionOpening, hideSessionOpening, setActiveId, t],
   );
 
   /**
@@ -2265,9 +2268,7 @@ export default function App() {
               // One flag for the group: while either side is being toggled its width change is drawn
               // as a slide, and every panel in the row moves with it - so the terminal growing as the
               // sidebar closes is part of the same motion rather than a jump after it.
-              data-panel-slide={
-                sidebarSliding || rightSliding ? "" : undefined
-              }
+              data-panel-slide={sidebarSliding || rightSliding ? "" : undefined}
               onTransitionEnd={(event) => {
                 // `flex-grow` is the only thing this animates, and the event bubbles up from the
                 // panels themselves.
@@ -2299,10 +2300,7 @@ export default function App() {
                   persistSidebarCollapsed(size.inPixels <= 0);
                 }}
               >
-                <div
-                  data-shell="sidebar"
-                  className="h-full min-h-0 pr-0.5"
-                >
+                <div data-shell="sidebar" className="h-full min-h-0 pr-0.5">
                   <div className="verta-pane flex h-full min-h-0 flex-col">
                     <div
                       key={sidebarView}
@@ -2357,10 +2355,7 @@ export default function App() {
                     and terminal↔Git look equally wide; the window's own margin is the
                     row's (`px-2` on the panel group), so collapsing either panel cannot
                     take it away and leave the pane flush against the window. */}
-                <div
-                  data-shell="workspace"
-                  className="h-full min-h-0 px-0.5"
-                >
+                <div data-shell="workspace" className="h-full min-h-0 px-0.5">
                   <div className="verta-pane flex h-full min-h-0 flex-col">
                     {/* `relative` is for the find box: it floats over the workspace's top-right
                         corner while it is open, instead of standing in the header and pushing the
@@ -2398,7 +2393,10 @@ export default function App() {
                           (start) => start.leafId,
                         )}
                       />
-                      <SearchInline ref={searchInlineRef} target={searchTarget} />
+                      <SearchInline
+                        ref={searchInlineRef}
+                        target={searchTarget}
+                      />
                     </div>
 
                     <WorkspaceInputBar
@@ -2407,6 +2405,7 @@ export default function App() {
                       activeLeafId={activeLeafId}
                       cwd={activeCwd}
                       home={home}
+                      shell={activeLeafShell}
                     />
                   </div>
                 </div>
@@ -2430,10 +2429,7 @@ export default function App() {
                   persistRightCollapsed(size.inPixels <= 0);
                 }}
               >
-                <div
-                  data-shell="right"
-                  className="h-full min-h-0 pl-0.5"
-                >
+                <div data-shell="right" className="h-full min-h-0 pl-0.5">
                   <div className="verta-pane flex h-full min-h-0 flex-col">
                     {/* The panel and the stash list below it are siblings, so this wrapper has to
                         be the column that divides the height between them: with a block wrapper
