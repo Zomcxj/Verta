@@ -68,4 +68,40 @@ describe("the chat panel's shared session state", () => {
     store.closeJobIfUnseen(key);
     expect(entry(key)?.job).toBeNull();
   });
+
+  it("keeps the entry when the four-second poll reads the same work", () => {
+    // Every read is a new object from the store, so an entry replaced on each poll re-rendered the
+    // whole transcript every four seconds while the session's background work had not changed.
+    const store = useChatPanelStore.getState();
+    const key = panelKey("pi", "ses-a");
+    store.setPanel(key, { jobs: [job("job-1")] });
+    const first = entry(key);
+    store.setPanel(key, { jobs: [job("job-1")] });
+    expect(entry(key)).toBe(first);
+    expect(entry(key)?.panel).toBe(first?.panel);
+  });
+
+  it("takes a read that changed a row, and drops a recorded error on the next good read", () => {
+    const store = useChatPanelStore.getState();
+    const key = panelKey("pi", "ses-a");
+    store.setPanel(key, { jobs: [job("job-1")] });
+    store.setPanel(key, { jobs: [job("job-1", "renamed")] });
+    expect(entry(key)?.panel?.jobs[0]?.title).toBe("renamed");
+    store.setPanel(key, { jobs: [job("job-1", "renamed")] });
+    store.setError(key, "the store is locked");
+    expect(entry(key)?.error).toBe("the store is locked");
+    store.setPanel(key, { jobs: [job("job-1", "renamed")] });
+    expect(entry(key)?.error).toBeNull();
+  });
+
+  it("reads a row that appeared or went away as a change", () => {
+    const store = useChatPanelStore.getState();
+    const key = panelKey("pi", "ses-a");
+    store.setPanel(key, { jobs: [job("job-1")] });
+    const first = entry(key);
+    store.setPanel(key, { jobs: [job("job-1"), job("job-2")] });
+    expect(entry(key)).not.toBe(first);
+    store.setPanel(key, { jobs: [job("job-1")] });
+    expect(entry(key)?.panel?.jobs).toHaveLength(1);
+  });
 });

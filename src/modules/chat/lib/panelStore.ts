@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { SessionPanel } from "@/lib/native";
+import type { PanelJob, SessionPanel } from "@/lib/native";
 
 /**
  * The parts of a session's background work that belong to the session, not to the tab that happens
@@ -61,6 +61,33 @@ function entryOf(state: ChatPanelStore, key: string): ChatPanelEntry {
   return state.entries[key] ?? EMPTY;
 }
 
+function sameJob(a: PanelJob, b: PanelJob): boolean {
+  return (
+    a.id === b.id &&
+    a.kind === b.kind &&
+    a.title === b.title &&
+    a.status === b.status &&
+    a.sinceMs === b.sinceMs &&
+    a.childSessionId === b.childSessionId &&
+    a.cancel === b.cancel
+  );
+}
+
+/**
+ * Whether a fresh read says the same thing as the panel already on screen.
+ *
+ * The pane re-reads the panel every four seconds while it is visible, and every read is a new
+ * object: without this the entry - and with it the whole transcript - re-rendered on every poll
+ * even when the session's background work had not changed.
+ */
+export function samePanel(current: SessionPanel | null, next: SessionPanel): boolean {
+  if (current === null || current.jobs.length !== next.jobs.length) return false;
+  return current.jobs.every((job, index) => {
+    const other = next.jobs[index];
+    return other !== undefined && sameJob(job, other);
+  });
+}
+
 function update(
   state: ChatPanelStore,
   key: string,
@@ -75,7 +102,14 @@ function update(
 export const useChatPanelStore = create<ChatPanelStore>((set) => ({
   entries: {},
   setPanel: (key, panel) =>
-    set((state) => update(state, key, (current) => ({ ...current, panel, error: null }))),
+    set((state) =>
+      update(state, key, (current) => {
+        // A poll that read the same work keeps the entry, and with it the panel object the
+        // transcript's memos key on. A recorded error still clears on the next good read.
+        if (current.error === null && samePanel(current.panel, panel)) return current;
+        return { ...current, panel, error: null };
+      }),
+    ),
   setError: (key, error) =>
     set((state) =>
       update(state, key, (current) =>
