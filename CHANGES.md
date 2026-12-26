@@ -206,6 +206,26 @@ swap in the new date, and drop the `open` from the day before.
   test): the shell chip names the shell the active leaf runs, else the one chosen in Settings, else the
   machine's default.
 
+**WASM view reuse, stalled animation-frame fallback, and two UI fixes**
+
+- `packages/ghostty-core/lib/adapted/VertaGhostty.ts` (+ test): reuses one `DataView` over the WASM
+  memory across frames, cursor reads, events and search spans (refreshed on memory growth), shares one
+  empty glyph batch and skips pointer calls for empty link/grapheme tables; fixes `decodeCursorStyle`
+  to match the render-state ABI (`bar` = 1, `underline` = 2).
+- `src/modules/terminal/ghostty/terminalAnimationFrame.ts` (new),
+  `src/modules/terminal/ghostty/gpu/WebGpuTerminalRuntime.ts`,
+  `src/modules/terminal/ghostty/webgl/WebGlTerminalRuntime.ts`,
+  `src/modules/terminal/ghostty/search/GhosttySearchEngine.ts`,
+  `src/modules/terminal/ghostty/AdaptedGhosttyTerminalModel.ts` (+ tests): bounds the wait for a
+  scheduled animation frame to 250 ms when a visible webview holds back `requestAnimationFrame`, and
+  refreshes coalesced search highlights on draw.
+- `src/modules/launcher/components/SessionList.tsx` (+ test): clears the session hover card on
+  document `pointerleave`/`mouseleave`, window `blur` and focus leaving the list, so moving the pointer
+  off the window's left edge no longer leaves the card stuck.
+- `src/styles/globals.css` (+ test): increases the finite iteration counts of the four session-opening
+  transition variants (ripple, pulse, orbit, bars) to cover the 60 s opening cap instead of stopping
+  after ~4.5–7.6 s on slow session resumes.
+
 </details>
 
 <details>
