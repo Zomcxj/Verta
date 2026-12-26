@@ -12,6 +12,12 @@ Details are collapsed by date: the date itself is the summary of the collapsed b
 <details open>
 <summary><strong>2026-12-26</strong></summary>
 
+**The panel's four-second read stops scanning the pi store, and a hidden chat tab stops asking for its context figure**
+
+- `src-tauri/src/modules/agent_sessions/pi.rs` (+ test): `locate` remembers where each session id was last found (bounded, keyed by store root and id) instead of walking every session directory and reading the first line of every session file on each call; a cached path is only answered when the file is still there and still declares that id, so a session deleted, replaced or moved between two reads is found again by the scan.
+- `src/modules/chat/SessionSettings.tsx` (+ test): the context-usage chip takes the pane's `visible` flag and asks nothing while the pane is hidden, reading again when it becomes visible; every chat tab stays mounted behind the active one, so the ungated ten- or thirty-second poll was one store read per tab (a transcript scan for claude, a service call for opencode) for a number nobody was looking at. A reading that has not changed keeps the previous object, so the ring does not re-render on every poll.
+- `docs/agent-chat-acceptance.md` (new), `docs/agent-chat-remaining.md`: the manual acceptance checklist for the four remaining items that need a live interactive agent (one question card end to end, several cards and a multi-select chain, a Codex asynchronous pipe failure, several agents in several panes), with the pass condition for each.
+
 **The chat pane stops re-rendering for a clock it does not use, and a collapsed block's line is cut between characters**
 
 - `src/modules/chat/lib/panelStore.ts` (+ test): `setPanel` compares the read against the panel already on screen and keeps the entry when they say the same thing; the pane re-reads the panel every four seconds while it is visible and every read is a new object, so an entry replaced on each poll re-rendered the whole transcript on every poll while the session's background work had not changed. A recorded error still clears on the next good read.
