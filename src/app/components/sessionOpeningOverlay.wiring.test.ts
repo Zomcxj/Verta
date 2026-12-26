@@ -27,9 +27,7 @@ const styles = readFileSync(
  * Both are `.verta-session-opening-core`; the layout one is the one with the box.
  */
 const coreRule =
-  [
-    ...styles.matchAll(/\.verta-session-opening-core\s*\{([\s\S]*?)\}/g),
-  ]
+  [...styles.matchAll(/\.verta-session-opening-core\s*\{([\s\S]*?)\}/g)]
     .map((match) => match[1])
     .find((block) => block.includes("width: 64px")) ?? "";
 
@@ -58,11 +56,48 @@ describe("the session-opening layer", () => {
     expect(coreRule).toMatch(/width:\s*64px/);
     expect(coreRule).toMatch(/height:\s*64px/);
   });
+
+  it("keeps every opening transition variant moving through the full 60s hard cap", () => {
+    // Previously 4–5 iterations (~4.5–7.6s): a session that took 8–15s to open froze the rings,
+    // orbit or bars on their resting frame right before the terminal appeared. Finite iterations
+    // (never `infinite`, per motionBudget.test.ts) that span at least 60s stay moving until the
+    // cover lifts.
+    const variants: ReadonlyArray<readonly [string, RegExp]> = [
+      [
+        "ripple",
+        /\.verta-session-opening-ripple\s*\{[\s\S]*?animation:\s*verta-session-opening-ripple\s+([\d.]+)s[\s\S]*?\s(\d+)\s+both;/,
+      ],
+      [
+        "pulse",
+        /\.verta-session-opening-pulse\s*\{[\s\S]*?animation:\s*verta-session-opening-pulse\s+([\d.]+)s[\s\S]*?\s(\d+)\s+both;/,
+      ],
+      [
+        "orbit",
+        /\.verta-session-opening-orbit\s*\{[\s\S]*?animation:\s*verta-session-opening-orbit\s+([\d.]+)s[\s\S]*?\s(\d+)\s+both;/,
+      ],
+      [
+        "bars",
+        /\.verta-session-opening-bars i\s*\{[\s\S]*?animation:\s*verta-session-opening-bar\s+([\d.]+)s[\s\S]*?\s(\d+)\s+both;/,
+      ],
+    ];
+    for (const [name, pattern] of variants) {
+      const match = styles.match(pattern);
+      expect(match, `${name} animation rule`).not.toBeNull();
+      const duration = Number(match?.[1]);
+      const iterations = Number(match?.[2]);
+      expect(
+        duration * iterations,
+        `${name} total duration should cover the 60s hard cap`,
+      ).toBeGreaterThanOrEqual(60);
+    }
+  });
 });
 
 describe("the agent the layer names", () => {
   it("travels with the session-opening state", () => {
-    expect(app).toMatch(/const \[sessionOpenings, setSessionOpenings\] = useState</);
+    expect(app).toMatch(
+      /const \[sessionOpenings, setSessionOpenings\] = useState</,
+    );
     expect(app).toMatch(/tool: string \| null/);
     // Several starts can be pending, so the tool rides on the entry rather than in one state.
     expect(app).toMatch(/addSessionOpening\(starts, leafId, tool, token\)/);
@@ -72,7 +107,9 @@ describe("the agent the layer names", () => {
     // Four ways a session starts (a row, a restored tab, a project folder, a new session) and each
     // one knows its agent: the session's own tool, the tab's, or the tool the caller asked for.
     expect(app).toMatch(/showSessionOpening\(leafId, session\.tool\)/);
-    expect(app).toMatch(/showSessionOpening\(tab\.activeLeafId, tabAgentIcon\(tab\)\)/);
+    expect(app).toMatch(
+      /showSessionOpening\(tab\.activeLeafId, tabAgentIcon\(tab\)\)/,
+    );
     expect(app.match(/showSessionOpening\(leafId, tool\)/g)?.length).toBe(2);
     // Two arguments everywhere: a start added later that forgets the agent would draw the logo.
     for (const call of app.match(/showSessionOpening\([^)]*\)/g) ?? []) {
@@ -86,7 +123,9 @@ describe("the agent the layer names", () => {
     expect(surface).toMatch(
       /<SessionOpeningOverlay open=\{sessionOpening\} tool=\{sessionOpeningTool\} \/>/,
     );
-    expect(app).toMatch(/sessionOpening=\{sessionOpeningOnScreenNow !== null\}/);
+    expect(app).toMatch(
+      /sessionOpening=\{sessionOpeningOnScreenNow !== null\}/,
+    );
     expect(app).toMatch(/sessionOpeningOnScreenNow\?\.tool \?\? null/);
   });
 });

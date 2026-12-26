@@ -1359,8 +1359,12 @@ html[data-window-inactive]:not([data-window-hidden]) .verta-state-indicator * {
     color-mix(in oklab, var(--foreground) 46%, transparent) 67%,
     transparent 75%
   );
+  /* Enough iterations to outlast AGENT_UI_HARD_CAP_MS (60s) without looping infinitely
+   * (the motion budget reserves `infinite` for stepped indicators). Previously 4 iterations
+   * (~7.6s), which finished and froze the rings/orbit/bars on a slow session resume right
+   * before the terminal appeared. */
   animation: verta-session-opening-ripple 1.9s
-    cubic-bezier(0.22, 0.61, 0.36, 1) 4;
+    cubic-bezier(0.22, 0.61, 0.36, 1) 36 both;
 }
 
 .verta-session-opening-ripple:nth-child(2) {
@@ -1426,7 +1430,7 @@ html[data-window-inactive]:not([data-window-hidden]) .verta-state-indicator * {
   height: 128px;
   border-radius: 9999px;
   border: 1px solid color-mix(in oklab, var(--foreground) 38%, transparent);
-  animation: verta-session-opening-pulse 1.6s ease-in-out 4 both;
+  animation: verta-session-opening-pulse 1.6s ease-in-out 40 both;
 }
 
 .verta-session-opening-pulse:nth-child(2) {
@@ -1467,7 +1471,7 @@ html[data-window-inactive]:not([data-window-hidden]) .verta-state-indicator * {
     transparent 360deg
   );
   mask: radial-gradient(circle, transparent 0 62%, #000 63% 100%);
-  animation: verta-session-opening-orbit 1.5s linear 4 both;
+  animation: verta-session-opening-orbit 1.5s linear 44 both;
 }
 
 .verta-session-opening-orbit.is-inner {
@@ -1475,6 +1479,7 @@ html[data-window-inactive]:not([data-window-hidden]) .verta-state-indicator * {
   height: 76px;
   animation-direction: reverse;
   animation-duration: 1.1s;
+  animation-iteration-count: 60;
   opacity: 0.6;
 }
 
@@ -1502,7 +1507,7 @@ html[data-window-inactive]:not([data-window-hidden]) .verta-state-indicator * {
   height: 8px;
   border-radius: 9999px;
   background: color-mix(in oklab, var(--foreground) 60%, transparent);
-  animation: verta-session-opening-bar 0.9s ease-in-out 5 both;
+  animation: verta-session-opening-bar 0.9s ease-in-out 72 both;
 }
 
 .verta-session-opening-bars i:nth-child(2) {
