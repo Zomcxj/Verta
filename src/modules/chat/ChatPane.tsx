@@ -356,6 +356,12 @@ export function ChatPane({
     // is what makes the receipt read like claude's, which asks them in one card.
     return tab.tool === "pi" ? mergeReceipts(merged) : merged;
   }, [live.blocks, receipts, recalled, tab.tool]);
+  /** Where each block came from, one object for every row: a fresh one per render would defeat
+   *  the memo on every `BlockView` on each keystroke of a streaming answer. */
+  const blockSource = useMemo(
+    () => ({ tool: tab.tool, sessionId: tab.sessionId }),
+    [tab.tool, tab.sessionId],
+  );
   /**
    * What the transcript draws, which is not one item per block in `hidden` mode: a run of
    * thoughts and calls is folded into one line, so the reader still sees that work happened.
@@ -1542,7 +1548,7 @@ export function ChatPane({
                       {item.blocks.map((block) => (
                         <BlockView
                           key={block.id}
-                          source={{ tool: tab.tool, sessionId: tab.sessionId }}
+                          source={blockSource}
                           block={block}
                           density="collapsed"
                           running={live.running}
@@ -1552,7 +1558,7 @@ export function ChatPane({
                     </MachinerySummary>
                   ) : (
                     <BlockView
-                      source={{ tool: tab.tool, sessionId: tab.sessionId }}
+                      source={blockSource}
                       block={item.block}
                       density={density}
                       running={live.running}

@@ -18,7 +18,7 @@ import { copyToClipboard } from "@/lib/clipboard";
 import { type ConversationBlock, native } from "@/lib/native";
 import { useT } from "@/modules/i18n";
 import { MarkdownRender } from "@/modules/markdown/MarkdownRender";
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { chatBlockSummary, clampForDisplay, prettyJson } from "./lib/blocks";
 import type { Density } from "./lib/density";
 
@@ -52,7 +52,7 @@ type Light = "running" | "done" | "error";
  * with eight tool calls still reads as an answer. A tool part can hold a whole file, and a pane
  * that opens with all of it in the document is unreadable and slow.
  */
-export function BlockView({
+export const BlockView = memo(function BlockView({
   source,
   block,
   density = "collapsed",
@@ -90,7 +90,7 @@ export function BlockView({
     default:
       return <UnknownBlock block={block} />;
   }
-}
+});
 
 function QuestionAnswerBlock({ text }: { text: string | null }) {
   const t = useT();
