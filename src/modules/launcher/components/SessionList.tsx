@@ -172,8 +172,7 @@ export const SessionList = memo(function SessionList({
       // The pointer leaving the list is what closes the card: clearing it row by row would blink it
       // every time the pointer crossed the two-pixel gap between two rows.
       onPointerLeave={clearRow}
-      onMouseLeave={clearRow}
-      onBlur={(event) => {
+      onBlurCapture={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
           clearRow();
         }

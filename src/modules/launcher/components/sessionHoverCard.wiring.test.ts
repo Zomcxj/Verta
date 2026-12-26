@@ -122,7 +122,6 @@ describe("the session hover card", () => {
       'document.documentElement.addEventListener("mouseleave", clearRow)',
     );
     expect(list).toContain('window.addEventListener("blur", clearRow)');
-    expect(list).toContain("onMouseLeave={clearRow}");
-    expect(list).toMatch(/onBlur=\{/);
+    expect(list).toMatch(/onBlurCapture=\{/);
   });
 });
