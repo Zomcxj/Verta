@@ -823,6 +823,33 @@ describe("text input traces", () => {
     ]);
     expect(h.text()).toBe("committed");
   });
+
+  it("marks pasted text so keystrokes keep the reserved queue headroom", () => {
+    const flags: Array<boolean | undefined> = [];
+    const input = new FakeTextArea();
+    const controller = new GhosttyInputController({
+      model: inputModel(),
+      input: input as unknown as HTMLTextAreaElement,
+      pointerTarget: new FakeElement() as unknown as HTMLElement,
+      cellSize: () => ({ width: 10, height: 20 }),
+      isMac: false,
+      onCopy: () => false,
+      onData: (_bytes, paste) => flags.push(paste),
+    });
+    try {
+      controller.paste("pasted");
+      input.dispatchEvent(
+        Object.assign(new Event("beforeinput", { cancelable: true }), {
+          inputType: "insertText",
+          data: "k",
+          isComposing: false,
+        }),
+      );
+      expect(flags).toEqual([true, false]);
+    } finally {
+      controller.dispose();
+    }
+  });
 });
 
 function inputModel(

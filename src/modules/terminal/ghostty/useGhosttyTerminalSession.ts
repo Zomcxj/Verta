@@ -425,7 +425,7 @@ export function submitToGhosttySession(leafId: number, text: string): boolean {
 
 export function interruptGhosttySession(leafId: number): boolean {
   const session = sessions.get(leafId);
-  return session?.writer.enqueue(Uint8Array.of(3)) ?? false;
+  return session?.writer.enqueue(Uint8Array.of(3), true) ?? false;
 }
 
 export function clearGhosttySession(leafId: number): boolean {
@@ -1101,13 +1101,13 @@ function createGhosttyInput(
       height: surface.cellSize().height,
     }),
     gridShiftY: () => surface.gridShiftY(),
-    onData: (bytes) => {
+    onData: (bytes, paste) => {
       if (
         ghosttyBlocks(session.leafId)?.getMode() === "prompt" &&
         !(bytes.length === 1 && bytes[0] === 3)
       )
         return;
-      session.writer.enqueue(bytes);
+      session.writer.enqueue(bytes, !paste);
     },
     onKeyDown: (event) => {
       const blocks = ghosttyBlocks(session.leafId);

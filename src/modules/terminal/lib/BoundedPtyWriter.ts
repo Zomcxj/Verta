@@ -1,4 +1,6 @@
 const MAX_PENDING_INPUT_BYTES = 256 * 1024;
+/** Headroom over the queue limit kept for keystrokes and Ctrl+C behind a blocked paste. */
+const INTERACTIVE_HEADROOM_BYTES = 8 * 1024;
 const MAX_WRITE_BATCH_BYTES = 64 * 1024;
 
 type PtyWriter = { write(bytes: Uint8Array): Promise<void> };
@@ -42,12 +44,12 @@ export class BoundedPtyWriter {
     this.queuedBytes = 0;
   }
 
-  enqueue(bytes: Uint8Array): boolean {
-    if (
-      this.disposed ||
-      bytes.byteLength === 0 ||
-      this.pendingBytes + bytes.byteLength > MAX_PENDING_INPUT_BYTES
-    ) {
+  enqueue(bytes: Uint8Array, interactive = false): boolean {
+    if (this.disposed || bytes.byteLength === 0) return false;
+    const limit =
+      MAX_PENDING_INPUT_BYTES + (interactive ? INTERACTIVE_HEADROOM_BYTES : 0);
+    if (this.pendingBytes + bytes.byteLength > limit) {
+      this.onError(new Error("Terminal input queue is full"));
       return false;
     }
     if (bytes.byteLength <= MAX_WRITE_BATCH_BYTES) {

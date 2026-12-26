@@ -197,7 +197,8 @@ export type GhosttyInputControllerOptions = {
   readonly cellSize: () => { width: number; height: number };
   /** CSS pixels the drawn grid is moved up inside the pointer target; zero when absent. */
   readonly gridShiftY?: () => number;
-  readonly onData: (bytes: Uint8Array) => void;
+  /** `paste` marks bulk text so keystrokes keep the reserved queue headroom. */
+  readonly onData: (bytes: Uint8Array, paste?: boolean) => void;
   readonly onCopy: () => boolean;
   readonly getSelection?: () => string | null;
   readonly onPaste?: (text: string) => boolean;
@@ -681,7 +682,7 @@ export class GhosttyInputController {
     const bytes = keyEvent
       ? this.encodeKeyDown(keyEvent, KEY_MAP[keyEvent.code])
       : this.encoder.encode(data);
-    if (bytes.byteLength > 0) this.options.onData(bytes);
+    if (bytes.byteLength > 0) this.options.onData(bytes, source === "paste");
   }
 }
 
