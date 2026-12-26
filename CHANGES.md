@@ -131,6 +131,81 @@ swap in the new date, and drop the `open` from the day before.
   so "Foo's Mono" became "Foos Mono" and no font was found. An apostrophe inside the name is kept, only double
   quotes are removed, and a pair of single quotes around a pasted name is stripped.
 
+
+**Nerd Font glyphs, the block cursor, text contrast, the WebGL pool and the right gutter follow upstream #1422**
+
+- `src/modules/terminal/ghostty/gpu/GlyphAtlas.ts`, `src/modules/terminal/ghostty/gpu/shaders.ts`,
+  `src/modules/terminal/ghostty/webgl/WebGlGlyphAtlas.ts`,
+  `src/modules/terminal/ghostty/webgl/WebGlCellRenderer.ts` (+ tests): a glyph that may take two cells (a
+  Powerline Extra triangle, a Nerd Font icon) now has two atlas entries - the roomy form is drawn only when
+  the next cell is blank, the cell is not the last column and the cell before is not another symbol, and the
+  constrained form otherwise, so an icon never paints over the neighbouring letter or spills past the grid.
+- `src/modules/terminal/ghostty/gpu/cursorText.ts` (new), `src/modules/terminal/ghostty/gpu/shaders.ts`,
+  `src/modules/terminal/ghostty/gpu/ScreenUniform.ts`, `src/modules/terminal/ghostty/gpu/terminalVisuals.ts`,
+  `src/modules/terminal/ghostty/gpu/WebGpuTerminalSurface.ts`,
+  `src/modules/terminal/ghostty/webgl/WebGlCellRenderer.ts` (+ tests): the block cursor draws the character it
+  covers in the cursor-text colour in both renderers (both cells of a wide character), and only the ink inside
+  the block is recoloured, so a roomy glyph keeps its own colour past it; blink-hidden text stays hidden under
+  the cursor.
+- `src/modules/terminal/ghostty/webgl/WebGlCellRenderer.ts` (+ test): the WebGL fragment shaders use `highp`
+  (and `highp sampler2D`), because `lowp` collapsed ANSI colours on Mesa and WebKitGTK.
+- `src/modules/terminal/ghostty/gpu/textContrast.ts`,
+  `src/modules/terminal/ghostty/gpu/WebGpuTerminalSurface.ts`,
+  `src/modules/terminal/ghostty/webgl/WebGlTerminalSurface.ts` (+ tests): the text contrast curve is opt-in
+  through `localStorage["verta:terminal-text-contrast"]` and identical in both renderers; off by default so
+  they draw the same glyph pixels.
+- `src/modules/settings/store.ts`, `src/modules/terminal/backend/selection.ts`,
+  `src/modules/terminal/TerminalPane.tsx`, `src/settings/sections/GeneralSection.tsx`,
+  `src/modules/terminal/lib/terminalDiagnostics.ts`, `src/modules/i18n/messages.ts` (+ tests): the terminal
+  renderer setting offers Automatic, WebGPU and WebGL; Automatic and WebGPU draw with WebGPU and fall back to
+  WebGL where the webview has none, and the diagnostics readout reports the choice and why.
+- `src/modules/terminal/ghostty/webgl/WebGlPoolExhaustedError.ts` (new),
+  `src/modules/terminal/ghostty/webgl/WebGlTerminalRuntime.ts`,
+  `src/modules/terminal/ghostty/webgl/WebGlTerminalSurface.ts` (+ tests): the WebGL pool holds 12 visible panes
+  (was 5) and past that a pane shows a visible error and retry state instead of throwing; no retry is attempted
+  when no context is free, and attaching or becoming visible no longer throws.
+- `src/modules/terminal/ghostty/gpu/TerminalFit.ts`, both terminal surfaces (+ tests): a constant 14 px right
+  gutter keeps text clear of the overlay scrollbar in splits; a pane too narrow for two columns beside it still
+  gets two columns.
+
+
+**Rarely used terminal code loads on first use**
+
+- `src/modules/terminal/ghostty/gpu/builtin/lazyGlyphs.ts` (new),
+  `src/modules/terminal/ghostty/gpu/builtin/legacyComputing.ts`,
+  `src/modules/terminal/ghostty/gpu/builtin/blockElements.ts`,
+  `src/modules/terminal/ghostty/gpu/builtin/SpriteMask.ts`, `src/modules/terminal/ghostty/gpu/BuiltinGlyphs.ts`,
+  `src/modules/terminal/ghostty/gpu/GlyphRasterizer.ts`,
+  `src/modules/terminal/ghostty/webgl/WebGlGlyphAtlas.ts`, `src/lib/fonts.ts` (+ tests): the sextant, octant,
+  geometric-shape and Legacy Computing drawing code loads on first use. The code point ranges stay eager, a
+  glyph whose code has not arrived draws blank, and when it does `notifySymbolFontsChanged` bumps the symbol
+  epoch so both atlases rebuild; a code chunk that cannot load falls back to the font.
+- `src/modules/terminal/ghostty/search/GhosttySearchEngine.ts` (new),
+  `src/modules/terminal/ghostty/search/GhosttySearchController.ts` (+ tests): the search engine moved out of
+  the controller every surface owns; it loads on the first find, a restored query or a highlighted block
+  search, and the latest request made while it loads is replayed when it arrives.
+- `src/modules/terminal/ghostty/sessionDiagnostics.ts` (new),
+  `src/modules/terminal/ghostty/useGhosttyTerminalSession.ts`,
+  `src/modules/terminal/lib/terminalDiagnostics.ts` (+ tests): the session diagnostics and resource totals
+  moved out of the session hook behind `ghosttySessionsForDiagnostics()`.
+- `src/app/eager-budget.test.ts`, `src/app/dist-budget.test.ts`: the lazy glyph code, the search engine and the
+  session diagnostics are locked out of the session import graph and the startup chunks.
+
+
+**Terminal input: macOS input-only commits, queue headroom, and the shell chip**
+
+- `src/modules/terminal/ghostty/input/GhosttyInputController.ts` (+ tests): an `input` event that commits text
+  without a `beforeinput` (some macOS input methods, followed by a keyCode 229 keydown) is now delivered, and
+  an echo of the same edit through `beforeinput` and `input` is suppressed; a repeated key, a paste, a new
+  composition, focus return or blur starts a new edit.
+- `src/modules/terminal/lib/BoundedPtyWriter.ts`,
+  `src/modules/terminal/ghostty/useGhosttyTerminalSession.ts`,
+  `src/modules/terminal/ghostty/input/GhosttyInputController.ts` (+ tests): keystrokes and Ctrl+C get 8 KiB of
+  reserved queue headroom, so a large paste cannot make them drop, and a rejected write is reported.
+- `src/app/components/useSystemInfo.ts`, `src/app/components/WorkspaceInputBar.tsx`, `src/app/App.tsx` (+
+  test): the shell chip names the shell the active leaf runs, else the one chosen in Settings, else the
+  machine's default.
+
 </details>
 
 <details>
