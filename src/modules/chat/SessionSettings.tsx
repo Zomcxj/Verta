@@ -684,7 +684,7 @@ function ClaudeSettingsControls({
             .catch((failure: unknown) => setError(String(failure)));
         }}
       />
-      <ContextUsageChip sessionId={sessionId} tool="claude" running={running} />
+      <ContextUsageChip sessionId={sessionId} tool="claude" running={running} visible={visible} />
       {error === null ? null : (
         <span className="max-w-40 truncate text-destructive" title={error}>
           {error}
@@ -838,7 +838,7 @@ function OpencodeSettingsControls({
         levels={variants}
         onPick={(next) => apply({ variant: next })}
       />
-      <ContextUsageChip sessionId={sessionId} tool="opencode" running={running} />
+      <ContextUsageChip sessionId={sessionId} tool="opencode" running={running} visible={visible} />
       {error === null ? null : (
         <span className="max-w-40 truncate text-destructive" title={error}>
           {error}
@@ -860,14 +860,20 @@ function ContextUsageChip({
   sessionId,
   tool,
   running,
+  visible,
 }: {
   sessionId: string;
   tool: "opencode" | "claude";
   running: boolean;
+  visible: boolean;
 }) {
   const [usage, setUsage] = useState<ContextUsage | null>(() => readContextUsage(tool, sessionId));
 
   useEffect(() => {
+    // A hidden pane asks nothing: every chat tab stays mounted behind the active one, and this
+    // reading is a store read per tab (a transcript scan for claude, a service call for opencode)
+    // every ten or thirty seconds for a number nobody is looking at. Becoming visible reads again.
+    if (!visible) return;
     let cancelled = false;
     const read = () => {
       void native
@@ -875,7 +881,15 @@ function ContextUsageChip({
         .then((value) => {
           if (cancelled || value === null) return;
           writeContextUsage(tool, sessionId, value);
-          setUsage(value);
+          // The same reading comes back on most polls; keeping the object keeps the ring still.
+          setUsage((current) =>
+            current !== null &&
+            current.used === value.used &&
+            current.window === value.window &&
+            current.model === value.model
+              ? current
+              : value,
+          );
         })
         .catch(() => {
           // No service, no reading: the chip simply is not there.
@@ -888,7 +902,7 @@ function ContextUsageChip({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [sessionId, tool, running]);
+  }, [sessionId, tool, running, visible]);
 
   return usage === null ? null : <ContextUsageLabel usage={usage} />;
 }

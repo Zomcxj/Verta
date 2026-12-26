@@ -30,6 +30,12 @@ function ringTrigger(): string {
   return start === -1 || end === -1 ? "" : ring.slice(start, end);
 }
 
+/** The ContextUsageChip body, up to the next top-level function. */
+function chipBody(): string {
+  const start = settings.indexOf("function ContextUsageChip(");
+  return settings.slice(start, settings.indexOf("function ", start + 10));
+}
+
 describe("the context ring", () => {
   it("is a ring whose arc is how full the window is", () => {
     const ring = ringBody();
@@ -65,6 +71,16 @@ describe("the context ring", () => {
     const ring = settings.slice(start, settings.indexOf("function ", start + 10));
     expect(ring).toContain('percent >= 80');
     expect(ring).toContain("text-destructive");
+  });
+
+  it("asks nothing while the pane is hidden", () => {
+    // Every chat tab stays mounted behind the active one, so an ungated poll is one store read per
+    // tab every ten or thirty seconds - a transcript scan for claude, a service call for opencode -
+    // for a number nobody is looking at.
+    const chip = chipBody();
+    expect(chip).toContain("if (!visible) return;");
+    expect(chip).toMatch(/\}, \[sessionId, tool, running, visible\]\);/);
+    expect(settings.match(/<ContextUsageChip[^>]*visible=\{visible\}/g)?.length).toBe(2);
   });
 
   it("gives a select one down arrow, not two", () => {
