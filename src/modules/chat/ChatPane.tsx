@@ -5,7 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { type Attachment, type ConversationBlock, type ConversationPage, native, type QuestionAnswer, type SessionForm, type SessionPanel, type TurnStat } from "@/lib/native";
 import { cn } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";
-import { useT, type MessageKey } from "@/modules/i18n";
+import { useT } from "@/modules/i18n";
 import { runningSessionIds } from "@/modules/launcher/lib/sessions";
 import { useTerminalFont } from "@/modules/terminal/lib/useTerminalFont";
 import type { ChatTab } from "@/modules/tabs";
@@ -19,13 +19,13 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
-import { Spinner } from "@/components/ui/spinner";
 import { BlockView, MachinerySummary } from "./BlockView";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
 import { QuestionRail } from "./QuestionRail";
 import { PermissionCards } from "./PermissionCards";
 import { SessionSettings } from "./SessionSettings";
+import { BREWING, TurnClock } from "./TurnClock";
 import { applyClaudeLine, applyEvent, applyPiRecord, emptyLive, type LiveState, readChatEvent } from "./lib/live";
 import { applyCodexRecord, codexQuestionForm } from "./lib/codexLive";
 import { mountCodexPanel } from "./lib/codexWriter";
@@ -49,25 +49,6 @@ const NO_RUNS: ReadonlySet<string> = new Set();
 /** How many messages one read brings back. A message expands fully, so the blocks can outnumber it. */
 const PAGE = 60;
 
-/**
- * What the pane says it is doing, in turn.
- *
- * One phrase per turn would leave a long turn saying "brewing" for five minutes, so the phrase
- * moves on every quarter of a minute. A turn starts at a random one of them: two turns in a row
- * that both said "brewing" would look like the pane had stopped paying attention.
- */
-const BREWING = [
-  "chat.brewing.2",
-  "chat.brewing.3",
-  "chat.brewing.4",
-  "chat.brewing.5",
-  "chat.brewing.6",
-  "chat.brewing.7",
-  "chat.brewing.8",
-  "chat.brewing.9",
-  "chat.brewing.10",
-] as const satisfies readonly MessageKey[];
-const BREWING_EVERY_MS = 15_000;
 /** How close to the top counts as asking for the page above. */
 const LOAD_MORE_PX = 64;
 /** A first guess per block, replaced by the real height as soon as it is drawn. */
@@ -259,7 +240,6 @@ export function ChatPane({
   const streamWindow = useRef({ first: 0, textFirst: 0, last: 0 });
   /** How much of each streamed block has been seen, so a re-render is not read as new words. */
   const streamedSizes = useRef(new Map<string, number>());
-  const [turnClock, setTurnClock] = useState(0);
   /**
    * What each turn of the session came to, read from the store.
    *
@@ -443,9 +423,6 @@ export function ChatPane({
     },
     [t],
   );
-  /** How long the turn has been going, read against the clock that ticks every second. */
-  const elapsedMs = Math.max(0, turnClock - (turnStart.current ?? turnClock));
-
   /** Opening a run is a decision about that run, so the mode buttons do not need to be touched. */
   const toggleRun = useCallback(
     (key: string) => {
@@ -894,14 +871,8 @@ export function ChatPane({
     wasRunning.current = true;
   }, [live.running, resync, tab.tool, reloadTurns]);
 
-  // A second between reads is what the elapsed figure needs to move; the turn itself is not
-  // polled for anything.
-  useEffect(() => {
-    if (!live.running) return;
-    setTurnClock(Date.now());
-    const timer = window.setInterval(() => setTurnClock(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, [live.running]);
+  // The running turn's elapsed figure is read from TurnClock, which keeps its own one-second
+  // clock: ticking here re-rendered the whole transcript once a second for the duration of a turn.
 
   /**
    * Time the turn's writing, not its waiting.
@@ -1609,23 +1580,7 @@ export function ChatPane({
         {/* The turn that is running: what it is doing now, and for how long. The line for a turn
             that has ended sits under its own answer, in the list above. */}
         {blocks.length > 0 && live.running ? (
-          <p
-            data-chat-turn-clock=""
-            className="flex items-center gap-1.5 pt-1 pb-2 text-[11px] font-semibold text-muted-foreground"
-          >
-            <Spinner aria-label={t("chat.waiting")} className="size-3 text-muted-foreground" />
-            <span>
-              {t("chat.turnWaiting", {
-                phrase: t(
-                  BREWING[
-                    (brewing.current + Math.floor(elapsedMs / BREWING_EVERY_MS)) %
-                      BREWING.length
-                  ] ?? BREWING[0],
-                ),
-                elapsed: elapsedLabel(elapsedMs),
-              })}
-            </span>
-          </p>
+          <TurnClock startedAt={turnStart.current} brewing={brewing.current} />
         ) : null}
         {stopped ? (
           <p data-chat-stopped="" className="pt-1 pb-2 text-[10px] text-muted-foreground">
