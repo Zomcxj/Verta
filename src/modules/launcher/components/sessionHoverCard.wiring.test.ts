@@ -15,7 +15,10 @@ import { describe, expect, it } from "vitest";
  *
  * Read as text, the way the other wiring tests here do: this repository renders no components.
  */
-const list = readFileSync(new URL("./SessionList.tsx", import.meta.url), "utf8");
+const list = readFileSync(
+  new URL("./SessionList.tsx", import.meta.url),
+  "utf8",
+);
 const card = readFileSync(
   new URL("./SessionHoverCard.tsx", import.meta.url),
   "utf8",
@@ -52,7 +55,9 @@ describe("the session hover card", () => {
     // The card steps aside for nothing now: renaming happens in the agent's own terminal, so a row
     // is never a text field and there is no state that has to keep the card away.
     expect(list).not.toContain("isRenaming");
-    expect(list).toMatch(/const showCard = hovered !== null && hoveredSession !== null;/);
+    expect(list).toMatch(
+      /const showCard = hovered !== null && hoveredSession !== null;/,
+    );
   });
 
   it("reads the session from the same block the dialog draws", () => {
@@ -80,7 +85,9 @@ describe("the session hover card", () => {
     // events, or it would keep itself open.
     expect(card).not.toContain("maxChildren");
     expect(card).not.toContain("origin=");
-    expect(card).toMatch(/<SessionFacts session=\{session\} subagents=\{NO_SUBAGENTS\} \/>/);
+    expect(card).toMatch(
+      /<SessionFacts session=\{session\} subagents=\{NO_SUBAGENTS\} \/>/,
+    );
     expect(dialog).toMatch(
       /<SessionFacts\s+session=\{session\}\s+subagents=\{subagents\}\s+record\s*\/>/,
     );
@@ -103,5 +110,19 @@ describe("the session hover card", () => {
     // cannot.
     expect(panel).toMatch(/subagentsByParent\(sessions\)/);
     expect(panel).toMatch(/subagentsOf\(sessions, infoSession\)/);
+  });
+
+  it("clears the card when the pointer leaves the window or focus leaves the list", () => {
+    // Moving off the window's left edge (right beside the sidebar) can skip the list's own
+    // pointerleave in WebView2, and keyboard focus leaving the list has no pointer event at all.
+    expect(list).toContain(
+      'document.documentElement.addEventListener("pointerleave", clearRow)',
+    );
+    expect(list).toContain(
+      'document.documentElement.addEventListener("mouseleave", clearRow)',
+    );
+    expect(list).toContain('window.addEventListener("blur", clearRow)');
+    expect(list).toContain("onMouseLeave={clearRow}");
+    expect(list).toMatch(/onBlur=\{/);
   });
 });

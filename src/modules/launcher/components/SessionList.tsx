@@ -6,19 +6,20 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import { cn } from "@/lib/utils";
-import {
-  AgentStateMarquee,
-  type AgentStateDot as AgentState,
-} from "@/modules/terminal/AgentStateDot";
 import { useLanguage, useT } from "@/modules/i18n";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import type { SessionListDensity } from "@/modules/settings/store";
-import { AgentIcon } from "../lib/agentIcon";
+import {
+  type AgentStateDot as AgentState,
+  AgentStateMarquee,
+} from "@/modules/terminal/AgentStateDot";
 import { Tick02Icon } from "@hugeicons/core-free-icons";
-import { memo, useCallback, useEffect, useId, useRef, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { parentCountKey } from "../lib/sessionInfo";
+import { memo, useCallback, useEffect, useId, useRef, useState } from "react";
+import { AgentIcon } from "../lib/agentIcon";
+import type { CardAnchor } from "../lib/cardPlacement";
 import { type SessionKey, sessionKey } from "../lib/selection";
+import { parentCountKey } from "../lib/sessionInfo";
 import {
   lastTalkedDayLabel,
   statsOf,
@@ -27,7 +28,6 @@ import {
 } from "../lib/sessionStats";
 import type { AgentSession } from "../lib/types";
 import { SessionHoverCard } from "./SessionHoverCard";
-import type { CardAnchor } from "../lib/cardPlacement";
 
 /** Everything the context-menu items need. Paths are computed by the UI: a relative
  *  path against the session cwd's parent is meaningless, so it is resolved against the
@@ -113,6 +113,9 @@ export const SessionList = memo(function SessionList({
   }, []);
   // A scroll under a stationary pointer moves the row the card is anchored to: the card follows it,
   // in the capture phase so any scrolling ancestor counts.
+  // Leaving the window off the left edge (where the sidebar meets the window border) or losing
+  // window focus can skip the list's own `pointerleave`, leaving the card stuck until the pointer
+  // comes back through the list. Clearing on document/window leave and blur closes that gap.
   useEffect(() => {
     if (hovered === null) return;
     const follow = () => {
@@ -124,11 +127,17 @@ export const SessionList = memo(function SessionList({
     };
     window.addEventListener("scroll", follow, true);
     window.addEventListener("resize", follow);
+    window.addEventListener("blur", clearRow);
+    document.documentElement.addEventListener("pointerleave", clearRow);
+    document.documentElement.addEventListener("mouseleave", clearRow);
     return () => {
       window.removeEventListener("scroll", follow, true);
       window.removeEventListener("resize", follow);
+      window.removeEventListener("blur", clearRow);
+      document.documentElement.removeEventListener("pointerleave", clearRow);
+      document.documentElement.removeEventListener("mouseleave", clearRow);
     };
-  }, [hovered]);
+  }, [hovered, clearRow]);
   if (sessions.length === 0) {
     return (
       <div
@@ -163,6 +172,12 @@ export const SessionList = memo(function SessionList({
       // The pointer leaving the list is what closes the card: clearing it row by row would blink it
       // every time the pointer crossed the two-pixel gap between two rows.
       onPointerLeave={clearRow}
+      onMouseLeave={clearRow}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          clearRow();
+        }
+      }}
     >
       {sessions.map((session) => (
         <SessionButton
@@ -182,7 +197,9 @@ export const SessionList = memo(function SessionList({
           }
           onHover={hoverRow}
           describedBy={
-            showCard && hovered?.key === sessionKey(session) ? cardId : undefined
+            showCard && hovered?.key === sessionKey(session)
+              ? cardId
+              : undefined
           }
         />
       ))}
@@ -202,7 +219,6 @@ function rowAnchor(el: HTMLElement): CardAnchor {
   const rect = el.getBoundingClientRect();
   return { top: rect.top, left: rect.left, right: rect.right };
 }
-
 
 const SessionButton = memo(function SessionButton({
   session,
@@ -355,9 +371,7 @@ const SessionButton = memo(function SessionButton({
               {t("launcher.open")}
             </ContextMenuItem>
             {actions.onWorktree ? (
-              <ContextMenuItem
-                onSelect={() => actions.onWorktree?.(session)}
-              >
+              <ContextMenuItem onSelect={() => actions.onWorktree?.(session)}>
                 {t("launcher.worktree")}
               </ContextMenuItem>
             ) : null}
