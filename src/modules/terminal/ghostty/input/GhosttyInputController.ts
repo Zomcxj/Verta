@@ -1,16 +1,15 @@
+import { TerminalInputProxy } from "@/modules/terminal/ghostty/input/TerminalInputProxy";
+import { TerminalNativeSelection } from "@/modules/terminal/ghostty/input/TerminalNativeSelection";
 import { terminalReadlineSequence } from "@/modules/terminal/lib/keymap";
 import { pasteableTerminalText } from "@/modules/terminal/lib/terminalClipboard";
 import {
   Key,
   KeyAction,
-  Mods,
   type KeyEvent,
+  Mods,
 } from "@verta/ghostty-core/protocol";
 import type { GhosttyTerminalModelApi } from "../GhosttyTerminalModel";
 import { encodeTerminalPaste } from "./terminalInputEncoding";
-
-import { TerminalInputProxy } from "@/modules/terminal/ghostty/input/TerminalInputProxy";
-import { TerminalNativeSelection } from "@/modules/terminal/ghostty/input/TerminalNativeSelection";
 
 const DUPLICATE_INPUT_WINDOW_MS = 75;
 
@@ -184,7 +183,12 @@ function macOSFunctionKey(
   }
 }
 
-type InputSource = "keydown" | "beforeinput" | "composition" | "paste";
+type InputSource =
+  | "keydown"
+  | "beforeinput"
+  | "input"
+  | "composition"
+  | "paste";
 
 export type GhosttyInputControllerOptions = {
   readonly model: GhosttyTerminalModelApi;
@@ -239,7 +243,8 @@ export class GhosttyInputController {
       : null;
     options.input.addEventListener("keydown", this.handleKeyDown);
     options.input.addEventListener("keyup", this.handleKeyUp);
-    options.input.addEventListener("beforeinput", this.handleBeforeInput);
+    options.input.addEventListener("beforeinput", this.handleTextInput);
+    options.input.addEventListener("input", this.handleTextInput);
     options.input.addEventListener(
       "compositionstart",
       this.handleCompositionStart,
@@ -258,6 +263,7 @@ export class GhosttyInputController {
 
   paste(text: string): void {
     if (this.disposed || !text) return;
+    this.lastData = "";
     this.nativeSelection?.reset();
     if (this.options.onPaste?.(text)) return;
     this.emitText(
@@ -276,7 +282,8 @@ export class GhosttyInputController {
     const { input, pointerTarget } = this.options;
     input.removeEventListener("keydown", this.handleKeyDown);
     input.removeEventListener("keyup", this.handleKeyUp);
-    input.removeEventListener("beforeinput", this.handleBeforeInput);
+    input.removeEventListener("beforeinput", this.handleTextInput);
+    input.removeEventListener("input", this.handleTextInput);
     input.removeEventListener("compositionstart", this.handleCompositionStart);
     input.removeEventListener("compositionend", this.handleCompositionEnd);
     input.removeEventListener("paste", this.handlePaste);
@@ -301,6 +308,7 @@ export class GhosttyInputController {
       return;
 
     if (isPasteShortcut(event, this.isMac)) {
+      this.lastData = "";
       consume(event);
       void pasteableTerminalText().then((text) => {
         if (text) this.paste(text);
@@ -388,6 +396,7 @@ export class GhosttyInputController {
   }
 
   private readonly handleKeyUp = (event: KeyboardEvent): void => {
+    if (event.key === this.lastData) this.lastData = "";
     const pressed = this.pressedKeys.get(event.code);
     if (!pressed) return;
     this.pressedKeys.delete(event.code);
@@ -404,8 +413,16 @@ export class GhosttyInputController {
     }
   };
 
-  private readonly handleBeforeInput = (event: InputEvent): void => {
+  private readonly handleTextInput = (event: InputEvent): void => {
     if (this.composing || event.isComposing) return;
+    if (event.type === "input") {
+      // Some macOS input methods commit text without beforeinput, then
+      // send a keyCode 229 keydown that belongs to the IME.
+      if (this.isMac && event.inputType === "insertText" && event.data) {
+        this.emitText(event.data, "input", true, true, true);
+      }
+      return;
+    }
     let data: string | null = null;
     switch (event.inputType) {
       case "insertText":
@@ -443,6 +460,7 @@ export class GhosttyInputController {
   };
 
   private readonly handleCompositionStart = (): void => {
+    this.lastData = "";
     this.composing = true;
   };
 
@@ -466,6 +484,7 @@ export class GhosttyInputController {
   };
 
   private readonly handleBlur = (): void => {
+    this.lastData = "";
     this.pressedKeys.clear();
     this.composing = false;
     if (this.options.model.modes().focusReporting) {
@@ -640,17 +659,21 @@ export class GhosttyInputController {
   ): void {
     if (this.disposed) return;
     const now = performance.now();
+    // A key or composition may echo through beforeinput and then input.
+    // A fresh keydown always starts a new edit, even for the same character.
     if (
       deduplicate &&
-      source !== this.lastSource &&
+      (source === "beforeinput" || source === "input") &&
+      this.lastSource !== "input" &&
+      this.lastSource !== source &&
       data === this.lastData &&
       now - this.lastDataAt < DUPLICATE_INPUT_WINDOW_MS
     ) {
-      this.lastData = "";
-      this.lastSource = null;
+      this.lastSource = source;
       return;
     }
-    this.lastData = data;
+    // A paste is an independent edit. Never retain it as a possible key echo.
+    this.lastData = deduplicate ? data : "";
     this.lastSource = source;
     this.lastDataAt = now;
     if (editableText && this.options.onText?.(data)) return;

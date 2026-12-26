@@ -1,5 +1,5 @@
-import type { GhosttyTerminalModelApi } from "@/modules/terminal/ghostty/GhosttyTerminalModel";
 import { readFile } from "node:fs/promises";
+import type { GhosttyTerminalModelApi } from "@/modules/terminal/ghostty/GhosttyTerminalModel";
 import { VertaGhostty } from "@verta/ghostty-core/adapted";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeElement, FakeTextArea } from "./fakeTextArea";
@@ -19,7 +19,9 @@ import {
  */
 describe("isPasteShortcut", () => {
   it("takes Ctrl+V and Ctrl+Shift+V on Windows and Linux", () => {
-    expect(isPasteShortcut(keyboardEvent({ code: "KeyV", ctrlKey: true }), false)).toBe(true);
+    expect(
+      isPasteShortcut(keyboardEvent({ code: "KeyV", ctrlKey: true }), false),
+    ).toBe(true);
     expect(
       isPasteShortcut(
         keyboardEvent({ code: "KeyV", ctrlKey: true, shiftKey: true }),
@@ -29,22 +31,35 @@ describe("isPasteShortcut", () => {
   });
 
   it("leaves Ctrl+C, Ctrl+A and a bare V alone", () => {
-    expect(isPasteShortcut(keyboardEvent({ code: "KeyC", ctrlKey: true }), false)).toBe(false);
-    expect(isPasteShortcut(keyboardEvent({ code: "KeyA", ctrlKey: true }), false)).toBe(false);
+    expect(
+      isPasteShortcut(keyboardEvent({ code: "KeyC", ctrlKey: true }), false),
+    ).toBe(false);
+    expect(
+      isPasteShortcut(keyboardEvent({ code: "KeyA", ctrlKey: true }), false),
+    ).toBe(false);
     expect(isPasteShortcut(keyboardEvent({ code: "KeyV" }), false)).toBe(false);
   });
 
   it("keeps Alt+V and Win+V for the program and the system", () => {
     // AltGr arrives as Ctrl+Alt, and Win+V is the system clipboard history.
     expect(
-      isPasteShortcut(keyboardEvent({ code: "KeyV", ctrlKey: true, altKey: true }), false),
+      isPasteShortcut(
+        keyboardEvent({ code: "KeyV", ctrlKey: true, altKey: true }),
+        false,
+      ),
     ).toBe(false);
-    expect(isPasteShortcut(keyboardEvent({ code: "KeyV", metaKey: true }), false)).toBe(false);
+    expect(
+      isPasteShortcut(keyboardEvent({ code: "KeyV", metaKey: true }), false),
+    ).toBe(false);
   });
 
   it("stays Cmd+V on macOS, where Ctrl+V is a control character", () => {
-    expect(isPasteShortcut(keyboardEvent({ code: "KeyV", metaKey: true }), true)).toBe(true);
-    expect(isPasteShortcut(keyboardEvent({ code: "KeyV", ctrlKey: true }), true)).toBe(false);
+    expect(
+      isPasteShortcut(keyboardEvent({ code: "KeyV", metaKey: true }), true),
+    ).toBe(true);
+    expect(
+      isPasteShortcut(keyboardEvent({ code: "KeyV", ctrlKey: true }), true),
+    ).toBe(false);
   });
 });
 
@@ -512,9 +527,9 @@ describe("GhosttyInputController", () => {
 describe("macOS fn navigation keys", () => {
   function fnHarness(isMac: boolean) {
     const input = new FakeTextArea();
-    const encodeKey = vi.fn<(event: { key: number; code?: string }) => Uint8Array>(
-      () => new Uint8Array([1]),
-    );
+    const encodeKey = vi.fn<
+      (event: { key: number; code?: string }) => Uint8Array
+    >(() => new Uint8Array([1]));
     const controller = new GhosttyInputController({
       model: { ...inputModel(), encodeKey },
       input: input as unknown as HTMLTextAreaElement,
@@ -558,9 +573,9 @@ describe("numpad with Num Lock off", () => {
   function numpadHarness() {
     const input = new FakeTextArea();
     const onData = vi.fn<(bytes: Uint8Array) => void>();
-    const encodeKey = vi.fn<(event: { key: number; utf8?: string }) => Uint8Array>(
-      () => new Uint8Array([1]),
-    );
+    const encodeKey = vi.fn<
+      (event: { key: number; utf8?: string }) => Uint8Array
+    >(() => new Uint8Array([1]));
     const controller = new GhosttyInputController({
       model: { ...inputModel(), encodeKey },
       input: input as unknown as HTMLTextAreaElement,
@@ -598,7 +613,9 @@ describe("numpad with Num Lock off", () => {
             | { key: number }
             | undefined;
           const h2 = numpadHarness();
-          h2.input.dispatchEvent(keyboardEvent({ key: expected, code: expected }));
+          h2.input.dispatchEvent(
+            keyboardEvent({ key: expected, code: expected }),
+          );
           const want = h2.encodeKey.mock.calls[0]?.[0] as
             | { key: number }
             | undefined;
@@ -634,6 +651,177 @@ describe("numpad with Num Lock off", () => {
     } finally {
       h.controller.dispose();
     }
+  });
+});
+
+type TextStep =
+  | ["keydown" | "keyup", Partial<KeyboardEvent>]
+  | ["compositionstart" | "compositionupdate" | "compositionend", string?]
+  | ["beforeinput" | "input", string, string?];
+
+/** Replays the DOM event sequences real keyboards and input methods produce. */
+function textHarness(
+  over: { isMac?: boolean; onPaste?: (text: string) => boolean } = {},
+) {
+  const input = new FakeTextArea();
+  const sent: string[] = [];
+  const model = {
+    ...inputModel(),
+    encodeKey: (event: { utf8?: string }) =>
+      new TextEncoder().encode(event.utf8 ?? ""),
+  } as unknown as GhosttyTerminalModelApi;
+  const controller = new GhosttyInputController({
+    model,
+    input: input as unknown as HTMLTextAreaElement,
+    pointerTarget: new FakeElement() as unknown as HTMLElement,
+    cellSize: () => ({ width: 10, height: 20 }),
+    gridShiftY: () => 0,
+    isMac: over.isMac ?? false,
+    onPaste: over.onPaste,
+    onCopy: () => false,
+    onData: (bytes) => sent.push(new TextDecoder().decode(bytes)),
+  });
+  const play = (steps: readonly TextStep[]) => {
+    for (const [type, a, b] of steps) {
+      if (type === "keydown" || type === "keyup") {
+        input.dispatchEvent(keyboardEvent(a as Partial<KeyboardEvent>, type));
+      } else if (type === "beforeinput" || type === "input") {
+        input.dispatchEvent(
+          Object.assign(
+            new Event(type, { cancelable: type === "beforeinput" }),
+            {
+              inputType: b ?? "insertText",
+              data: a,
+              isComposing: false,
+            },
+          ),
+        );
+      } else {
+        input.dispatchEvent(Object.assign(new Event(type), { data: a ?? "" }));
+      }
+    }
+  };
+  return { input, controller, play, text: () => sent.join("") };
+}
+
+describe("text input traces", () => {
+  let h: ReturnType<typeof textHarness>;
+  afterEach(() => h.controller.dispose());
+
+  it.each(["beforeinput", "input"] as const)(
+    "keeps overlapping Doubao commits delivered by %s before keydown",
+    (type) => {
+      h = textHarness({ isMac: true });
+      const typed = "qwer1234qqqq";
+      for (const character of typed)
+        h.play([
+          [type, character],
+          ["keydown", { key: character, code: "", keyCode: 229 }],
+        ]);
+      for (const character of typed)
+        h.play([["keyup", { key: character, code: "", keyCode: 229 }]]);
+      expect(h.text()).toBe(typed);
+    },
+  );
+
+  it("emits one character per macOS key or composition even with both input events", () => {
+    h = textHarness({ isMac: true });
+    for (let i = 0; i < 2; i++)
+      h.play([
+        ["keydown", { key: "q", code: "KeyQ", keyCode: 81 }],
+        ["beforeinput", "q"],
+        ["input", "q"],
+        ["keyup", { key: "q", code: "KeyQ", keyCode: 81 }],
+      ]);
+    h.play([
+      ["compositionstart"],
+      ["input", "n"],
+      ["compositionend", "你"],
+      ["beforeinput", "你"],
+      ["input", "你"],
+    ]);
+    expect(h.text()).toBe("qq你");
+  });
+
+  it.each(["input", "beforeinput"] as const)(
+    "keeps an identical %s commit after the preceding key was released",
+    (type) => {
+      h = textHarness({ isMac: type === "input" });
+      h.play([
+        ["keydown", { key: "q", code: "KeyQ", keyCode: 81 }],
+        ["keyup", { key: "q", code: "KeyQ", keyCode: 81 }],
+        [type, "q"],
+        ["keydown", { key: "q", code: "", keyCode: 229 }],
+      ]);
+      expect(h.text()).toBe("qq");
+    },
+  );
+
+  it("keeps a keystroke identical to the preceding paste", () => {
+    h = textHarness({ isMac: true });
+    h.controller.paste("q");
+    h.play([
+      ["keydown", { key: "q", code: "KeyQ", keyCode: 81 }],
+      ["beforeinput", "q"],
+      ["input", "q"],
+    ]);
+    expect(h.text()).toBe("qq");
+  });
+
+  it.each(["direct", "beforeinput"] as const)(
+    "keeps the next input after a prompt handles a %s paste",
+    (source) => {
+      const onPaste = vi.fn(() => true);
+      h = textHarness({ isMac: true, onPaste });
+      h.play([["keydown", { key: "q", code: "KeyQ", keyCode: 81 }]]);
+      if (source === "direct") h.controller.paste("prompt");
+      else h.play([["beforeinput", "prompt", "insertFromPaste"]]);
+      h.play([["input", "q"]]);
+      expect(onPaste).toHaveBeenCalledExactlyOnceWith("prompt");
+      expect(h.text()).toBe("qq");
+    },
+  );
+
+  it("starts a separate commit after focus returns or a new composition starts", () => {
+    h = textHarness({ isMac: true });
+    h.play([["keydown", { key: "q", code: "KeyQ", keyCode: 81 }]]);
+    h.input.dispatchEvent(new Event("blur"));
+    h.input.dispatchEvent(new Event("focus"));
+    h.play([["input", "q"]]);
+    expect(h.text()).toBe("qq");
+    h.play([["compositionstart"], ["compositionend", "q"]]);
+    expect(h.text()).toBe("qqq");
+    h.play([
+      ["beforeinput", "q"],
+      ["input", "q"],
+    ]);
+    expect(h.text()).toBe("qqq");
+  });
+
+  it("ignores input notifications for paste, deletion and preedit", () => {
+    h = textHarness({ isMac: true });
+    h.input.dispatchEvent(
+      Object.assign(new Event("input"), {
+        inputType: "insertText",
+        data: "preedit",
+        isComposing: true,
+      }),
+    );
+    h.play([
+      ["input", "pasted", "insertFromPaste"],
+      ["input", "removed", "deleteContentBackward"],
+      ["input", "transient", "insertCompositionText"],
+    ]);
+    expect(h.text()).toBe("");
+  });
+
+  it("keeps the input-only fallback scoped to macOS", () => {
+    h = textHarness({ isMac: false });
+    h.play([
+      ["input", "ignored"],
+      ["beforeinput", "committed"],
+    ]);
+    expect(h.text()).toBe("committed");
   });
 });
 
