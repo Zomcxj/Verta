@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
 
@@ -701,6 +703,7 @@ fn modified_ms(file: &Path) -> Option<i64> {
 const MAX_HEADER_BYTES: u64 = 16 * 1024;
 
 /// Where a session id actually lives, proved by the same scan the list uses.
+#[derive(Clone)]
 struct Located {
     file: PathBuf,
     /// A top-level session owns `<stem>/`: its subagent runs and its forks.
@@ -779,6 +782,19 @@ fn session_id_of(file: &Path) -> Option<String> {
 }
 
 fn locate(root: &Path, id: &str) -> Result<Located, String> {
+    let key = (root.to_path_buf(), id.to_string());
+    if let Some(hit) = located_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key).cloned())
+    {
+        // The cached file has to still be there and still declare this id: the panel reads the
+        // same session every four seconds, but a session deleted, moved or replaced between two
+        // reads must be found again by the scan rather than answered from the cache.
+        if hit.file.is_file() && session_id_of(&hit.file).as_deref() == Some(id) {
+            return Ok(hit);
+        }
+    }
     for project_dir in session_directories(root)? {
         for (file, _parent) in session_files(&project_dir) {
             if session_id_of(&file).as_deref() != Some(id) {
@@ -795,13 +811,43 @@ fn locate(root: &Path, id: &str) -> Result<Located, String> {
                 let candidate = file.with_extension("");
                 candidate.is_dir().then_some(candidate)
             };
-            return Ok(Located {
+            let located = Located {
                 file,
                 owned_directory,
-            });
+            };
+            remember_located(key, located.clone());
+            return Ok(located);
         }
     }
+    forget_located(&key);
     Err(format!("pi 里找不到会话 {id}"))
+}
+
+/// Where each session id was last found, so the panel's four-second read does not walk every
+/// session file in the store to read its first line again.
+///
+/// `locate` is a full scan by nature: it reads the header of every session file until the id
+/// matches. A reader with a few hundred sessions paid that on every poll.
+fn located_cache() -> &'static Mutex<HashMap<(PathBuf, String), Located>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), Located>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_located(key: (PathBuf, String), located: Located) {
+    let Ok(mut cache) = located_cache().lock() else {
+        return;
+    };
+    // A bound, so an app that has opened many sessions cannot grow this without end.
+    if cache.len() >= 256 {
+        cache.clear();
+    }
+    cache.insert(key, located);
+}
+
+fn forget_located(key: &(PathBuf, String)) {
+    if let Ok(mut cache) = located_cache().lock() {
+        cache.remove(key);
+    }
 }
 
 #[cfg(test)]
@@ -1055,6 +1101,45 @@ mod tests {
             "the shared artifact directory is never a target"
         );
         assert!(!exists_at(root.path(), "01a095c6").expect("exists"));
+    }
+
+    #[test]
+    fn locating_a_session_is_not_answered_from_a_stale_cache() {
+        // The panel reads the same session every four seconds, and `locate` is a full scan by
+        // nature: it reads the header of every session file in the store until the id matches.
+        // The cache that saves that walk must still notice a file that went away or changed.
+        let root = tempfile::tempdir().expect("temp dir");
+        let project = root.path().join("--F--VibeCoding_workspace-ModelHarbor--");
+        let stem = "2026-09-12T13-20-04-533Z_01a095c6";
+        let file = write_session(&project, stem, "01a095c6");
+
+        assert_eq!(session_path(root.path(), "01a095c6").expect("found"), file);
+        assert_eq!(
+            session_path(root.path(), "01a095c6").expect("read again"),
+            file
+        );
+
+        // Deleted between two reads: the cached path is gone, so the answer is "not here".
+        std::fs::remove_file(&file).expect("remove");
+        assert!(!exists_at(root.path(), "01a095c6").expect("exists"));
+
+        // A file that now declares another session is not taken for this one.
+        write_session(&project, stem, "01a095c6");
+        assert_eq!(session_path(root.path(), "01a095c6").expect("back"), file);
+        write_file(
+            &project,
+            &format!("{stem}.jsonl"),
+            "{\"type\":\"session\",\"version\":3,\"id\":\"01a0ffff\",\"cwd\":\"/x\"}\n",
+        );
+        assert!(!exists_at(root.path(), "01a095c6").expect("exists"));
+
+        // Moved to another project directory: the scan finds it where it now lives.
+        std::fs::remove_file(&file).expect("remove");
+        let moved = write_session(&root.path().join("--F--other--"), stem, "01a095c6");
+        assert_eq!(
+            session_path(root.path(), "01a095c6").expect("moved"),
+            moved
+        );
     }
 
     #[test]
