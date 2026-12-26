@@ -11,7 +11,12 @@ const SUMMARY_CHARS = 120;
  */
 const TOOL_TEXT_CHARS = 20_000;
 
-/** The first line of `text`, cut to `max` characters. */
+/**
+ * The first line of `text`, cut to `max` characters.
+ *
+ * Counted in code points, the way `clampForDisplay` cuts: a cut between the halves of a surrogate
+ * pair would leave a broken character at the end of the summary.
+ */
 function firstLine(
   text: string | null | undefined,
   max = SUMMARY_CHARS,
@@ -19,7 +24,8 @@ function firstLine(
   if (!text) return "";
   const line = text.split("\n").find((candidate) => candidate.trim() !== "") ?? "";
   const trimmed = line.trim();
-  return trimmed.length > max ? `${trimmed.slice(0, max)}…` : trimmed;
+  const points = Array.from(trimmed);
+  return points.length > max ? `${points.slice(0, max).join("")}…` : trimmed;
 }
 
 /**
