@@ -1,5 +1,5 @@
-import { afterEach, expect, it, vi } from "vitest";
 import { recordTerminalResources } from "@/modules/terminal/lib/terminalDiagnostics";
+import { afterEach, expect, it, vi } from "vitest";
 
 const bridge = vi.hoisted(() => ({ listeners: new Set<() => void>() }));
 vi.mock("@/modules/terminal/ghostty/windowPresentation", () => ({
@@ -19,7 +19,7 @@ vi.mock("@/modules/terminal/ghostty/gpu/WebGpuTerminalRuntime", () => ({
 vi.mock("@/modules/terminal/ghostty/webgl/WebGlTerminalRuntime", () => ({
   webGlTerminalRuntimeDiagnostics: () => null,
 }));
-vi.mock("@/modules/terminal/ghostty/useGhosttyTerminalSession", () => ({
+vi.mock("@/modules/terminal/ghostty/sessionDiagnostics", () => ({
   ghosttySessionResourceTotals: () => ({}),
   ghosttySessionDiagnostics: () => [],
 }));

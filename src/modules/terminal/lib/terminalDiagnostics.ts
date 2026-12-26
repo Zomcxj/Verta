@@ -5,7 +5,7 @@ import { webGpuTerminalRuntimeDiagnostics } from "@/modules/terminal/ghostty/gpu
 import {
   ghosttySessionDiagnostics,
   ghosttySessionResourceTotals,
-} from "@/modules/terminal/ghostty/useGhosttyTerminalSession";
+} from "@/modules/terminal/ghostty/sessionDiagnostics";
 import { webGlTerminalRuntimeDiagnostics } from "@/modules/terminal/ghostty/webgl/WebGlTerminalRuntime";
 import {
   subscribeWindowPresentation,
