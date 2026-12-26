@@ -15,6 +15,7 @@ Details are collapsed by date: the date itself is the summary of the collapsed b
 **The transcript draws each block through a memo, so a streaming answer stops redrawing every other row**
 
 - `src/modules/chat/BlockView.tsx`, `src/modules/chat/ChatPane.tsx` (+ test): `BlockView` is memoised and the pane hands it one `source` object built with `useMemo` instead of a fresh `{ tool, sessionId }` per render; while an answer streamed, every keystroke re-rendered every `BlockView` on screen because the inline source made each comparison a miss.
+- `src/modules/chat/ChatPane.tsx` (+ test): the `agent_panel` poll runs every eight seconds while the session has no background work and keeps the four-second period once it has some; a session with nothing running can only gain a job with its next turn, which already asks once on its own, so the fast read was reading a transcript on disk twice as often as it could change.
 
 </details>
 

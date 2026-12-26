@@ -35,12 +35,21 @@ describe("the settings strip asks nothing for a hidden pane", () => {
   });
 
   it("keeps the panel poll on a visible pane only", () => {
-    // The four-second `agent_panel` read: a hidden tab reading another session's transcript every
-    // four seconds is work for rows nobody is looking at.
-    const at = pane.indexOf("setInterval(load, 4000)");
+    // The `agent_panel` read: a hidden tab reading another session's transcript every few seconds is
+    // work for rows nobody is looking at.
+    const at = pane.indexOf("setInterval(load, period)");
     expect(at).toBeGreaterThan(-1);
     const region = pane.slice(pane.lastIndexOf("useEffect(", at), at);
     expect(region).toContain("if (!visible) return;");
     expect(region).toContain(".agentPanel(");
+  });
+
+  it("polls less often when the session has no background work", () => {
+    // A session with nothing running can only gain a job with its next turn, and a turn that ends
+    // asks once on its own. Only a session that has work needs the fast poll.
+    const at = pane.indexOf("setInterval(load, period)");
+    const region = pane.slice(pane.lastIndexOf("useEffect(", at), at);
+    expect(region).toContain("const period = hasJobs ? 4000 : 8000;");
+    expect(region).toContain("const hasJobs = (jobsPanel?.jobs.length ?? 0) > 0;");
   });
 });

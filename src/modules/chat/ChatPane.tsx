@@ -1049,6 +1049,12 @@ export function ChatPane({
   useEffect(() => {
     if (!visible) return;
     let cancelled = false;
+    // A session with no background work does not need reading every four seconds: nothing is
+    // running, so the next job can only appear with the next turn, and a turn that ends asks
+    // once anyway (the effect below). A session that has work - shells, subagents - keeps the
+    // fast poll, because a shell finishing writes nothing this pane subscribes to.
+    const hasJobs = (jobsPanel?.jobs.length ?? 0) > 0;
+    const period = hasJobs ? 4000 : 8000;
     const load = () => {
       void native
         .agentPanel(tab.tool, tab.sessionId)
@@ -1063,12 +1069,12 @@ export function ChatPane({
         });
     };
     load();
-    const timer = window.setInterval(load, 4000);
+    const timer = window.setInterval(load, period);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [key, setSessionError, setSessionPanel, visible, tab.tool, tab.sessionId]);
+  }, [jobsPanel, key, setSessionError, setSessionPanel, visible, tab.tool, tab.sessionId]);
 
   // A turn that just ended may have started or finished work: ask once more, without waiting. A
   // hidden pane asks nothing - the four-second poll covers it when the reader comes back.
