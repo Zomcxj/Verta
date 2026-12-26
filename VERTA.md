@@ -142,6 +142,8 @@ not apply to it. See `docs/architecture.md` for details.
 - [docs/agent-chat-remaining.md](docs/agent-chat-remaining.md) - what the agent chat panel still owes:
   the interactive question card over a live agent, multi-card sessions, the Codex pipe-failure
   boundary.
+- [docs/agent-chat-acceptance.md](docs/agent-chat-acceptance.md) - the manual acceptance run for those
+  open items: how to make each agent ask, and what counts as a pass.
 
 ## No built-in agent
 

@@ -29,6 +29,7 @@ the map of everything else.
 | [testing.md](testing.md) | The gates, what each layer of testing is for, how to run a probe against a real build, and which failures are known flakes. |
 | [phase-3-remaining.md](phase-3-remaining.md) | The phase 3 backlog: the Nerd Font glyph placement, lazy loading, key encoding, and the smaller upstream commits still to take. |
 | [agent-chat-remaining.md](agent-chat-remaining.md) | What the agent chat panel still owes: the interactive question card over a live agent, multi-card sessions, and the Codex pipe-failure boundary. |
+| [agent-chat-acceptance.md](agent-chat-acceptance.md) | The manual acceptance run for those open items: how to make each agent ask, and what counts as a pass. |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | How a change gets in. |
 | [../CHANGES.md](../CHANGES.md) | Every difference from upstream, by date, with the reason. |
 | [../SECURITY.md](../SECURITY.md) | How to report a vulnerability, and what this application is trusted with. |

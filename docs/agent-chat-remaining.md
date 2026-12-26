@@ -24,6 +24,9 @@ Each of these is reproducible with the probe or test named beside it.
 
 ## Remaining
 
+The steps and pass conditions for items 1, 2 and 4 are in
+[agent-chat-acceptance.md](agent-chat-acceptance.md).
+
 1. **An interactive question card over a real agent, end to end.** Non-interactive CLI modes do not hold
    a question pending: Claude `-p` never exposes `AskUserQuestion`, Pi's `ask_user` completes itself
    under `-p`, and Codex `request_user_input` exists only in Plan mode (it answers "unavailable in
