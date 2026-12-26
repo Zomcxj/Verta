@@ -87,3 +87,37 @@
   font-weight: 700;
   src: url('@fontsource/jetbrains-mono/files/jetbrains-mono-cyrillic-700-italic.woff2') format('woff2');
 }
+
+/* Terminal symbol faces.
+ *
+ * Terminal tools (starship, oh-my-posh, eza, lsd, neovim plugins, every TUI that
+ * prints an icon) emit private-use codepoints, and an ordinary monospace face has
+ * nothing there: the glyph falls through to a system face, which is often
+ * proportional, so one icon becomes two cells wide and the grid stops lining up.
+ * These two subsets guarantee the icons are there and stay one cell, without the
+ * user installing anything. A Symbols Nerd Font the user did install still wins,
+ * because the family chain in `lib/fonts.ts` names it first.
+ *
+ * Neither file is part of the startup graph: an `@font-face` fetches on first use,
+ * and `unicode-range` keeps the browser from asking for the face per code point it
+ * cannot serve. The MDI face (about 350 kB) is fetched only when a supplementary-
+ * plane icon is first drawn; `extendedSymbolsPending()` in `lib/fonts.ts` reports
+ * that moment so the glyph atlas can be rebuilt when it lands.
+ *
+ * Provenance, hashes and the derivation are in `src/assets/fonts/README.md`. */
+@font-face {
+  font-family: 'Verta Terminal Symbols';
+  font-style: normal;
+  font-weight: 400;
+  font-display: block;
+  src: url('../assets/fonts/verta-terminal-symbols.woff2') format('woff2');
+  unicode-range: U+E000-F8FF;
+}
+@font-face {
+  font-family: 'Verta Terminal Symbols MDI';
+  font-style: normal;
+  font-weight: 400;
+  font-display: block;
+  src: url('../assets/fonts/verta-terminal-symbols-mdi.woff2') format('woff2');
+  unicode-range: U+F0000-FFFFD;
+}

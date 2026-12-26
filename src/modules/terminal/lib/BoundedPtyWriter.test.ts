@@ -27,6 +27,43 @@ describe("BoundedPtyWriter", () => {
     }
   });
 
+  it("reserves bounded space for keystrokes and Ctrl+C behind a blocked paste", async () => {
+    let release = () => {};
+    let blocked = true;
+    const write = vi.fn((_bytes: Uint8Array) => {
+      if (!blocked) return Promise.resolve();
+      blocked = false;
+      return new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    });
+    const onError = vi.fn();
+    const writer = new BoundedPtyWriter(onError);
+    try {
+      writer.attach({ write });
+      expect(writer.enqueue(new Uint8Array(256 * 1024))).toBe(true);
+      expect(writer.enqueue(new Uint8Array(128).fill(65), true)).toBe(true);
+      expect(writer.enqueue(Uint8Array.of(3), true)).toBe(true);
+      expect(writer.enqueue(new Uint8Array(8 * 1024), true)).toBe(false);
+      expect(onError).toHaveBeenCalledOnce();
+
+      release();
+      await vi.waitFor(() => expect(writer.pendingBytes).toBe(0));
+      const written = Buffer.concat(
+        write.mock.calls.map(([bytes]) => Buffer.from(bytes)),
+      );
+      expect(written.length).toBe(256 * 1024 + 128 + 1);
+      // The keystroke and Ctrl+C reach the PTY in order after the paste.
+      expect(Array.from(written.subarray(-129, -1))).toEqual(
+        new Array(128).fill(65),
+      );
+      expect(written[written.length - 1]).toBe(3);
+    } finally {
+      writer.dispose();
+      release();
+    }
+  });
+
   it("splits a large paste into bounded writes without reordering bytes", async () => {
     const maxBatch = 64 * 1024;
     const paste = Uint8Array.from(

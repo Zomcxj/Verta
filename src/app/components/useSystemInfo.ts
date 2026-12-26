@@ -22,6 +22,26 @@ function detectShell(): Promise<string | null> {
 
 export type SystemInfo = { os: string | null; shell: string | null };
 
+/**
+ * Name shown on the shell chip: the active leaf's shell, else the one chosen in Settings, else
+ * the machine's default. A path is reduced to the program's name (`pwsh`, `bash`).
+ */
+export function shellDisplayName(
+  leafShell: string | null | undefined,
+  configuredShell: string | null | undefined,
+  detected: string | null,
+): string | null {
+  const path = leafShell || configuredShell;
+  if (path) {
+    const name = path
+      .split(/[\\/]/)
+      .pop()
+      ?.replace(/\.exe$/i, "");
+    if (name) return name;
+  }
+  return detected;
+}
+
 export function useSystemInfo(): SystemInfo {
   const [shell, setShell] = useState<string | null>(null);
   useEffect(() => {

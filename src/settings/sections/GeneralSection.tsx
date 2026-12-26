@@ -7,41 +7,42 @@ import {
 } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
-import { cn } from "@/lib/utils";
 import { IS_WINDOWS } from "@/lib/platform";
+import { cn } from "@/lib/utils";
 import { useLanguage, useT } from "@/modules/i18n";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import {
-  setLanguage,
-  setConfirmCloseRunningTerminal,
+  coerceTerminalRenderer,
   setCloseToTray,
+  setConfirmCloseRunningTerminal,
   setDesktopNotifications,
-  setRestoreTabsOnLaunch,
   setExplorerGitDecorations,
+  setLanguage,
+  setRestoreTabsOnLaunch,
   setSessionListDensity,
   setShowHidden,
   setTaskbarAttentionFlash,
-  setWslEnabled,
-  setWslShutdownOnDisable,
   setTerminalCursorBlink,
   setTerminalCursorStyle,
   setTerminalFontFamily,
   setTerminalFontSize,
   setTerminalFontWeight,
   setTerminalLetterSpacing,
-  setTerminalScrollback,
-  setTerminalShell,
   setTerminalRenderer,
   setTerminalScreenReader,
+  setTerminalScrollback,
+  setTerminalShell,
+  setWslEnabled,
+  setWslShutdownOnDisable,
   setZoomLevel,
   TERMINAL_FONT_SIZES,
   TERMINAL_SCROLLBACK_PRESETS,
 } from "@/modules/settings/store";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
-import { SectionHeader } from "../components/SectionHeader";
 import { FontPicker } from "../components/FontPicker";
 import { FontPreview } from "../components/FontPreview";
+import { SectionHeader } from "../components/SectionHeader";
 import { SettingRow } from "../components/SettingRow";
 
 const TERMINAL_FONT_WEIGHTS = [
@@ -106,9 +107,7 @@ export function GeneralSection() {
   const desktopNotifications = usePreferencesStore(
     (s) => s.desktopNotifications,
   );
-  const restoreTabsOnLaunch = usePreferencesStore(
-    (s) => s.restoreTabsOnLaunch,
-  );
+  const restoreTabsOnLaunch = usePreferencesStore((s) => s.restoreTabsOnLaunch);
   const terminalRenderer = usePreferencesStore((s) => s.terminalRenderer);
   const terminalScreenReader = usePreferencesStore(
     (s) => s.terminalScreenReader,
@@ -312,7 +311,7 @@ export function GeneralSection() {
           <Select
             value={terminalRenderer}
             onValueChange={(value) =>
-              void setTerminalRenderer(value === "webgl" ? "webgl" : "auto")
+              void setTerminalRenderer(coerceTerminalRenderer(value))
             }
           >
             <SelectTrigger className="h-8 w-36 text-[12px]">
@@ -321,6 +320,9 @@ export function GeneralSection() {
             <SelectContent>
               <SelectItem value="auto">
                 {t("settings.terminalRenderer.auto")}
+              </SelectItem>
+              <SelectItem value="webgpu">
+                {t("settings.terminalRenderer.webgpu")}
               </SelectItem>
               <SelectItem value="webgl">WebGL</SelectItem>
             </SelectContent>

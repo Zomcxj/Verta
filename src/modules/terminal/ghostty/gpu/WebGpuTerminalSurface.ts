@@ -1,10 +1,13 @@
-import { terminalWindowFocused } from "@/modules/terminal/ghostty/renderScheduling";
-import { bindTerminalInteraction } from "@/modules/terminal/ghostty/input/terminalInteraction";
-import { inputPlacement } from "@/modules/terminal/ghostty/input/inputPlacement";
-import { isClampedScrollEcho, TerminalScrollbarSync } from "@/modules/terminal/ghostty/gpu/terminalScrollbar";
-import { terminalWindowPresentation } from "@/modules/terminal/ghostty/windowPresentation";
-import type { TerminalSurface } from "@/modules/terminal/backend/contracts";
 import { smoothHooks } from "@/bench/smoothHooks";
+import type { TerminalSurface } from "@/modules/terminal/backend/contracts";
+import {
+  isClampedScrollEcho,
+  TerminalScrollbarSync,
+} from "@/modules/terminal/ghostty/gpu/terminalScrollbar";
+import { inputPlacement } from "@/modules/terminal/ghostty/input/inputPlacement";
+import { bindTerminalInteraction } from "@/modules/terminal/ghostty/input/terminalInteraction";
+import { terminalWindowFocused } from "@/modules/terminal/ghostty/renderScheduling";
+import { terminalWindowPresentation } from "@/modules/terminal/ghostty/windowPresentation";
 import { noteTerminalHostResize } from "@/modules/terminal/lib/terminalResizeGesture";
 import {
   subscribeTerminalResizeInteraction,
@@ -19,14 +22,17 @@ import type {
 import { GhosttySearchController } from "../search/GhosttySearchController";
 import { TerminalSelectionController } from "../selection/TerminalSelectionController";
 import { DevicePixelRatioMonitor } from "./DevicePixelRatioMonitor";
-import { TerminalGlyphMap, type RasterBudget } from "./GlyphMap";
+import { type RasterBudget, TerminalGlyphMap } from "./GlyphMap";
 import { type DeviceRect, deviceRectsEqual } from "./PaneRects";
 import { ScreenUniform, type ScreenUniformState } from "./ScreenUniform";
 import { SCREEN_UNIFORM_BYTES } from "./shaders";
-import { fitTerminalViewport } from "./TerminalFit";
 import {
-  TerminalFitQueue,
+  fitTerminalViewport,
+  TERMINAL_RIGHT_GUTTER_CSS_PX,
+} from "./TerminalFit";
+import {
   type TerminalFitBounds,
+  TerminalFitQueue,
   type TerminalFitQueueDiagnostics,
 } from "./TerminalFitQueue";
 import {
@@ -44,11 +50,7 @@ import {
   type TerminalFontMetrics,
   type TerminalGpuTheme,
 } from "./terminalVisuals";
-import {
-  detectPlatform,
-  textContrastFor,
-  type TextContrast,
-} from "./textContrast";
+import { currentTextContrast, type TextContrast } from "./textContrast";
 import {
   CELL_RECORD_BYTES,
   compactWebGpuCellCapacity,
@@ -70,7 +72,6 @@ import type { PaneBinding } from "./WebGpuWindowCanvas";
 
 const CURSOR_BLINK_MS = 600;
 const TEXT_BLINK_MS = 600;
-const TEXT_CONTRAST_STORAGE_KEY = "verta:terminal-text-contrast";
 
 export type WebGpuTerminalSurfaceOptions = {
   readonly model: GhosttyTerminalModelApi;
@@ -207,7 +208,7 @@ export class WebGpuTerminalSurface
     private readonly options: WebGpuTerminalSurfaceOptions,
   ) {
     this.metrics = metricsForScale(options.metrics, devicePixelScale());
-    this.contrast = currentTextContrast(this.metrics.scale);
+    this.contrast = currentTextContrast();
     this.pixelRatioMonitor = new DevicePixelRatioMonitor(() =>
       this.resizeToHost(),
     );
@@ -451,10 +452,7 @@ export class WebGpuTerminalSurface
    * so the input follows that shift rather than the layout position. Runs on every frame, so the
    * style is only written when the cell changes.
    */
-  private placeInput(cursor: {
-    readonly x: number;
-    readonly y: number;
-  }): void {
+  private placeInput(cursor: { readonly x: number; readonly y: number }): void {
     const placed = inputPlacement(
       cursor,
       this.cellSize(),
@@ -950,7 +948,7 @@ export class WebGpuTerminalSurface
     if (!this.host) return;
     try {
       this.metrics = metricsForScale(this.metrics, devicePixelScale());
-      this.contrast = currentTextContrast(this.metrics.scale);
+      this.contrast = currentTextContrast();
       this.atlasLease = this.runtime.acquireGlyphAtlas(this.metrics, this);
       this.glyphMap = new TerminalGlyphMap();
       this.atlasBlocked = false;
@@ -1064,6 +1062,7 @@ export class WebGpuTerminalSurface
       bounds.height,
       this.metrics,
       bounds.device,
+      TERMINAL_RIGHT_GUTTER_CSS_PX,
     );
     if (fit)
       smoothHooks()?.want(this.benchId, performance.now(), fit.cols, fit.rows);
@@ -1156,6 +1155,7 @@ export class WebGpuTerminalSurface
       bounds.height,
       this.metrics,
       bounds.device,
+      TERMINAL_RIGHT_GUTTER_CSS_PX,
     );
     if (!fit || !this.binding) return;
     const { cols, rows, pixelWidth, pixelHeight } = fit;
@@ -1446,6 +1446,8 @@ export class WebGpuTerminalSurface
         ? cursorRect(cursor, cursor.style, this.metrics)
         : null,
       cursorColor: theme.cursor,
+      cursorBlock: cursor.style === "block",
+      cursorText: theme.cursorText,
       background: theme.background,
       backgroundAlpha: theme.backgroundAlpha,
       selection: bounds
@@ -1581,22 +1583,6 @@ export class WebGpuTerminalSurface
   private assertLive(): void {
     if (this.disposed) throw new Error("WebGPU terminal surface is disposed");
   }
-}
-
-function currentTextContrast(scale: number): TextContrast {
-  let override: string | null = null;
-  try {
-    override = window.localStorage?.getItem(TEXT_CONTRAST_STORAGE_KEY) ?? null;
-  } catch {
-    override = null;
-  }
-  return textContrastFor({
-    platform: detectPlatform(
-      typeof navigator === "undefined" ? "" : navigator.userAgent,
-    ),
-    scale,
-    override,
-  });
 }
 
 /** Asks for the exact device-pixel box where the engine supports it. */

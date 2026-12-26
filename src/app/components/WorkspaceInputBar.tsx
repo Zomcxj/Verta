@@ -1,6 +1,7 @@
 import { Chip } from "@/components/Chip";
 import { homeRelativePath } from "@/lib/homeRelativePath";
 import { useT } from "@/modules/i18n";
+import { usePreferencesStore } from "@/modules/settings/preferences";
 import { useBlockController } from "@/modules/terminal/lib/blockController";
 import { focusLeafInput } from "@/modules/terminal/lib/terminalSessionApi";
 import {
@@ -11,7 +12,7 @@ import {
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { OsIcon } from "./OsIcon";
 import { useGitBranch } from "./useGitBranch";
-import { useSystemInfo } from "./useSystemInfo";
+import { shellDisplayName, useSystemInfo } from "./useSystemInfo";
 
 const ShellInput = lazy(() => import("@/modules/terminal/block/ShellInput"));
 
@@ -21,6 +22,8 @@ type Props = {
   activeLeafId: number | null;
   cwd: string | null;
   home: string | null;
+  /** The shell the active leaf runs; defaults to the terminal set in Settings. */
+  shell?: string | null;
 };
 
 /**
@@ -33,8 +36,11 @@ export function WorkspaceInputBar({
   activeLeafId,
   cwd,
   home,
+  shell,
 }: Props) {
-  const { os, shell } = useSystemInfo();
+  const { os, shell: detectedShell } = useSystemInfo();
+  const configuredShell = usePreferencesStore((s) => s.terminalShell);
+  const shellName = shellDisplayName(shell, configuredShell, detectedShell);
   const t = useT();
 
   const controller = useBlockController(isBlockTab ? activeLeafId : null);
@@ -62,13 +68,17 @@ export function WorkspaceInputBar({
         </Chip>
       )}
       {branch && (
-        <Chip tone="violet" icon={GitBranchIcon} title={t("workspace.branchChip", { branch })}>
+        <Chip
+          tone="violet"
+          icon={GitBranchIcon}
+          title={t("workspace.branchChip", { branch })}
+        >
           {branch}
         </Chip>
       )}
-      {shell && (
+      {shellName && (
         <Chip tone="emerald" icon={CommandLineIcon}>
-          {shell}
+          {shellName}
         </Chip>
       )}
     </>
@@ -79,7 +89,9 @@ export function WorkspaceInputBar({
       <div className="shrink-0 border-t border-border/60 bg-foreground/[0.02] px-3 py-2">
         <div className="flex flex-col gap-2 rounded-lg px-1 py-1">
           {terminalChips ? (
-            <div className="flex flex-wrap items-center gap-1">{terminalChips}</div>
+            <div className="flex flex-wrap items-center gap-1">
+              {terminalChips}
+            </div>
           ) : null}
 
           <div className="flex items-end gap-2.5">

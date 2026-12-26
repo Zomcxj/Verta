@@ -7,17 +7,24 @@ import type { TerminalDamage } from "@/modules/terminal/backend/contracts";
 import { CellFlags } from "@verta/ghostty-core/protocol";
 import type { Rgb, TerminalCellReader } from "../core/packedCells";
 import { faintAlpha } from "../faintInk";
-import { readableInk } from "../readableInk";
 import type { GhosttyTerminalModelApi } from "../GhosttyTerminalModel";
 import {
   CanvasBackingStore,
   type GestureGrowth,
 } from "../gpu/CanvasBackingStore";
+import { blockCursorSpan } from "../gpu/cursorText";
+import {
+  isNeighbourAware,
+  isNonGraphicsSymbol,
+  roomyAt,
+} from "../gpu/GlyphPlacement";
 import { gridDeviceSize, gridViewportRect } from "../gpu/TerminalFit";
 import type {
   TerminalFontMetrics,
   TerminalGpuTheme,
 } from "../gpu/terminalVisuals";
+import { DWRITE_GAMMA_RATIOS, type TextContrast } from "../gpu/textContrast";
+import { readableInk } from "../readableInk";
 import {
   selectionBoundsContain,
   type TerminalSelectionBounds,
@@ -43,6 +50,7 @@ export type WebGlRendererProfile = {
   readonly metrics: TerminalFontMetrics;
   readonly theme: TerminalGpuTheme;
   readonly scale: number;
+  readonly contrast: TextContrast;
 };
 
 export type WebGlRendererFrame = {
@@ -82,6 +90,12 @@ type GlyphProgram = Program & {
   readonly atlas: WebGLUniformLocation;
   readonly colorAtlas: WebGLUniformLocation;
   readonly textBlinkVisible: WebGLUniformLocation;
+  readonly cursor: WebGLUniformLocation;
+  readonly cursorText: WebGLUniformLocation;
+  readonly cursorBox: WebGLUniformLocation;
+  readonly cells: WebGLUniformLocation;
+  readonly contrast: WebGLUniformLocation;
+  readonly gamma: WebGLUniformLocation;
 };
 
 type RectangleVertices = {
@@ -116,8 +130,13 @@ export class WebGlCellRenderer {
   private foregrounds = new Uint32Array(0);
   private underlineColors = new Uint32Array(0);
   private flags = new Uint8Array(0);
+  private widths = new Uint8Array(0);
   private decorations = new Uint8Array(0);
   private blinkingRows = new Uint8Array(0);
+  /** The cells a drawn block cursor covers (count 0: none); their glyphs take the cursor text colour. */
+  private blockColumn = 0;
+  private blockRow = 0;
+  private blockCount = 0;
   private readonly backgroundVertices: RectangleVertices = {
     attributes: new Float32Array(INITIAL_RECTANGLE_CAPACITY * RECTANGLE_FLOATS),
     count: 0,
@@ -299,12 +318,7 @@ export class WebGlCellRenderer {
         this.gridWidth,
         this.gridHeight,
       );
-      this.gl.viewport(
-        viewport.x,
-        viewport.y,
-        viewport.width,
-        viewport.height,
-      );
+      this.gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
       this.viewportDirty = false;
       this.forceFullRedraw = true;
     }
@@ -345,6 +359,7 @@ export class WebGlCellRenderer {
     this.foregrounds.fill(0, 0, cells);
     this.underlineColors.fill(0, 0, cells);
     this.flags.fill(0, 0, cells);
+    this.widths.fill(1, 0, cells);
     this.decorations.fill(0, 0, cells);
     this.blinkingRows.fill(0, 0, this.rows);
     this.blinkingRowCount = 0;
@@ -368,6 +383,7 @@ export class WebGlCellRenderer {
         this.foregrounds.byteLength +
         this.underlineColors.byteLength +
         this.flags.byteLength +
+        this.widths.byteLength +
         this.decorations.byteLength +
         this.backgroundVertices.attributes.byteLength +
         this.rectangleRows.byteLength +
@@ -413,6 +429,7 @@ export class WebGlCellRenderer {
     this.foregrounds = new Uint32Array(0);
     this.underlineColors = new Uint32Array(0);
     this.flags = new Uint8Array(0);
+    this.widths = new Uint8Array(0);
     this.decorations = new Uint8Array(0);
     this.blinkingRows = new Uint8Array(0);
     this.backgroundVertices.attributes = new Float32Array(0);
@@ -517,6 +534,7 @@ export class WebGlCellRenderer {
         const cellIndex = row * this.cols + column;
         const glyphIndex = cellIndex * GLYPH_FLOATS;
         const width = cells.width(cellIndex);
+        this.widths[cellIndex] = width;
         this.clearGlyph(glyphIndex);
         if (width === 0) {
           rowRectanglesChanged ||=
@@ -584,7 +602,19 @@ export class WebGlCellRenderer {
             cells.graphemeLength(cellIndex) > 0
               ? frame.model.grapheme(row, column)
               : null;
-          const glyph = this.atlas.glyph(codepoint, grapheme, flags);
+          const glyph = this.atlas.glyph(
+            codepoint,
+            grapheme,
+            flags,
+            grapheme !== null ||
+              !isNeighbourAware(codepoint) ||
+              roomyAt(
+                column,
+                this.cols,
+                column + 1 < this.cols && cellIsBlank(cells, cellIndex + 1),
+                column > 0 && cellIsSymbol(cells, cellIndex - 1),
+              ),
+          );
           // Ink a program wrote for a page it is not on is rescued first; the dimming below then works
           // from a colour that can actually be seen. Both are the identity for ordinary cells.
           //
@@ -594,13 +624,16 @@ export class WebGlCellRenderer {
           // pushes the picture's shading to a wall of pure black and white - measured on a real
           // session at 39% of cells sitting exactly on `INK_FLOOR` and 23% holding an extreme. The GPU
           // renderer already draws these without contrast (`GLYPH_ENTRY_FLAG_EXACT`).
-          const ink = glyph.exact ? foreground : readableInk(foreground, background);
+          const ink = glyph.exact
+            ? foreground
+            : readableInk(foreground, background);
           this.writeGlyph(
             glyphIndex,
             glyph,
             ink,
-            ((flags & CellFlags.FAINT) !== 0 && !glyph.exact ? faintAlpha(ink, background) : 1) *
-              ((flags & CellFlags.BLINK) !== 0 ? -1 : 1),
+            ((flags & CellFlags.FAINT) !== 0 && !glyph.exact
+              ? faintAlpha(ink, background)
+              : 1) * ((flags & CellFlags.BLINK) !== 0 ? -1 : 1),
             previousBackground !== background,
             gridWidth,
             gridHeight,
@@ -662,7 +695,11 @@ export class WebGlCellRenderer {
       foreground,
       alpha,
     );
-    this.glyphAttributes[index + 12] = glyph.intrinsicColor ? 1 : 0;
+    this.glyphAttributes[index + 12] = glyph.intrinsicColor
+      ? 1
+      : glyph.exact
+        ? 2
+        : 0;
   }
 
   private clearGlyph(index: number): void {
@@ -813,6 +850,7 @@ export class WebGlCellRenderer {
   private updateCursor(frame: WebGlRendererFrame): boolean {
     const vertices = this.cursorVertices;
     vertices.count = 0;
+    this.blockCount = 0;
     if (!this.profile || !frame.cursorVisible) {
       return this.uploadCursor();
     }
@@ -842,7 +880,26 @@ export class WebGlCellRenderer {
         1,
       );
     } else {
-      this.writeRectangle(vertices, 0, cursor.x, cursor.y, 1, 1, color, 1);
+      const at = cursor.y * this.cols + cursor.x;
+      const span = blockCursorSpan(
+        cursor.x,
+        this.widths[at],
+        this.cols,
+        cursor.x > 0 ? this.widths[at - 1] : 1,
+      );
+      this.writeRectangle(
+        vertices,
+        0,
+        span.start,
+        cursor.y,
+        span.count,
+        1,
+        color,
+        1,
+      );
+      this.blockColumn = span.start;
+      this.blockRow = cursor.y;
+      this.blockCount = span.count;
     }
     vertices.count = 1;
     return this.uploadCursor();
@@ -970,6 +1027,36 @@ export class WebGlCellRenderer {
       resources.glyphProgram.textBlinkVisible,
       textBlinkVisible ? 1 : 0,
     );
+    gl.uniform4f(
+      resources.glyphProgram.cursor,
+      this.blockColumn,
+      this.blockRow,
+      this.blockCount,
+      this.blockCount > 0 ? 1 : 0,
+    );
+    const text = profile.theme.cursorText;
+    gl.uniform3f(
+      resources.glyphProgram.cursorText,
+      text[0] / 255,
+      text[1] / 255,
+      text[2] / 255,
+    );
+    const { deviceCellWidth: cellWidth, deviceCellHeight: cellHeight } =
+      profile.metrics;
+    gl.uniform4f(
+      resources.glyphProgram.cursorBox,
+      this.blockColumn * cellWidth,
+      this.blockRow * cellHeight,
+      (this.blockColumn + this.blockCount) * cellWidth,
+      (this.blockRow + 1) * cellHeight,
+    );
+    gl.uniform2f(resources.glyphProgram.cells, this.cols, this.rows);
+    gl.uniform2f(
+      resources.glyphProgram.contrast,
+      profile.contrast.enhancedContrast,
+      profile.contrast.alphaCorrection,
+    );
+    gl.uniform4fv(resources.glyphProgram.gamma, DWRITE_GAMMA_RATIOS);
     gl.drawElementsInstanced(
       gl.TRIANGLE_STRIP,
       4,
@@ -1028,6 +1115,7 @@ export class WebGlCellRenderer {
       this.foregrounds = new Uint32Array(this.cellCapacity);
       this.underlineColors = new Uint32Array(this.cellCapacity);
       this.flags = new Uint8Array(this.cellCapacity);
+      this.widths = new Uint8Array(this.cellCapacity);
       this.decorations = new Uint8Array(this.cellCapacity);
       this.ensureGlyphGpuCapacity();
     }
@@ -1058,6 +1146,7 @@ export class WebGlCellRenderer {
       this.foregrounds = new Uint32Array(this.cellCapacity);
       this.underlineColors = new Uint32Array(this.cellCapacity);
       this.flags = new Uint8Array(this.cellCapacity);
+      this.widths = new Uint8Array(this.cellCapacity);
       this.decorations = new Uint8Array(this.cellCapacity);
       this.ensureGlyphGpuCapacity(true);
     }
@@ -1122,6 +1211,20 @@ export class WebGlCellRenderer {
       glyphProgramValue,
       "u_text_blink_visible",
     );
+    const glyphCursor = requiredUniform(gl, glyphProgramValue, "u_cursor");
+    const glyphCursorText = requiredUniform(
+      gl,
+      glyphProgramValue,
+      "u_cursor_text",
+    );
+    const glyphCursorBox = requiredUniform(
+      gl,
+      glyphProgramValue,
+      "u_cursor_box",
+    );
+    const glyphCells = requiredUniform(gl, glyphProgramValue, "u_cells");
+    const glyphContrast = requiredUniform(gl, glyphProgramValue, "u_contrast");
+    const glyphGamma = requiredUniform(gl, glyphProgramValue, "u_gamma");
 
     const backgroundBuffer = requiredBuffer(gl);
     const cursorBuffer = requiredBuffer(gl);
@@ -1171,6 +1274,12 @@ export class WebGlCellRenderer {
         atlas: glyphAtlas,
         colorAtlas: glyphColorAtlas,
         textBlinkVisible: glyphTextBlinkVisible,
+        cursor: glyphCursor,
+        cursorText: glyphCursorText,
+        cursorBox: glyphCursorBox,
+        cells: glyphCells,
+        contrast: glyphContrast,
+        gamma: glyphGamma,
       },
       backgroundVao,
       cursorVao,
@@ -1216,6 +1325,24 @@ export class WebGlCellRenderer {
   }
 }
 
+/** No glyph is drawn in the cell: empty, a space or invisible text (the WebGPU glyph id 0). */
+function cellIsBlank(cells: TerminalCellReader, index: number): boolean {
+  const codepoint = cells.codepoint(index);
+  return (
+    codepoint === 0 ||
+    codepoint === 32 ||
+    (cells.flags(index) & CellFlags.INVISIBLE) !== 0
+  );
+}
+
+function cellIsSymbol(cells: TerminalCellReader, index: number): boolean {
+  return (
+    cells.graphemeLength(index) === 0 &&
+    (cells.flags(index) & CellFlags.INVISIBLE) === 0 &&
+    isNonGraphicsSymbol(cells.codepoint(index))
+  );
+}
+
 export function rendererProfileKey(profile: WebGlRendererProfile): string {
   const font = profile.metrics.font;
   return [
@@ -1224,6 +1351,7 @@ export function rendererProfileKey(profile: WebGlRendererProfile): string {
     font.weight,
     font.lineHeight,
     font.letterSpacing,
+    font.symbols ?? 0,
     profile.metrics.deviceCellWidth,
     profile.metrics.deviceCellHeight,
     profile.metrics.deviceBaseline,
@@ -1445,7 +1573,7 @@ export function nextWebGlCellCapacity(
   );
 }
 
-const COLOR_VERTEX_SHADER = `#version 300 es
+export const COLOR_VERTEX_SHADER = `#version 300 es
 layout(location = 0) in vec2 a_position;
 layout(location = 1) in vec2 a_size;
 layout(location = 2) in vec4 a_color;
@@ -1463,8 +1591,8 @@ void main() {
   v_decoration = a_decoration;
 }`;
 
-const COLOR_FRAGMENT_SHADER = `#version 300 es
-precision mediump float;
+export const COLOR_FRAGMENT_SHADER = `#version 300 es
+precision highp float;
 in vec4 v_color;
 in vec2 v_unitquad;
 flat in float v_decoration;
@@ -1483,7 +1611,7 @@ void main() {
   outColor = vec4(v_color.rgb * v_color.a, v_color.a);
 }`;
 
-const GLYPH_VERTEX_SHADER = `#version 300 es
+export const GLYPH_VERTEX_SHADER = `#version 300 es
 layout(location = 0) in vec2 a_unitquad;
 layout(location = 1) in vec2 a_offset;
 layout(location = 2) in vec2 a_size;
@@ -1494,36 +1622,72 @@ layout(location = 6) in float a_intrinsic_color;
 layout(location = 7) in vec2 a_cellpos;
 uniform mat4 u_projection;
 uniform vec2 u_resolution;
+uniform vec4 u_cursor;
+uniform vec2 u_cells;
 out vec2 v_texcoord;
 out vec4 v_color;
 flat out float v_intrinsic_color;
+flat out float v_cursor_on;
 void main() {
   vec2 zeroToOne = (a_offset / u_resolution) + a_cellpos + a_unitquad * a_size;
   gl_Position = u_projection * vec4(zeroToOne, 0.0, 1.0);
   v_texcoord = a_texcoord + a_unitquad * a_texsize;
   v_color = a_color;
+  vec2 cell = floor(a_cellpos * u_cells + 0.5);
+  v_cursor_on = 0.0;
+  if (u_cursor.w > 0.5 && cell.y == u_cursor.y && cell.x >= u_cursor.x &&
+      cell.x < u_cursor.x + u_cursor.z) {
+    v_cursor_on = 1.0;
+  }
   v_intrinsic_color = a_intrinsic_color;
 }`;
 
-const GLYPH_FRAGMENT_SHADER = `#version 300 es
-precision lowp float;
+export const GLYPH_FRAGMENT_SHADER = `#version 300 es
+precision highp float;
+precision highp sampler2D;
 uniform sampler2D u_atlas;
 uniform sampler2D u_color_atlas;
 uniform bool u_text_blink_visible;
+uniform vec2 u_resolution;
+uniform vec4 u_cursor_box;
+uniform vec3 u_cursor_text;
+uniform vec2 u_contrast;
+uniform vec4 u_gamma;
 in vec2 v_texcoord;
 in vec4 v_color;
 flat in float v_intrinsic_color;
+flat in float v_cursor_on;
 out vec4 outColor;
+float applyContrast(float coverage, vec3 foreground) {
+  float lightness = dot(foreground, vec3(0.30, 0.59, 0.11));
+  float k = u_contrast.x * clamp(4.0 * (0.75 - lightness), 0.0, 1.0);
+  float enhanced = coverage * (k + 1.0) / (coverage * k + 1.0);
+  float intensity = dot(foreground, vec3(0.25, 0.5, 0.25));
+  float corrected = enhanced + enhanced * (1.0 - enhanced) *
+    ((u_gamma.x * intensity + u_gamma.y) * enhanced + (u_gamma.z * intensity + u_gamma.w));
+  return clamp(mix(enhanced, corrected, u_contrast.y), 0.0, 1.0);
+}
 void main() {
+  vec3 rgb = v_color.rgb;
   float alpha = abs(v_color.a);
+  if (v_cursor_on > 0.5) {
+    vec2 at = vec2(gl_FragCoord.x, u_resolution.y - gl_FragCoord.y);
+    if (at.x >= u_cursor_box.x && at.y >= u_cursor_box.y && at.x < u_cursor_box.z && at.y < u_cursor_box.w) {
+      rgb = u_cursor_text;
+      alpha = 1.0;
+    }
+  }
   if (v_color.a < 0.0 && !u_text_blink_visible) alpha = 0.0;
-  if (v_intrinsic_color > 0.5) {
+  if (v_intrinsic_color > 0.5 && v_intrinsic_color < 1.5) {
     vec4 color = texture(u_color_atlas, v_texcoord);
     float a = alpha * color.a;
     outColor = vec4(color.rgb * a, a);
   } else {
     float coverage = texture(u_atlas, v_texcoord).r;
+    if (v_intrinsic_color < 1.5 && (u_contrast.x > 0.0 || u_contrast.y > 0.0)) {
+      coverage = applyContrast(coverage, rgb);
+    }
     float a = alpha * coverage;
-    outColor = vec4(v_color.rgb * a, a);
+    outColor = vec4(rgb * a, a);
   }
 }`;

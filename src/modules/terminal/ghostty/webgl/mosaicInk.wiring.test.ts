@@ -25,8 +25,9 @@ describe("the WebGL ink rescue and a program's own drawing", () => {
     // A builtin is drawn from the cell geometry, so its coverage is final.
     const builtin = atlas.slice(atlas.indexOf("private rasterizeBuiltin"));
     expect(builtin).toMatch(/exact: true/);
-    // A font glyph is not: it keeps the rescue.
-    expect(atlas).toMatch(/intrinsicColor,\s*\n\s*exact: false,/);
+    // A font glyph is final only when its placement fills its cell exactly (a Powerline
+    // separator); ordinary text keeps the rescue.
+    expect(atlas).toMatch(/intrinsicColor,\s*\n\s*exact: layout\.exact,/);
   });
 
   it("rescues only a glyph that is not final", () => {

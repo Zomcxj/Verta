@@ -1,12 +1,13 @@
 import { readFile } from "node:fs/promises";
 import {
+  decodeGpuCell,
   GPU_CELL_BYTES,
   VertaGhostty,
-  decodeGpuCell,
 } from "@verta/ghostty-core/adapted";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { AdaptedGhosttyTerminalModel } from "./AdaptedGhosttyTerminalModel";
 import type { GhosttyGpuFrame } from "./GhosttyTerminalModel";
+import { GhosttySearchEngine } from "./search/GhosttySearchEngine";
 
 const encoder = new TextEncoder();
 
@@ -390,6 +391,154 @@ describe.each(["ghostty-vt", "ghostty-vt-scalar"])(
     });
 
     it("survives WASM memory growth between update and frame", () => {
+      const terminal = core.createTerminal(40, 8);
+      try {
+        terminal.setRenderFormat("gpu");
+        const empty = terminal.updateGpuRenderState().newGlyphs;
+        expect(empty.isEmpty).toBe(true);
+        expect(terminal.pendingGpuGlyphs()).toBe(empty);
+        expect(terminal.gpuGlyphTable()).toBe(empty);
+
+        terminal.write(
+          encoder.encode(
+            "\x1b]8;;https://example.com\x07界e\u0301\x1b]8;;\x07",
+          ),
+        );
+        const frame = terminal.updateGpuRenderState();
+        const glyphs = frame.newGlyphs.toArray();
+        expect(glyphs.map((glyph) => glyph.text)).toEqual(["界", "e\u0301"]);
+        expect(new TextDecoder().decode(frame.linkBytes)).toContain(
+          "https://example.com",
+        );
+        terminal.acknowledgeGpuGlyphs();
+        expect(terminal.pendingGpuGlyphs()).toBe(empty);
+        terminal.wasmMemory.grow(1);
+        const refreshed = terminal.readGpuRenderState();
+        expect(refreshed.newGlyphs).toBe(empty);
+        expect(terminal.gpuGlyphTable().toArray()).toEqual(glyphs);
+        expect(refreshed.linkOffsets.length).toBeGreaterThan(0);
+        expect(refreshed.linkLengths.length).toBe(refreshed.linkOffsets.length);
+        expect(new TextDecoder().decode(refreshed.linkBytes)).toContain(
+          "https://example.com",
+        );
+
+        terminal.setRenderFormat("soa");
+        const soa = terminal.updateRenderState();
+        expect(soa.graphemeCodepoints).toContain(0x301);
+        expect(new TextDecoder().decode(soa.linkBytes)).toContain(
+          "https://example.com",
+        );
+      } finally {
+        terminal.dispose();
+      }
+    });
+
+    it("reads the same cursor in both formats after a memory change", () => {
+      const terminal = core.createTerminal(40, 8);
+      try {
+        terminal.write(encoder.encode("\x1b[2;4H界\x1b[2;5H"));
+        const wide = terminal.updateRenderState().cursor;
+        expect(wide).toMatchObject({ row: 1, column: 4, wideTail: true });
+        terminal.setRenderFormat("gpu");
+        expect(terminal.updateGpuRenderState().cursor).toEqual(wide);
+        terminal.wasmMemory.grow(1);
+        expect(terminal.readGpuRenderState().cursor).toEqual(wide);
+
+        terminal.write(encoder.encode("\x1b[?25l\x1b[6 q\x1b[3;4H"));
+        const hidden = terminal.updateGpuRenderState().cursor;
+        expect(hidden).toMatchObject({
+          row: 2,
+          column: 3,
+          visible: false,
+          style: "bar",
+          wideTail: false,
+        });
+        terminal.setRenderFormat("soa");
+        expect(terminal.updateRenderState().cursor).toEqual(hidden);
+      } finally {
+        terminal.dispose();
+      }
+    });
+
+    it("reads consecutive event payloads and search spans across memory growth", () => {
+      const terminal = core.createTerminal(40, 8);
+      try {
+        terminal.enableSemanticMarkers(true);
+        terminal.write(
+          encoder.encode(
+            "\x1b]2;Window 界\x07\x1b]133;A\x07prompt\x1b]133;B\x07echo test\x1b]133;C\x07\r\ntarget target\x1b]133;D;17\x07",
+          ),
+        );
+        expect(terminal.drainEvents()).toMatchObject([
+          { type: "title", title: "Window 界" },
+          { type: "prompt-start" },
+          { type: "prompt-end" },
+          { type: "end-of-input", marker: 1 },
+          { type: "end-of-command", marker: 2, exitCode: 17 },
+        ]);
+        terminal.setSearchQuery("target");
+        const status = terminal.stepSearch(4096);
+        expect(status.totalMatches).toBe(2);
+        const spans = terminal.searchViewportMatches();
+        expect(spans).toMatchObject([
+          { row: 1, startColumn: 0, endColumn: 6 },
+          { row: 1, startColumn: 7, endColumn: 13 },
+        ]);
+        terminal.wasmMemory.grow(1);
+        expect(terminal.searchStatus()).toEqual(status);
+        expect(terminal.searchViewportMatches()).toEqual(spans);
+        terminal.write(encoder.encode("\x1b]2;Updated\x07"));
+        expect(terminal.drainEvents()).toEqual([
+          { type: "title", title: "Updated" },
+        ]);
+      } finally {
+        terminal.dispose();
+      }
+    });
+
+    it("includes output coalesced with a search jump before the next draw", () => {
+      const { model, write, frame } = create(20, 4);
+      const search = new GhosttySearchEngine(model, vi.fn(), () => vi.fn());
+      const damage = vi.fn(() => search.invalidate());
+      try {
+        write("ready\r\n");
+        frame();
+        model.subscribeDamage(damage);
+        search.findNext("ready");
+        expect(search.matchAt(0, 0)).toBe(2);
+        write("ready\r\n");
+        expect(damage).toHaveBeenCalledOnce();
+        search.refreshOverlay();
+        expect(search.matchAt(1, 0)).toBe(1);
+        const step = vi.spyOn(model, "stepSearch");
+        frame();
+        search.refreshOverlay();
+        expect(step).not.toHaveBeenCalled();
+      } finally {
+        search.dispose();
+        model.dispose();
+      }
+    });
+
+    it("moves search highlights with a scroll coalesced into the same draw", () => {
+      const { model, write, frame } = create(20, 4);
+      const search = new GhosttySearchEngine(model, vi.fn(), () => vi.fn());
+      try {
+        write(`ready\r\n${"other\r\n".repeat(12)}`);
+        frame();
+        model.subscribeDamage(() => search.invalidate());
+        search.findNext("ready");
+        expect(search.matchAt(0, 0)).toBe(2);
+        expect(model.scrollToBottom()).toBe(true);
+        search.refreshOverlay();
+        expect(search.viewportMaskBytes()).toBeNull();
+      } finally {
+        search.dispose();
+        model.dispose();
+      }
+    });
+
+    it("survives WASM memory growth between update and frame (model)", () => {
       const { model, write, reader, frame: consume } = create(40, 6);
       try {
         write("persistent");
