@@ -3,6 +3,7 @@ import { ScreenUniform, type ScreenUniformState } from "./ScreenUniform";
 import {
   BACKGROUND_SHADER,
   GLYPH_SHADER,
+  SCREEN_FLAG_CURSOR_BLOCK,
   SCREEN_FLAG_SEARCH_ACTIVE,
   SCREEN_FLAG_SELECTION_ACTIVE,
   SCREEN_FLAG_SELECTION_RECTANGULAR,
@@ -24,6 +25,8 @@ const STATE: ScreenUniformState = {
   searchActive: false,
   cursor: { x: 22, y: 42, width: 11, height: 21 },
   cursorColor: [255, 128, 0],
+  cursorBlock: true,
+  cursorText: [10, 20, 30],
   background: [10, 20, 30],
   backgroundAlpha: 1,
   selection: NO_SELECTION,
@@ -84,7 +87,8 @@ describe("ScreenUniform", () => {
       SCREEN_FLAG_TEXT_BLINK_VISIBLE |
         SCREEN_FLAG_SEARCH_ACTIVE |
         SCREEN_FLAG_SELECTION_ACTIVE |
-        SCREEN_FLAG_SELECTION_RECTANGULAR,
+        SCREEN_FLAG_SELECTION_RECTANGULAR |
+        SCREEN_FLAG_CURSOR_BLOCK,
     );
     expect([
       ...f.slice(
@@ -94,6 +98,8 @@ describe("ScreenUniform", () => {
     ]).toEqual([22, 42, 11, 21]);
     expect(f[at(SCREEN_OFFSET.cursorColor, 1)]).toBeCloseTo(128 / 255, 6);
     expect(f[at(SCREEN_OFFSET.cursorColor, 3)]).toBe(1);
+    expect(f[at(SCREEN_OFFSET.cursorText, 1)]).toBeCloseTo(20 / 255, 6);
+    expect(f[at(SCREEN_OFFSET.cursorText, 3)]).toBe(1);
     expect(f[at(SCREEN_OFFSET.themeBackground)]).toBeCloseTo(10 / 255, 6);
     expect(f[at(SCREEN_OFFSET.selectionColor, 3)]).toBe(0.5);
     expect([
@@ -226,6 +232,7 @@ describe("shader uniform layout", () => {
         decoration: SCREEN_OFFSET.decoration,
         contrast: SCREEN_OFFSET.contrast,
         gamma: SCREEN_OFFSET.gamma,
+        cursor_text: SCREEN_OFFSET.cursorText,
       });
     },
   );
@@ -233,18 +240,59 @@ describe("shader uniform layout", () => {
   it("carries the theme background's alpha so a translucent terminal can clear with it", () => {
     const uniform = new ScreenUniform();
     uniform.pack({ ...STATE, backgroundAlpha: 0 });
-    expect(
-      uniform.data[SCREEN_OFFSET.themeBackground / 4 + 3],
-    ).toBeCloseTo(0, 6);
+    expect(uniform.data[SCREEN_OFFSET.themeBackground / 4 + 3]).toBeCloseTo(
+      0,
+      6,
+    );
     // The colour stays the straight (un-premultiplied) one: the shader premultiplies.
     expect(uniform.data[SCREEN_OFFSET.themeBackground / 4]).toBeCloseTo(
       10 / 255,
       6,
     );
     uniform.pack({ ...STATE, backgroundAlpha: 0.5 });
-    expect(
-      uniform.data[SCREEN_OFFSET.themeBackground / 4 + 3],
-    ).toBeCloseTo(0.5, 6);
+    expect(uniform.data[SCREEN_OFFSET.themeBackground / 4 + 3]).toBeCloseTo(
+      0.5,
+      6,
+    );
+  });
+
+  it("paints the character under a block cursor in the cursor text colour", () => {
+    const uniform = new ScreenUniform();
+    uniform.pack({ ...STATE, cursorText: [51, 102, 204] });
+    const { f, u } = view(uniform);
+    const at = (offset: number, word = 0) => offset / 4 + word;
+    expect(u[at(SCREEN_OFFSET.flags)] & SCREEN_FLAG_CURSOR_BLOCK).not.toBe(0);
+    expect(f[at(SCREEN_OFFSET.cursorText)]).toBeCloseTo(51 / 255, 6);
+    expect(f[at(SCREEN_OFFSET.cursorText, 1)]).toBeCloseTo(102 / 255, 6);
+    expect(f[at(SCREEN_OFFSET.cursorText, 2)]).toBeCloseTo(204 / 255, 6);
+    // The vertex stage hands the block's pixel box to the glyphs of the cells it covers and the
+    // fragment stage recolours only the ink inside it, so a roomy glyph that reaches past the
+    // block keeps its own colour there; the background pass widens the block over a wide
+    // character.
+    expect(GLYPH_SHADER).toMatch(
+      /output\.cursor_box = vec4f\(\s*f32\(span\.x \* screen\.cell_size\.x\)/,
+    );
+    expect(GLYPH_SHADER).toMatch(
+      /local_position\.x < cursor_box\.z && local_position\.y < cursor_box\.w\) \{\s*color = vec4f\(screen\.cursor_text\.rgb, 1\.0\);/,
+    );
+    expect(GLYPH_SHADER).not.toMatch(
+      /output\.color = vec4f\(screen\.cursor_text/,
+    );
+    expect(GLYPH_SHADER).toMatch(/FLAG_CURSOR_BLOCK/);
+    expect(BACKGROUND_SHADER).toMatch(/cursor_columns\(cursor_at\)/);
+  });
+
+  it("keeps bar and underline cursors, and a hidden cursor, from recolouring text", () => {
+    const uniform = new ScreenUniform();
+    const flagged = () =>
+      new Uint32Array(uniform.data.buffer)[SCREEN_OFFSET.flags / 4] &
+      SCREEN_FLAG_CURSOR_BLOCK;
+    uniform.pack({ ...STATE, cursorBlock: false });
+    expect(flagged()).toBe(0);
+    uniform.pack({ ...STATE, cursor: null });
+    expect(flagged()).toBe(0);
+    uniform.pack(STATE);
+    expect(flagged()).not.toBe(0);
   });
 
   it("premultiplies both passes and only lets the terminal's own background through", () => {
@@ -261,7 +309,9 @@ describe("shader uniform layout", () => {
     expect(BACKGROUND_SHADER).toMatch(
       /return vec4f\(painted \* alpha, alpha\);/,
     );
-    expect(GLYPH_SHADER).toMatch(/return vec4f\(sample\.rgb \* alpha, alpha\);/);
+    expect(GLYPH_SHADER).toMatch(
+      /return vec4f\(sample\.rgb \* alpha, alpha\);/,
+    );
     expect(GLYPH_SHADER).toMatch(/return vec4f\(color\.rgb \* alpha, alpha\);/);
     // Straight-alpha output would be reinterpreted as premultiplied: edges brighten.
     expect(GLYPH_SHADER).not.toMatch(/sample\.rgb, sample\.a \* color\.a/);
@@ -326,6 +376,19 @@ describe("shader uniform layout", () => {
     expect(new Uint32Array(uniform.data.buffer)[SCREEN_OFFSET.shiftY / 4]).toBe(
       0,
     );
+  });
+
+  it("picks the roomy entry only when the next cell is blank and the previous is no symbol", () => {
+    expect(GLYPH_SHADER).toMatch(
+      /fn room_after\(instance: u32, col: u32\) -> bool/,
+    );
+    expect(GLYPH_SHADER).toMatch(
+      /fn symbol_before\(instance: u32, col: u32\) -> bool/,
+    );
+    expect(GLYPH_SHADER).toMatch(
+      /\(entry\.w & 4u\) != 0u && room_after\(instance, col\)/,
+    );
+    expect(GLYPH_SHADER).toMatch(/glyph_table\[previous_index\]\.w & 8u/);
   });
 
   it("binds the storage and texture slots the surface fills", () => {

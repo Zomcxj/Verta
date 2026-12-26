@@ -1,12 +1,12 @@
+import type { GhosttyTerminalModelApi } from "@/modules/terminal/ghostty/GhosttyTerminalModel";
+import type { WindowPresentation } from "@/modules/terminal/ghostty/WindowPresentationPolicy";
+import type { WebGlCellRenderer } from "@/modules/terminal/ghostty/webgl/WebGlCellRenderer";
+import { WebGlTerminalSurface } from "@/modules/terminal/ghostty/webgl/WebGlTerminalSurface";
 import {
   beginTerminalResizeInteraction,
   endTerminalResizeInteraction,
 } from "@/modules/terminal/lib/terminalResizeInteraction";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { GhosttyTerminalModelApi } from "@/modules/terminal/ghostty/GhosttyTerminalModel";
-import type { WindowPresentation } from "@/modules/terminal/ghostty/WindowPresentationPolicy";
-import type { WebGlCellRenderer } from "@/modules/terminal/ghostty/webgl/WebGlCellRenderer";
-import { WebGlTerminalSurface } from "@/modules/terminal/ghostty/webgl/WebGlTerminalSurface";
 
 const bridge = vi.hoisted(() => ({
   runtime: {} as unknown,
@@ -145,6 +145,7 @@ const THEME = {
   backgroundAlpha: 1,
   foreground: [255, 255, 255],
   cursor: [255, 255, 255],
+  cursorText: [0, 0, 0],
   selection: { color: [50, 50, 50], alpha: 0.5 },
   palette: [],
 } as const;

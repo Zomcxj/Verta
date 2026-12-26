@@ -1,10 +1,13 @@
-import { terminalWindowFocused } from "@/modules/terminal/ghostty/renderScheduling";
-import { bindTerminalInteraction } from "@/modules/terminal/ghostty/input/terminalInteraction";
-import { inputPlacement } from "@/modules/terminal/ghostty/input/inputPlacement";
-import { isClampedScrollEcho, TerminalScrollbarSync } from "@/modules/terminal/ghostty/gpu/terminalScrollbar";
-import { terminalWindowPresentation } from "@/modules/terminal/ghostty/windowPresentation";
-import type { TerminalSurface } from "@/modules/terminal/backend/contracts";
 import { smoothHooks } from "@/bench/smoothHooks";
+import type { TerminalSurface } from "@/modules/terminal/backend/contracts";
+import {
+  isClampedScrollEcho,
+  TerminalScrollbarSync,
+} from "@/modules/terminal/ghostty/gpu/terminalScrollbar";
+import { inputPlacement } from "@/modules/terminal/ghostty/input/inputPlacement";
+import { bindTerminalInteraction } from "@/modules/terminal/ghostty/input/terminalInteraction";
+import { terminalWindowFocused } from "@/modules/terminal/ghostty/renderScheduling";
+import { terminalWindowPresentation } from "@/modules/terminal/ghostty/windowPresentation";
 import { noteTerminalHostResize } from "@/modules/terminal/lib/terminalResizeGesture";
 import {
   subscribeTerminalResizeInteraction,
@@ -19,14 +22,14 @@ import type {
 import { GhosttySearchController } from "../search/GhosttySearchController";
 import { TerminalSelectionController } from "../selection/TerminalSelectionController";
 import { DevicePixelRatioMonitor } from "./DevicePixelRatioMonitor";
-import { TerminalGlyphMap, type RasterBudget } from "./GlyphMap";
+import { type RasterBudget, TerminalGlyphMap } from "./GlyphMap";
 import { type DeviceRect, deviceRectsEqual } from "./PaneRects";
 import { ScreenUniform, type ScreenUniformState } from "./ScreenUniform";
 import { SCREEN_UNIFORM_BYTES } from "./shaders";
 import { fitTerminalViewport } from "./TerminalFit";
 import {
-  TerminalFitQueue,
   type TerminalFitBounds,
+  TerminalFitQueue,
   type TerminalFitQueueDiagnostics,
 } from "./TerminalFitQueue";
 import {
@@ -46,8 +49,8 @@ import {
 } from "./terminalVisuals";
 import {
   detectPlatform,
-  textContrastFor,
   type TextContrast,
+  textContrastFor,
 } from "./textContrast";
 import {
   CELL_RECORD_BYTES,
@@ -451,10 +454,7 @@ export class WebGpuTerminalSurface
    * so the input follows that shift rather than the layout position. Runs on every frame, so the
    * style is only written when the cell changes.
    */
-  private placeInput(cursor: {
-    readonly x: number;
-    readonly y: number;
-  }): void {
+  private placeInput(cursor: { readonly x: number; readonly y: number }): void {
     const placed = inputPlacement(
       cursor,
       this.cellSize(),
@@ -1446,6 +1446,8 @@ export class WebGpuTerminalSurface
         ? cursorRect(cursor, cursor.style, this.metrics)
         : null,
       cursorColor: theme.cursor,
+      cursorBlock: cursor.style === "block",
+      cursorText: theme.cursorText,
       background: theme.background,
       backgroundAlpha: theme.backgroundAlpha,
       selection: bounds

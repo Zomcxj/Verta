@@ -3,6 +3,10 @@ import type {
   TerminalFontMetrics,
   TerminalGpuTheme,
 } from "../gpu/terminalVisuals";
+import type {
+  WebGlCellRenderer,
+  WebGlRendererProfile,
+} from "./WebGlCellRenderer";
 import {
   MAX_WEBGL_RENDERER_SLOTS,
   WEBGL_RENDERER_IDLE_TTL_MS,
@@ -10,10 +14,6 @@ import {
   type WebGlRuntimeSurface,
   WebGlTerminalRuntime,
 } from "./WebGlTerminalRuntime";
-import type {
-  WebGlRendererProfile,
-  WebGlCellRenderer,
-} from "./WebGlCellRenderer";
 
 describe("WebGlTerminalRuntime", () => {
   it.each([true, false])(
@@ -395,6 +395,7 @@ const THEME: TerminalGpuTheme = {
   backgroundAlpha: 1,
   foreground: [255, 255, 255],
   cursor: [255, 255, 255],
+  cursorText: [0, 0, 0],
   selection: { color: [80, 80, 80], alpha: 0.5 },
   palette: [],
 };

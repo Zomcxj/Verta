@@ -1,9 +1,4 @@
-import {
-  beginTerminalResizeInteraction,
-  endTerminalResizeInteraction,
-} from "@/modules/terminal/lib/terminalResizeInteraction";
 import type { TerminalDamage } from "@/modules/terminal/backend/contracts";
-import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   GhosttyGpuFrame,
   GhosttyTerminalModelApi,
@@ -13,9 +8,14 @@ import {
   SCREEN_OFFSET,
   SCREEN_UNIFORM_BYTES,
 } from "@/modules/terminal/ghostty/gpu/shaders";
-import { WebGpuTerminalSurface } from "@/modules/terminal/ghostty/gpu/WebGpuTerminalSurface";
 import { deriveFontMetrics } from "@/modules/terminal/ghostty/gpu/terminalVisuals";
+import { WebGpuTerminalSurface } from "@/modules/terminal/ghostty/gpu/WebGpuTerminalSurface";
 import { resetTerminalResizeGestureForTest } from "@/modules/terminal/lib/terminalResizeGesture";
+import {
+  beginTerminalResizeInteraction,
+  endTerminalResizeInteraction,
+} from "@/modules/terminal/lib/terminalResizeInteraction";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 const bridge = vi.hoisted(() => ({ runtime: {} as unknown, visible: true }));
 vi.mock(
@@ -911,6 +911,7 @@ describe("WebGPU surface resource lifecycle", () => {
       backgroundAlpha: 0,
       foreground: [255, 255, 255],
       cursor: [255, 255, 255],
+      cursorText: [0, 0, 0],
       selection: { color: [50, 50, 50], alpha: 0.5 },
       palette: [],
     });
@@ -1439,6 +1440,7 @@ async function harness(options: { scale?: number } = {}) {
       backgroundAlpha: 1,
       foreground: [255, 255, 255],
       cursor: [255, 255, 255],
+      cursorText: [0, 0, 0],
       selection: { color: [50, 50, 50], alpha: 0.5 },
       palette: [],
     },

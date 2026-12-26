@@ -1,5 +1,6 @@
 import { readTerminalTokens } from "@/styles/tokens";
 import type { Rgb } from "../core/packedCells";
+import { resolveCursorText } from "./cursorText";
 
 export type TerminalFontSpec = {
   readonly family: string;
@@ -52,6 +53,8 @@ export type TerminalGpuTheme = {
   readonly backgroundAlpha: number;
   readonly foreground: Rgb;
   readonly cursor: Rgb;
+  /** Colour of the character under a block cursor. */
+  readonly cursorText: Rgb;
   readonly selection: {
     readonly color: Rgb;
     readonly alpha: number;
@@ -183,11 +186,18 @@ export function readTerminalGpuTheme(): TerminalGpuTheme {
   const tokens = readTerminalTokens();
   const selection = cssColorToRgba(tokens.selection);
   const background = cssColorToRgba(tokens.background);
+  const backgroundRgb: Rgb = [background[0], background[1], background[2]];
+  const cursor = cssColorToRgb(tokens.cursor);
   return {
-    background: [background[0], background[1], background[2]],
+    background: backgroundRgb,
     backgroundAlpha: background[3],
     foreground: cssColorToRgb(tokens.foreground),
-    cursor: cssColorToRgb(tokens.cursor),
+    cursor,
+    cursorText: resolveCursorText(
+      cursor,
+      tokens.cursorAccent ? cssColorToRgb(tokens.cursorAccent) : null,
+      backgroundRgb,
+    ),
     selection: {
       color: [selection[0], selection[1], selection[2]],
       alpha: selection[3],
