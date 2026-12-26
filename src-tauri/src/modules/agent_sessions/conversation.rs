@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
@@ -1123,6 +1124,19 @@ pub fn claude_page(
 /// `transcripts/` is searched beside `projects/` because both exist in the wild (the same note
 /// `claude.rs` makes for the session list).
 pub(crate) fn claude_transcript(store_root: &Path, session_id: &str) -> Option<std::path::PathBuf> {
+    let key = (store_root.to_path_buf(), session_id.to_string());
+    if let Some(hit) = transcript_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key).cloned())
+    {
+        // The panel reads the same session every four seconds, and this lookup reads every project
+        // directory of the store. The cached path is only answered while the file is still there:
+        // a transcript deleted or moved between two reads is looked for again by the walk.
+        if hit.is_file() {
+            return Some(hit);
+        }
+    }
     let file = format!("{session_id}.jsonl");
     for folder in ["projects", "transcripts"] {
         let Ok(entries) = std::fs::read_dir(store_root.join(folder)) else {
@@ -1131,11 +1145,34 @@ pub(crate) fn claude_transcript(store_root: &Path, session_id: &str) -> Option<s
         for entry in entries.flatten() {
             let candidate = entry.path().join(&file);
             if candidate.is_file() {
+                remember_transcript(key, candidate.clone());
                 return Some(candidate);
             }
         }
     }
+    if let Ok(mut cache) = transcript_cache().lock() {
+        cache.remove(&key);
+    }
     None
+}
+
+/// Where each session's transcript was last found, so a poll does not walk every project directory.
+fn transcript_cache() -> &'static Mutex<HashMap<(std::path::PathBuf, String), std::path::PathBuf>> {
+    static CACHE: OnceLock<Mutex<HashMap<(std::path::PathBuf, String), std::path::PathBuf>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_transcript(key: (std::path::PathBuf, String), path: std::path::PathBuf) {
+    let Ok(mut cache) = transcript_cache().lock() else {
+        return;
+    };
+    // One entry per session the pane has looked at, and a bound so a long-running app cannot grow
+    // it without end.
+    if cache.len() >= 256 {
+        cache.clear();
+    }
+    cache.insert(key, path);
 }
 
 /// The content blocks in `lines`, oldest first, and whether the window holds more.
@@ -3869,6 +3906,27 @@ mod tests {
             .expect("write transcript");
         let root = dir.path().to_path_buf();
         (dir, root)
+    }
+
+    #[test]
+    fn claude_transcript_lookup_is_not_answered_from_a_stale_cache() {
+        let (temp, root) = claude_fixture();
+        let first = claude_transcript(&root, "ses-abc").expect("transcript");
+        assert_eq!(claude_transcript(&root, "ses-abc").expect("again"), first);
+
+        // Deleted between two reads: the cached path is gone, so the answer is "no transcript"
+        // rather than a path that no longer holds one.
+        std::fs::remove_file(&first).expect("remove");
+        assert_eq!(claude_transcript(&root, "ses-abc"), None);
+
+        // Moved to another project directory (a session resumed from a different folder): the walk
+        // finds it where it now lives.
+        let moved = temp.path().join("projects").join("D--elsewhere");
+        std::fs::create_dir_all(&moved).expect("project dir");
+        let moved = moved.join("ses-abc.jsonl");
+        std::fs::write(&moved, "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n")
+            .expect("write");
+        assert_eq!(claude_transcript(&root, "ses-abc"), Some(moved));
     }
 
     #[test]
