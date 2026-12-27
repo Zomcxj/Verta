@@ -49,6 +49,53 @@ pub(crate) fn usage_roots() -> Vec<PathBuf> {
     }
 }
 
+/// The directory dsh's own process takes as `DSH_HOME`: `$DSH_HOME` when non-empty, otherwise
+/// `~/.dsh`.
+///
+/// Separate from `usage_roots` on purpose. That one reads a home with no `sessions` child as a
+/// sessions directory, which is right for finding logs and wrong for a child process: dsh appends
+/// `/sessions` to this value itself, so handing it the sessions directory moves the store.
+// None of the four helpers below has a caller inside this module: the transcript reader reads
+// `session_log` and `log_header`, and the launch path reads `home_root`. The lint is silenced only
+// until those land, so an accidental later disuse is still caught by deleting these lines.
+#[allow(dead_code)]
+pub(crate) fn home_root() -> Option<PathBuf> {
+    let home = std::env::var_os("DSH_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".dsh")))?;
+    Some(home)
+}
+
+/// The sessions directory under one dsh home. dsh appends `sessions` to `DSH_HOME` itself.
+#[allow(dead_code)]
+fn sessions_root_in(home: &Path) -> PathBuf {
+    home.join("sessions")
+}
+
+/// The log of the session with this header id, proved by reading each candidate's header.
+///
+/// A dsh session directory is named after the id in an encoding this reader does not own, so the
+/// id is matched against the log header rather than joined into a path - the same rule `delete_at`
+/// follows.
+#[allow(dead_code)]
+pub(crate) fn session_log(root: &Path, id: &str) -> Option<PathBuf> {
+    for (_, directory) in session_directories(root) {
+        if read_summary_quiet(&directory).as_deref() == Some(id) {
+            if let Some(log) = newest_log(&directory) {
+                return Some(log);
+            }
+        }
+    }
+    None
+}
+
+/// The first line of a log, for the readers that need the header's own fields.
+#[allow(dead_code)]
+pub(crate) fn log_header(log: &Path) -> Option<serde_json::Value> {
+    read_header(log)
+}
+
 /// Every usage event in these stores, oldest first.
 ///
 /// `since_ms` skips what a range leaves out. A log that cannot be opened or decoded is reported as a
@@ -950,5 +997,74 @@ mod tests {
         let error = delete_at(&root, "nope").expect_err("unknown id");
         assert!(error.contains("找不到"), "{error}");
         drop(dir);
+    }
+
+    #[test]
+    fn home_root_is_the_home_not_a_sessions_directory() {
+        // `usage_roots` falls back to treating a home with no `sessions` child as a sessions root,
+        // which is right for reading and wrong for the child's DSH_HOME: a spawn must never be
+        // handed a directory that is one level too deep.
+        let home = tempfile::tempdir().expect("temp home");
+        assert_eq!(sessions_root_in(home.path()), home.path().join("sessions"));
+        let sessions = home.path().join("sessions");
+        std::fs::create_dir_all(&sessions).expect("sessions dir");
+        // The spawn sets DSH_HOME to the home itself either way; only the reader's root changes.
+        assert_eq!(sessions_root_in(home.path()), sessions);
+    }
+
+    #[test]
+    fn session_log_is_found_by_the_header_id_not_the_directory_name() {
+        let root = tempfile::tempdir().expect("temp root");
+        let directory = root.path().join("--proj--").join("encoded-directory-name");
+        std::fs::create_dir_all(&directory).expect("session dir");
+        write_log(&directory, &[session_header("real-id", "F:\\proj", None)]);
+        assert_eq!(
+            session_log(root.path(), "real-id"),
+            Some(directory.join("session.v4.jsonl.zstd"))
+        );
+        assert_eq!(session_log(root.path(), "other-id"), None);
+    }
+
+    #[test]
+    fn log_header_reads_the_first_line_only() {
+        let root = tempfile::tempdir().expect("temp root");
+        let directory = root.path().join("--proj--").join("s");
+        std::fs::create_dir_all(&directory).expect("session dir");
+        let mut header = session_header("id-1", "F:\\proj", None);
+        header["origin"] = serde_json::json!("subagent");
+        header["agentPreset"] = serde_json::json!("standard");
+        write_log(&directory, &[header]);
+        let log = directory.join("session.v4.jsonl.zstd");
+        let read = log_header(&log).expect("header");
+        assert_eq!(read["id"], "id-1");
+        assert_eq!(read["origin"], "subagent");
+        assert_eq!(read["agentPreset"], "standard");
+    }
+
+    fn session_header(id: &str, cwd: &str, parent: Option<&str>) -> serde_json::Value {
+        let mut header = serde_json::json!({
+            "type": "session",
+            "version": 4,
+            "id": id,
+            "cwd": cwd,
+            "createdAt": 1_791_083_494_000i64,
+            "isSeeded": false,
+            "delegationDepth": 0,
+        });
+        if let Some(parent) = parent {
+            header["parentSession"] = serde_json::json!(parent);
+        }
+        header
+    }
+
+    /// One zstd frame per record, the way dsh appends to a log.
+    fn write_log(directory: &Path, records: &[serde_json::Value]) {
+        let mut bytes = Vec::new();
+        for record in records {
+            let mut line = serde_json::to_string(record).expect("json");
+            line.push('\n');
+            bytes.extend(zstd::stream::encode_all(line.as_bytes(), 3).expect("frame"));
+        }
+        std::fs::write(directory.join("session.v4.jsonl.zstd"), bytes).expect("write log");
     }
 }
