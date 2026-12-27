@@ -123,12 +123,42 @@ impl JobProcess {
     }
 }
 
+/// One owned child, its pipes, and - when asked for - its stderr.
+pub(crate) struct OwnedChild {
+    pub process: JobProcess,
+    pub writer: std::io::PipeWriter,
+    pub reader: std::io::PipeReader,
+    /// Present only when the caller asked for stderr. A reader that never drains this pipe blocks a
+    /// chatty child, which is why the default sends stderr to NUL.
+    // `dead_code` until the live runtime (plan 2) reads the captured pipe; the library build has no
+    // caller of this field yet, and the test that does read it is not part of that build.
+    #[allow(dead_code)]
+    pub errors: Option<std::io::PipeReader>,
+}
+
 /// No process is created unless Windows accepts the job and explicit inheritance attributes.
 pub(crate) fn spawn_owned(
     application: &std::ffi::OsStr,
     command_line: &std::ffi::OsStr,
     cwd: &std::path::Path,
 ) -> io::Result<(JobProcess, std::io::PipeWriter, std::io::PipeReader)> {
+    let child = spawn_owned_with(application, command_line, cwd, &[], false)?;
+    Ok((child.process, child.writer, child.reader))
+}
+
+/// The same, with environment variables layered over this process's own and, optionally, stderr
+/// captured instead of discarded.
+///
+/// `env` is added to the inherited block rather than replacing it: a child that lost `PATH` could
+/// not find the interpreter it was started with. The block is sorted the way
+/// `CREATE_UNICODE_ENVIRONMENT` requires.
+pub(crate) fn spawn_owned_with(
+    application: &std::ffi::OsStr,
+    command_line: &std::ffi::OsStr,
+    cwd: &std::path::Path,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    capture_stderr: bool,
+) -> io::Result<OwnedChild> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, TRUE};
@@ -172,6 +202,41 @@ pub(crate) fn spawn_owned(
         }
     }
 
+    /// The inherited environment with `overrides` layered on, as the NUL-separated UTF-16 block
+    /// `CreateProcessW` takes.
+    fn environment_block(
+        overrides: &[(std::ffi::OsString, std::ffi::OsString)],
+    ) -> io::Result<Vec<u16>> {
+        let mut merged: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
+        for (key, value) in std::env::vars_os() {
+            let overridden = overrides.iter().any(|(name, _)| {
+                name.to_string_lossy()
+                    .eq_ignore_ascii_case(&key.to_string_lossy())
+            });
+            if !overridden {
+                merged.push((key, value));
+            }
+        }
+        merged.extend(overrides.iter().cloned());
+        // Windows expects the block sorted case-insensitively by name.
+        merged.sort_by(|left, right| {
+            left.0
+                .to_string_lossy()
+                .to_lowercase()
+                .cmp(&right.0.to_string_lossy().to_lowercase())
+        });
+        let mut block: Vec<u16> = Vec::new();
+        for (key, value) in merged {
+            let mut entry = key;
+            entry.push("=");
+            entry.push(value);
+            block.extend(entry.encode_wide());
+            block.push(0);
+        }
+        block.push(0);
+        Ok(block)
+    }
+
     struct Attributes {
         storage: Vec<usize>,
     }
@@ -192,16 +257,30 @@ pub(crate) fn spawn_owned(
     let job = ProcessJob::create_empty()?;
     let (input, writer) = std::io::pipe()?;
     let (reader, output) = std::io::pipe()?;
-    let null = std::fs::OpenOptions::new().write(true).open("NUL")?;
+    let (errors, error_output) = std::io::pipe()?;
+    let discarded = if capture_stderr {
+        None
+    } else {
+        Some(std::fs::OpenOptions::new().write(true).open("NUL")?)
+    };
     let input = inheritable(input.as_raw_handle())?;
     let output = inheritable(output.as_raw_handle())?;
-    let null = inheritable(null.as_raw_handle())?;
+    let error_handle = if capture_stderr {
+        inheritable(error_output.as_raw_handle())?
+    } else {
+        inheritable(discarded.as_ref().expect("NUL").as_raw_handle())?
+    };
     let handles = [
         input.as_raw_handle(),
         output.as_raw_handle(),
-        null.as_raw_handle(),
+        error_handle.as_raw_handle(),
     ];
     let jobs = [job.handle];
+    let environment = if env.is_empty() {
+        None
+    } else {
+        Some(environment_block(env)?)
+    };
 
     // SAFETY: all buffers and attribute values stay alive through CreateProcessW and list deletion.
     // The job handle is non-inheritable and its limits do not permit any form of breakaway.
@@ -249,6 +328,9 @@ pub(crate) fn spawn_owned(
         startup.StartupInfo.hStdError = handles[2];
         startup.lpAttributeList = attributes.ptr();
         let mut process: PROCESS_INFORMATION = zeroed();
+        let environment_pointer = environment
+            .as_ref()
+            .map_or(std::ptr::null(), |block| block.as_ptr().cast());
         if CreateProcessW(
             application.as_ptr(),
             command_line.as_mut_ptr(),
@@ -256,7 +338,7 @@ pub(crate) fn spawn_owned(
             std::ptr::null(),
             TRUE,
             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-            std::ptr::null(),
+            environment_pointer,
             cwd.as_ptr(),
             &startup.StartupInfo,
             &mut process,
@@ -266,14 +348,15 @@ pub(crate) fn spawn_owned(
         }
         let process_handle = OwnedHandle::from_raw_handle(process.hProcess);
         let _thread_handle = OwnedHandle::from_raw_handle(process.hThread);
-        Ok((
-            JobProcess {
+        Ok(OwnedChild {
+            process: JobProcess {
                 process: process_handle,
                 job,
             },
             writer,
             reader,
-        ))
+            errors: capture_stderr.then_some(errors),
+        })
     }
 }
 
@@ -320,5 +403,53 @@ mod tests {
                 None => std::thread::sleep(Duration::from_millis(50)),
             }
         }
+    }
+
+    /// The recorder the owned-spawn test starts: it prints one environment variable and one stderr
+    /// line, then exits. Inert unless the test asks for it by name.
+    #[test]
+    #[ignore = "child process used only by the owned-spawn test"]
+    fn owned_spawn_recorder() {
+        println!(
+            "VERTA_OWNED:{}",
+            std::env::var("VERTA_OWNED_VALUE").unwrap_or_default()
+        );
+        eprintln!("VERTA_OWNED_ERR");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_owned_child_sees_the_environment_it_was_given_and_its_stderr_is_readable() {
+        let executable = std::env::current_exe().expect("test binary");
+        let line = format!(
+            "\"{}\" --exact modules::proc::job::tests::owned_spawn_recorder --ignored --nocapture",
+            executable.display()
+        );
+        let child = spawn_owned_with(
+            executable.as_os_str(),
+            std::ffi::OsStr::new(&line),
+            &std::env::temp_dir(),
+            &[(
+                std::ffi::OsString::from("VERTA_OWNED_VALUE"),
+                std::ffi::OsString::from("set-by-the-parent"),
+            )],
+            true,
+        )
+        .expect("owned child");
+        let mut output = String::new();
+        std::io::Read::read_to_string(
+            &mut std::io::BufReader::new(child.reader),
+            &mut output,
+        )
+        .expect("stdout");
+        assert!(output.contains("VERTA_OWNED:set-by-the-parent"), "{output}");
+        let mut errors = String::new();
+        std::io::Read::read_to_string(
+            &mut std::io::BufReader::new(child.errors.expect("stderr pipe")),
+            &mut errors,
+        )
+        .expect("stderr");
+        assert!(errors.contains("VERTA_OWNED_ERR"), "{errors}");
+        drop(child.process);
     }
 }
