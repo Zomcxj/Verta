@@ -47,4 +47,11 @@ describe("a recall", () => {
     expect(body).not.toContain("launched_ms");
     expect(body).toContain("pi_stop_windows");
   });
+
+  it("offers no recall for a tool whose store cannot take a message back", () => {
+    // dsh has no rewind RPC and its log is never rewritten within a generation; zcode's rewind
+    // forks or edits rather than removing. A local tombstone alone would make the pane disagree
+    // with the store.
+    expect(pane).toContain("onRecall={canRecall(tab.tool) ? recall : undefined}");
+  });
 });

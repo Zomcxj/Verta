@@ -42,6 +42,7 @@ import { elapsedLabel, turnRate } from "./lib/turnTime";
 import { borrowable, loadWatched, rememberWatched, sameTurn, watchRecord } from "./lib/turnWatch";
 import { CLAUDE_QUESTION_TOOL, claudeFields, mergeReceipts, piQuestionForm, questionReceipt } from "./lib/questions";
 import { retainAsyncSubscription } from "./lib/serviceWatch";
+import { canRecall } from "./lib/tools";
 
 /** No run is open, which is the state of every transcript at first. */
 const NO_RUNS: ReadonlySet<string> = new Set();
@@ -1640,7 +1641,7 @@ export function ChatPane({
                           block={block}
                           density="collapsed"
                           running={live.running}
-                          onRecall={recall}
+                          onRecall={canRecall(tab.tool) ? recall : undefined}
                         />
                       ))}
                     </MachinerySummary>
@@ -1650,7 +1651,7 @@ export function ChatPane({
                       block={item.block}
                       density={density}
                       running={live.running}
-                      onRecall={recall}
+                      onRecall={canRecall(tab.tool) ? recall : undefined}
                     />
                   )}
                   {/* What this turn came to, under the answer it belongs to. It is drawn like a

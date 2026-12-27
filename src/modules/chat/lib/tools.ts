@@ -1,5 +1,5 @@
 import type { AgentTool } from "@/modules/launcher/lib/types";
-import { PANEL_ONLY_TOOLS, canUseTerminal } from "@/modules/launcher/lib/tools";
+import { canUseTerminal } from "@/modules/launcher/lib/tools";
 
 export { canUseTerminal };
 
@@ -32,7 +32,7 @@ export function isChatTool(tool: string): tool is ChatTool {
  * the store, so the control is not offered.
  */
 export function canRecall(tool: string): boolean {
-  return !(PANEL_ONLY_TOOLS as readonly string[]).includes(tool);
+  return canUseTerminal(tool);
 }
 
 /**

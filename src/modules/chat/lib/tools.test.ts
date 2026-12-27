@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { PANEL_ONLY_TOOLS } from "@/modules/launcher/lib/tools";
 import { canOpenInChat, canRecall, canUseTerminal, isChatTool } from "./tools";
@@ -83,5 +84,8 @@ describe("panel-only tools", () => {
     // The launcher, projects and explorer modules build their menus from AGENT_TOOLS; a second
     // list here is how "open with dsh" survived. One list, one place.
     expect(PANEL_ONLY_TOOLS).toEqual(["zcode", "dsh"]);
+    const source = readFileSync(new URL("./tools.ts", import.meta.url), "utf8");
+    expect(source).not.toContain("PANEL_ONLY:");
+    expect(source).not.toContain("const PANEL_ONLY");
   });
 });

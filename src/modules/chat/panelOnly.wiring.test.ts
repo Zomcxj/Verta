@@ -19,12 +19,21 @@ describe("panel-only tools never reach a terminal", () => {
 
   it("guards the preload, the pane attach, the restart and the view switch", () => {
     const app = read("../../app/App.tsx");
-    // The preload effect and the terminal-tab path, each with its own line.
     expect(app).toContain("if (!canUseTerminal(tab.tool)) return;");
     expect(app).toContain("if (!canUseTerminal(tab.agent)) return;");
-    // handleOpenChat: codex keeps its own rule, the panel-only tool stops after it.
     expect(app).toContain("if (!canUseTerminal(session.tool)) return;");
-    expect(app).toContain('throw new Error(t("chat.terminalUnavailable"))');
+    // The whole line, condition included: a weakened condition with the throw still there would
+    // otherwise pass.
+    expect(app).toContain('if (!canUseTerminal(tab.tool)) throw new Error(t("chat.terminalUnavailable"));');
+  });
+
+  it("keeps a last door in front of every shell it could start", () => {
+    const app = read("../../app/App.tsx");
+    // startChatTerminal is the one place a terminal is ever handed a command.
+    expect(app).toContain("if (!canUseTerminal(tool)) return;");
+    // The two new-session handlers call newSessionCommand directly; the menus are filtered, but a
+    // third menu built from AGENT_TOOLS must not be able to reach a bare cmd shell.
+    expect(app.match(/if \(!canUseTerminal\(tool\)\) return;/g)?.length).toBe(3);
   });
 
   it("refuses to attach or restart a PTY pane on a panel-only tab", () => {

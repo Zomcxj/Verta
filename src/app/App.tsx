@@ -1682,6 +1682,8 @@ export default function App() {
 
   const handleNewProjectSession = useCallback(
     (entry: ProjectEntry, tool: AgentTool) => {
+      // The menus are filtered; this is the last door, and it matches `startChatTerminal`'s.
+      if (!canUseTerminal(tool)) return;
       const distro =
         entry.workspace.kind === "wsl" ? entry.workspace.distro : null;
       const command = newSessionCommand(tool, distro);
@@ -1725,6 +1727,7 @@ export default function App() {
    */
   const handleNewFolderSession = useCallback(
     (path: string, tool: AgentTool) => {
+      if (!canUseTerminal(tool)) return;
       const { cwd, title, workspace } = folderSessionTarget(path, workspaceEnv);
       const distro = workspace.kind === "wsl" ? workspace.distro : null;
       const command = newSessionCommand(tool, distro);
