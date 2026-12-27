@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { QuestionField, QuestionValue } from "@/lib/native";
 import { transcriptItems, userQuestions } from "./density";
-import { PI_OTHER_OPTION, activeFields, claudeFields, completeAnswer, formAnswer, mergeReceipts, piQuestionForm, questionReceipt } from "./questions";
+import { PI_OTHER_OPTION, activeFields, claudeFields, completeAnswer, dshQuestionFields, formAnswer, mergeReceipts, piQuestionForm, questionReceipt } from "./questions";
 
 describe("interactive questions", () => {
   it("does not submit an empty answer when no questions are visible", () => {
@@ -174,5 +174,36 @@ describe("interactive questions", () => {
     const merged = mergeReceipts([receipt, reply, later]);
     expect(merged).toHaveLength(3);
     expect(merged.map((block) => block.id)).toEqual([receipt.id, reply.id, later.id]);
+  });
+});
+
+describe("dshQuestionFields", () => {
+  it("maps a dsh question card onto the shared fields", () => {
+    const fields = dshQuestionFields({
+      questions: [
+        { id: "one", question: "which?", header: "pick", detail: "pick one",
+          options: [{ label: "A", description: "first" }, { label: "B" }] },
+        { id: "two", question: "how many?", multiSelect: true,
+          options: [{ label: "1" }, { label: "2" }] },
+      ],
+    });
+    expect(fields).toHaveLength(2);
+    expect(fields[0]).toMatchObject({
+      key: "one", title: "which?", description: "pick one", type: "string", required: true, custom: true,
+    });
+    const first = fields[0];
+    if (first === undefined || first.type !== "string") throw new Error("expected a string field");
+    expect(first.options).toEqual([
+      { value: "A", label: "A", description: "first" },
+      { value: "B", label: "B", description: undefined },
+    ]);
+    expect(fields[1]).toMatchObject({ key: "two", type: "multiselect", required: true });
+  });
+
+  it("refuses a card with no question or no id", () => {
+    expect(dshQuestionFields({ questions: [] })).toEqual([]);
+    expect(dshQuestionFields({ questions: [{ question: "no id", options: [{ label: "A" }] }] })).toEqual([]);
+    expect(dshQuestionFields({ questions: [{ id: "x", question: "" }] })).toEqual([]);
+    expect(dshQuestionFields(null)).toEqual([]);
   });
 });

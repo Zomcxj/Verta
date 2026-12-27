@@ -2,7 +2,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown01Icon, Copy01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { listen } from "@tauri-apps/api/event";
-import { type Attachment, type ConversationBlock, type ConversationPage, native, type QuestionAnswer, type SessionForm, type SessionPanel, type TurnStat } from "@/lib/native";
+import { type Attachment, type ConversationBlock, type ConversationPage, type DshEvent, type DshExit, native, type QuestionAnswer, type SessionForm, type SessionPanel, type TurnStat } from "@/lib/native";
 import { cn } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";
 import { useT } from "@/modules/i18n";
@@ -40,7 +40,7 @@ import { loadLastTurn, pairTurns, rememberLastTurn, rememberedMatches, turnEnds,
 import { clearTurnStatsAfterRecall } from "./lib/turnCache";
 import { elapsedLabel, turnRate } from "./lib/turnTime";
 import { borrowable, loadWatched, rememberWatched, sameTurn, watchRecord } from "./lib/turnWatch";
-import { CLAUDE_QUESTION_TOOL, claudeFields, mergeReceipts, piQuestionForm, questionReceipt } from "./lib/questions";
+import { CLAUDE_QUESTION_TOOL, claudeFields, dshQuestionFields, mergeReceipts, piQuestionForm, questionReceipt } from "./lib/questions";
 import { retainAsyncSubscription } from "./lib/serviceWatch";
 import { canRecall } from "./lib/tools";
 
@@ -724,7 +724,7 @@ export function ChatPane({
    * Only the pane going away closes the process.
    */
   useEffect(() => {
-    if (tab.tool !== "claude" && tab.tool !== "pi") return;
+    if (tab.tool !== "claude" && tab.tool !== "pi" && tab.tool !== "dsh") return;
     let disposed = false;
     const unlisten: Array<() => void> = [];
     const keep = (promise: Promise<() => void>) => {
@@ -755,7 +755,7 @@ export function ChatPane({
           resync();
         }),
       );
-    } else {
+    } else if (tab.tool === "pi") {
       keep(listen<{ sessionId: string; record: unknown }>("pi://event", (event) => {
         if (disposed || event.payload?.sessionId !== tab.sessionId) return;
         setLive((current) => applyPiRecord(current, event.payload.record));
@@ -771,6 +771,7 @@ export function ChatPane({
       for (const off of unlisten) off();
       // Closing the pane closes the turn: a process left behind keeps spending quota.
       if (tab.tool === "claude") void native.claudeClose(tab.sessionId).catch(() => undefined);
+      else if (tab.tool === "dsh") void native.dshClose(tab.sessionId).catch(() => undefined);
       else void native.piClose(tab.sessionId).catch((failure: unknown) => toast.error(String(failure)));
     };
   }, [tab.tool, tab.sessionId, resync]);
@@ -804,6 +805,53 @@ export function ChatPane({
     };
   }, [resync, tab.sessionId, tab.tool]);
 
+  // dsh's runtime: durable records only, so a block appears when it is committed.
+  useEffect(() => {
+    if (tab.tool !== "dsh") return;
+    let disposed = false;
+    const subscriptions = [
+      listen<DshEvent>("dsh://event", (event) => {
+        if (disposed || event.payload.sessionId !== tab.sessionId) return;
+        const payload = event.payload;
+        setLive((current) => {
+          let blocks = current.blocks;
+          for (const block of payload.blocks) {
+            const at = blocks.findIndex((item) => item.id === block.id);
+            blocks = at < 0 ? [...blocks, block] : blocks.map((item, index) => (index === at ? block : item));
+          }
+          let permissions = current.permissions;
+          if (payload.card !== null) {
+            permissions = permissions.some((item) => item.id === payload.card?.id)
+              ? permissions
+              : [...permissions, payload.card];
+          }
+          if (payload.withdrawn !== null) {
+            permissions = permissions.filter((item) => item.id !== payload.withdrawn);
+          }
+          return {
+            ...current,
+            blocks,
+            permissions,
+            running: payload.running ?? current.running,
+          };
+        });
+      }),
+      listen<DshExit>("dsh://exit", (event) => {
+        if (disposed || event.payload.sessionId !== tab.sessionId) return;
+        setLive((current) => ({ ...current, running: false, permissions: [] }));
+        if (!event.payload.expected) {
+          const tail = event.payload.stderrTail.join("\n");
+          setError(tail === "" ? t("chat.dshExited") : `${t("chat.dshExited")}\n${tail}`);
+        }
+        resync();
+      }),
+    ];
+    return () => {
+      disposed = true;
+      for (const subscription of subscriptions) void subscription.then((off) => off());
+    };
+  }, [resync, tab.sessionId, tab.tool, t]);
+
   useEffect(() => {
     if (tab.tool !== "codex" || !visible || !tab.cwd) return;
     let cancelled = false;
@@ -816,6 +864,25 @@ export function ChatPane({
     }).catch((failure: unknown) => { if (!cancelled) setError(String(failure)); });
     return () => { cancelled = true; };
   }, [codexStateVersion, tab.cwd, tab.sessionId, tab.tool, visible]);
+
+  useEffect(() => {
+    if (tab.tool !== "dsh" || !visible) return;
+    let cancelled = false;
+    void native
+      .dshState(tab.sessionId)
+      .then((state) => {
+        if (cancelled) return;
+        setLive((current) => ({
+          ...current,
+          running: state.running,
+          permissions: state.pending,
+        }));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [tab.sessionId, tab.tool, visible]);
 
   useEffect(() => {
     if (live.error) setError(live.error);
@@ -1165,6 +1232,23 @@ export function ChatPane({
               };
         });
         return;
+      }
+      if (tab.tool === "dsh") {
+        if (tab.cwd === undefined) throw new Error(t("chat.cwdUnknown"));
+        // The first interactive action attaches the runtime; the transcript itself never did.
+        await native.dshOpen(tab.sessionId);
+        await native.dshSend(tab.sessionId, text, attachments);
+        // dsh reports a prompt as a durable enqueue receipt, so the bubble is drawn here and the
+        // durable copy arrives with the resync the turn's end triggers.
+        setLive((current) => {
+          const already = current.blocks.some(
+            (block) => block.role === "user" && block.text === text && !isRecalled(recalled, block),
+          );
+          return already
+            ? current
+            : { ...current, blocks: [...current.blocks, optimisticUser(text, Date.now())] };
+        });
+        return;
       } else {
         await native.chatSend(tab.sessionId, text, attachments);
       }
@@ -1193,6 +1277,13 @@ export function ChatPane({
     // turn running; the RPC abort is the only stop that process understands.
     if (tab.tool === "pi") {
       await native.piAbort(tab.sessionId);
+      setStopped(true);
+      return;
+    }
+    if (tab.tool === "dsh") {
+      // There is no cancel RPC: the turn ends when this tab's runtime does, and an uncommitted
+      // answer is lost with it. The transcript re-reads once the process is gone.
+      await native.dshStop(tab.sessionId);
       setStopped(true);
       return;
     }
@@ -1270,6 +1361,22 @@ export function ChatPane({
         setLive((current) => ({ ...current, permissions: current.permissions.filter((request) => request.id !== requestId) }));
         return;
       }
+      if (tab.tool === "dsh") {
+        // dsh's approval wire has the same two answers as claude's card: `allowed-once` grants the
+        // call and `rejected` refuses it. There is no "every one after this" to send.
+        const outcome = decision === "allow" || decision === "once"
+          ? "once"
+          : decision === "deny" || decision === "reject"
+            ? "reject"
+            : null;
+        if (outcome === null) return;
+        await native.dshPermissionReply(tab.sessionId, requestId, outcome);
+        setLive((current) => ({
+          ...current,
+          permissions: current.permissions.filter((request) => request.id !== requestId),
+        }));
+        return;
+      }
       if (decision === "allow" || decision === "deny") return;
       await native.chatPermissionReply(tab.sessionId, requestId, decision);
     },
@@ -1289,6 +1396,26 @@ export function ChatPane({
     }
     remove();
   }, [tab.sessionId]);
+
+  const replyDshQuestion = useCallback(
+    async (requestId: string, answer: QuestionAnswer, cancelled = false) => {
+      const remove = () =>
+        setLive((current) => ({
+          ...current,
+          permissions: current.permissions.filter((item) => item.id !== requestId),
+        }));
+      try {
+        if (cancelled) await native.dshCancelQuestion(tab.sessionId, requestId);
+        else await native.dshAnswerQuestion(tab.sessionId, requestId, answer);
+      } catch (failure) {
+        // The runtime stopped waiting: the card goes, and the reader sees why the answer did nothing.
+        if (String(failure).includes("不再等")) remove();
+        throw failure;
+      }
+      remove();
+    },
+    [tab.sessionId],
+  );
 
   useEffect(() => {
     const timers = live.permissions.flatMap((request) =>
@@ -1316,7 +1443,8 @@ export function ChatPane({
         (request) =>
           tab.tool !== "pi" &&
           request.action !== "item/tool/requestUserInput" &&
-          (tab.tool !== "claude" || request.action !== CLAUDE_QUESTION_TOOL),
+          (tab.tool !== "claude" || request.action !== CLAUDE_QUESTION_TOOL) &&
+          (tab.tool !== "dsh" || request.action !== "user-question/ask"),
       ),
     [live.permissions, tab.tool],
   );
@@ -1327,6 +1455,9 @@ export function ChatPane({
   }) : tab.tool === "codex" ? live.permissions.flatMap((request) => {
     const form = codexQuestionForm(request);
     return form ? [form] : [];
+  }) : tab.tool === "dsh" ? live.permissions.flatMap((request) => {
+    const fields = request.action === "user-question/ask" ? dshQuestionFields(request.input) : [];
+    return fields.length > 0 ? [{ id: request.id, title: "", fields }] : [];
   }) : tab.tool !== "claude" ? forms : live.permissions
     .filter((request) => request.action === CLAUDE_QUESTION_TOOL)
     .map((request) => ({ id: request.id, title: "", fields: claudeFields(request.input) })),
@@ -1369,6 +1500,11 @@ export function ChatPane({
         throw failure;
       }
       remove();
+    } else if (tab.tool === "dsh") {
+      // The card's answer batch is keyed by the server's question ids, which are the field keys;
+      // skipping the card is the server's own `{ cancelled: true }`, never an answer.
+      if (answer === null) await replyDshQuestion(form.id, {}, true);
+      else await replyDshQuestion(form.id, answer);
     } else if (tab.tool === "claude") {
       const answers = answer === null ? undefined : form.fields.map(({ key }) => {
         const value = answer[key];
@@ -1684,7 +1820,7 @@ export function ChatPane({
         ) : null}
         <PermissionCards
           requests={permissionRequests}
-          answers={tab.tool === "claude" ? "two" : "three"}
+          answers={tab.tool === "claude" || tab.tool === "dsh" ? "two" : "three"}
           onReply={replyPermission}
         />
         </div>

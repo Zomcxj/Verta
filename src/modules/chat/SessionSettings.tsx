@@ -9,6 +9,7 @@ import {
   type OpencodeSessionModel,
   type PiState,
   type CodexState,
+  type DshState,
   native,
 } from "@/lib/native";
 import { cn } from "@/lib/utils";
@@ -420,6 +421,8 @@ export function SessionSettings({ tool, sessionId, cwd, reported, running, piSet
       running={running}
       t={t}
     />
+  ) : tool === "dsh" ? (
+    <DshSettings sessionId={sessionId} visible={visible} running={running} t={t} />
   ) : null;
 }
 
@@ -502,6 +505,52 @@ function PiSettings({ sessionId, cwd, saved, visible, refreshVersion, t }: { ses
 }
 
 type Labels = ReturnType<typeof useT>;
+
+/**
+ * dsh's settings, as the log and the runtime report them.
+ *
+ * dsh has no model catalogue and no setter: the route a session runs on is the one its log records,
+ * and changing it means restarting the runtime with another route, which rewrites the session's
+ * stored selection. So the route is shown read-only, the permission preset is shown as the runtime
+ * last reported it, and the context ring is the route-matched figure the reader produced.
+ */
+function DshSettings({ sessionId, visible, running, t }: { sessionId: string; visible: boolean; running: boolean; t: Labels }) {
+  const [state, setState] = useState<DshState | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: A turn starting or ending moves what the runtime reports, so the read follows it.
+  useEffect(() => {
+    if (!visible) return;
+    let cancelled = false;
+    void native
+      .dshState(sessionId)
+      .then((next) => {
+        if (cancelled) return;
+        setState(next);
+        setError(null);
+      })
+      .catch((failure: unknown) => {
+        if (!cancelled) setError(String(failure));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, visible, running]);
+  const usage = state?.contextUsage ?? null;
+  const percent = usage === null ? null : contextPercent(usage);
+  return (
+    <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+      <span className="truncate" title={state?.provider ?? undefined}>
+        {state?.model ?? t("chat.dshModelUnknown")}
+      </span>
+      {state?.effort ? <span className="shrink-0">{state.effort}</span> : null}
+      {state?.permission ? <span className="shrink-0">{state.permission}</span> : null}
+      {usage !== null && percent !== null ? (
+        <span className="shrink-0">{contextLabel(usage)}</span>
+      ) : null}
+      {error === null ? null : <span className="text-destructive">{error}</span>}
+    </div>
+  );
+}
 
 function CodexSettings({ sessionId, cwd, visible, running, refreshVersion, t }: { sessionId: string; cwd?: string; visible: boolean; running: boolean; refreshVersion: number; t: Labels }) {
   const [state, setState] = useState<CodexState | null>(null);

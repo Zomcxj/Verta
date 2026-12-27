@@ -167,6 +167,53 @@ export function claudeFields(input: unknown): QuestionField[] {
   return fields;
 }
 
+/**
+ * dsh's `user-question/ask` card, as the shared question card's fields.
+ *
+ * The server's own question ids are the field keys, so the answer batch names each question once
+ * without a second mapping. Options are answered by label, which is what the server's answer item
+ * carries, and anything the reader types rides as custom text.
+ */
+export function dshQuestionFields(input: unknown): QuestionField[] {
+  const questions =
+    input && typeof input === "object" && !Array.isArray(input) && "questions" in input
+      ? (input as { questions?: unknown }).questions
+      : undefined;
+  if (!Array.isArray(questions)) return [];
+  const fields: QuestionField[] = [];
+  for (const question of questions) {
+    if (!question || typeof question !== "object") return [];
+    const record = question as Record<string, unknown>;
+    const id = typeof record.id === "string" ? record.id : "";
+    const title = typeof record.question === "string" ? record.question.trim() : "";
+    if (!id || !title) return [];
+    const options: QuestionOption[] = [];
+    if (Array.isArray(record.options)) {
+      for (const item of record.options) {
+        if (!item || typeof item !== "object") return [];
+        const option = item as Record<string, unknown>;
+        const label = typeof option.label === "string" ? option.label : "";
+        if (!label) return [];
+        options.push({
+          value: label,
+          label,
+          description: typeof option.description === "string" ? option.description : undefined,
+        });
+      }
+    }
+    fields.push({
+      key: id,
+      title,
+      description: typeof record.detail === "string" ? record.detail : undefined,
+      type: record.multiSelect === true ? "multiselect" : "string",
+      options,
+      required: true,
+      custom: true,
+    });
+  }
+  return fields;
+}
+
 export function activeFields(fields: QuestionField[], values: QuestionDraft): QuestionField[] {
   return fields.filter((field) => field.when?.every(({ key, op, value }) => {
     const matches = values.get(key) === value;

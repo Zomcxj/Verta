@@ -1079,6 +1079,35 @@ export type CodexState = {
   catalogueError: string | null;
 };
 
+/** What one dsh tab's runtime is doing, or what its log recorded when nothing is attached. */
+export type DshState = {
+  installed: boolean;
+  running: boolean;
+  ready: boolean;
+  provider: string | null;
+  model: string | null;
+  effort: string | null;
+  permission: string | null;
+  contextUsage: ContextUsage | null;
+  pending: PermissionRequest[];
+  error: string | null;
+};
+
+/** One record the dsh runtime reported, in the pane's own block vocabulary. */
+export type DshEvent = {
+  sessionId: string;
+  blocks: ConversationBlock[];
+  running: boolean | null;
+  card: PermissionRequest | null;
+  withdrawn: string | null;
+};
+
+export type DshExit = {
+  sessionId: string;
+  stderrTail: string[];
+  expected: boolean;
+};
+
 export type PiExtensionRequest = {
   id: string;
   method: "select" | "confirm" | "input" | "editor";
@@ -1637,6 +1666,26 @@ export const native = {
   piAnswerAsk: (sessionId: string, answers: string[]) =>
     invoke<void>("pi_answer_ask", { sessionId, answers }),
   piClose: (sessionId: string) => invoke<void>("pi_close", { sessionId }),
+  /** What a dsh tab's runtime is doing; reads the log's route when nothing is attached. */
+  dshState: (sessionId: string) => invoke<DshState>("dsh_state", { sessionId }),
+  /**
+   * Attach the runtime. The first interactive action does this; opening a transcript never does.
+   * A refusal (subagent, no recorded route, an unknown preset) is the tool's own sentence.
+   */
+  dshOpen: (sessionId: string) => invoke<DshState>("dsh_open", { sessionId }),
+  dshSend: (sessionId: string, text: string, attachments: Attachment[]) =>
+    invoke<void>("dsh_send", { sessionId, text, attachments }),
+  /** Stop this tab's runtime. dsh has no cancel: the turn ends when the process does. */
+  dshStop: (sessionId: string) => invoke<void>("dsh_stop", { sessionId }),
+  dshClose: (sessionId: string) => invoke<void>("dsh_close", { sessionId }),
+  dshAnswerQuestion: (sessionId: string, requestId: string, answers: QuestionAnswer) =>
+    invoke<void>("dsh_answer_question", { sessionId, requestId, answers }),
+  dshCancelQuestion: (sessionId: string, requestId: string) =>
+    invoke<void>("dsh_cancel_question", { sessionId, requestId }),
+  dshPermissionReply: (sessionId: string, requestId: string, decision: "once" | "reject") =>
+    invoke<void>("dsh_permission_reply", { sessionId, requestId, decision }),
+  dshSetPermission: (sessionId: string, preset: string) =>
+    invoke<void>("dsh_set_permission", { sessionId, preset }),
   /** Find git repos up to `depth` levels below root (default 2). */
   projectsScan: (root: string, depth?: number) =>
     invoke<string[]>("projects_scan", {
