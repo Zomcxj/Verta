@@ -1,4 +1,7 @@
 import type { AgentTool } from "@/modules/launcher/lib/types";
+import { PANEL_ONLY_TOOLS, canUseTerminal } from "@/modules/launcher/lib/tools";
+
+export { canUseTerminal };
 
 /**
  * The tools whose stored transcript this app can read.
@@ -16,29 +19,8 @@ export const CHAT_TOOLS = [
 
 export type ChatTool = (typeof CHAT_TOOLS)[number];
 
-/**
- * The tools this app reads only through their own runtime or store: no CLI mode, no terminal, no
- * PTY. Their rows open the chat pane and nothing else.
- *
- * zcode and dsh are both here: zcode's agent is a bundled runtime its Electron app speaks to over
- * stdio, and dsh's resume flag belongs to a one-shot profile, so neither has a terminal session a
- * reader could sit in front of. `resumeCommand` already refuses both for the same reason.
- */
-const PANEL_ONLY: readonly string[] = ["zcode", "dsh"];
-
 export function isChatTool(tool: string): tool is ChatTool {
   return (CHAT_TOOLS as readonly string[]).includes(tool);
-}
-
-/**
- * Whether this tool has a terminal: a command line that resumes a session, a PTY behind the pane,
- * and the tab menu item that switches between the two views.
- *
- * One predicate for every affordance and every action guard, so a panel-only tool cannot reach a
- * terminal through a path that forgot to check.
- */
-export function canUseTerminal(tool: string): boolean {
-  return !PANEL_ONLY.includes(tool);
 }
 
 /**
@@ -50,7 +32,7 @@ export function canUseTerminal(tool: string): boolean {
  * the store, so the control is not offered.
  */
 export function canRecall(tool: string): boolean {
-  return !PANEL_ONLY.includes(tool);
+  return !(PANEL_ONLY_TOOLS as readonly string[]).includes(tool);
 }
 
 /**

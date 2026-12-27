@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { translate } from "@/modules/i18n/messages";
-import { AGENT_TOOLS } from "@/modules/launcher/lib/tools";
+import { AGENT_TOOLS, canUseTerminal } from "@/modules/launcher/lib/tools";
 import { LOCAL_WORKSPACE, type WorkspaceEnv } from "@/modules/workspace";
 import { agentOpenActions, folderSessionTarget } from "./agentActions";
 
@@ -11,16 +11,24 @@ const zh = (
 ) => translate("zh", key, values);
 
 describe("agentOpenActions", () => {
-  it("gives one entry per agent tool, labelled with the tool", () => {
+  it("gives one entry per agent tool that can start a session, labelled with the tool", () => {
     const opened: string[] = [];
     const actions = agentOpenActions(zh, (tool) => opened.push(tool));
     // Built from the list rather than written out, so a third tool cannot be missing here.
-    expect(actions.map((action) => action.tool)).toEqual(AGENT_TOOLS);
+    expect(actions.map((action) => action.tool)).toEqual(AGENT_TOOLS.filter(canUseTerminal));
     expect(actions.map((action) => action.label)).toEqual(
-      AGENT_TOOLS.map((tool) => `用 ${tool} 打开`),
+      AGENT_TOOLS.filter(canUseTerminal).map((tool) => `用 ${tool} 打开`),
     );
     actions[0].onSelect();
-    expect(opened).toEqual([AGENT_TOOLS[0]]);
+    expect(opened).toEqual([AGENT_TOOLS.filter(canUseTerminal)[0]]);
+  });
+
+  it("offers no entry for a tool that has no new session of its own", () => {
+    // zcode and dsh are read from their own stores; neither has a command line that starts a
+    // session, and "open with dsh" used to open a plain cmd shell named after it.
+    const tools = agentOpenActions(zh, () => undefined).map((action) => action.tool);
+    expect(tools).not.toContain("dsh");
+    expect(tools).not.toContain("zcode");
   });
 
   it("gives nothing at all when nobody is listening", () => {

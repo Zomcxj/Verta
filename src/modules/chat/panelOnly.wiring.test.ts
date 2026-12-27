@@ -13,29 +13,37 @@ const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf
 describe("panel-only tools never reach a terminal", () => {
   it("opens a dsh row in the chat pane instead of planning a shell command", () => {
     const app = read("../../app/App.tsx");
-    expect(app).toContain("canUseTerminal(session.tool)");
+    expect(app).toContain("if (isChatTool(session.tool) && !canUseTerminal(session.tool)) {");
     expect(app).toContain("handleOpenChat(session);");
   });
 
   it("guards the preload, the pane attach, the restart and the view switch", () => {
     const app = read("../../app/App.tsx");
+    // The preload effect and the terminal-tab path, each with its own line.
     expect(app).toContain("if (!canUseTerminal(tab.tool)) return;");
-    expect(app).toContain('if (!canUseTerminal(tab.tool)) throw new Error(t("chat.terminalUnavailable"));');
+    expect(app).toContain("if (!canUseTerminal(tab.agent)) return;");
+    // handleOpenChat: codex keeps its own rule, the panel-only tool stops after it.
+    expect(app).toContain("if (!canUseTerminal(session.tool)) return;");
+    expect(app).toContain('throw new Error(t("chat.terminalUnavailable"))');
   });
 
   it("refuses to attach or restart a PTY pane on a panel-only tab", () => {
     const tabs = read("../tabs/lib/useTabs.ts");
+    // Both functions, each named, so deleting one half cannot pass on the other's line.
+    expect(tabs).toContain("if (tab?.kind !== \"chat\" || !canUseTerminal(tab.tool)) return null;");
     expect(tabs).toContain("if (!canUseTerminal(tab.tool)) return null;");
   });
 
-  it("hides the terminal switch in the tab menu", () => {
+  it("hides the terminal switch in the tab menu for both kinds of tab", () => {
     const chip = read("../tabs/TabChip.tsx");
     expect(chip).toContain("isChatTool(agent) && canUseTerminal(agent)");
+    expect(chip).toContain("(tab.kind === \"chat\" && canUseTerminal(tab.tool))");
   });
 
   it("draws one panel action for a panel-only row, not a dead CLI action", () => {
     const list = read("../launcher/components/SessionList.tsx");
     expect(list).toContain("const panelOnly = isChatTool(session.tool) && !canUseTerminal(session.tool);");
+    expect(list).toContain("{panelOnly ? null : (");
   });
 
   it("gives a tool with no settings controls none, not opencode's", () => {
@@ -43,5 +51,11 @@ describe("panel-only tools never reach a terminal", () => {
     // pickers. The branch is explicit now and this pins it.
     const settings = read("./SessionSettings.tsx");
     expect(settings).toContain(') : tool === "opencode" ? (');
+  });
+
+  it("offers no new session for a panel-only tool", () => {
+    // Both menus are built from AGENT_TOOLS; the predicate is what keeps dsh and zcode out of them.
+    expect(read("../explorer/lib/agentActions.ts")).toContain("AGENT_TOOLS.filter(canUseTerminal)");
+    expect(read("../projects/ProjectsView.tsx")).toContain("...AGENT_TOOLS.filter(canUseTerminal)");
   });
 });

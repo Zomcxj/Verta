@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { PANEL_ONLY_TOOLS } from "@/modules/launcher/lib/tools";
 import { canOpenInChat, canRecall, canUseTerminal, isChatTool } from "./tools";
 
 describe("canOpenInChat", () => {
@@ -76,5 +77,11 @@ describe("panel-only tools", () => {
     for (const tool of ["opencode", "claude", "pi", "codex"]) {
       expect(canRecall(tool)).toBe(true);
     }
+  });
+
+  it("keeps the panel-only list in the tool registry, not in this module", () => {
+    // The launcher, projects and explorer modules build their menus from AGENT_TOOLS; a second
+    // list here is how "open with dsh" survived. One list, one place.
+    expect(PANEL_ONLY_TOOLS).toEqual(["zcode", "dsh"]);
   });
 });

@@ -28,6 +28,7 @@ import {
   AgentIcon,
   type AgentSession,
   type AgentTool,
+  canUseTerminal,
   loadAllAgentSessions,
   relativeTime,
 } from "@/modules/launcher";
@@ -1098,7 +1099,7 @@ function ProjectRowView({
   };
   // Dropdown and context menu share one action list so the two cannot drift apart.
   const actions: Action[] = [
-    ...AGENT_TOOLS.map((tool) => ({
+    ...AGENT_TOOLS.filter(canUseTerminal).map((tool) => ({
       key: `tool:${tool}`,
       label: t("projects.action.openWith", { tool }),
       agent: tool,
