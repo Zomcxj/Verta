@@ -1450,6 +1450,17 @@ pub async fn conversation_image(
                 .ok_or("cannot locate the home directory, so the claude store is unknown")?;
             crate::modules::fs::blocking(move || claude_image(&root, &session_id, &block_id)).await
         }
+        "dsh" => {
+            let home = super::dsh::home_root()
+                .ok_or("cannot locate the home directory, so the dsh store is unknown")?;
+            let root = super::dsh::default_root()
+                .ok_or("cannot locate the home directory, so the dsh store is unknown")?;
+            let attachments = super::dsh_history::attachment_root(&home);
+            crate::modules::fs::blocking(move || {
+                super::dsh_history::image(&attachments, &root, &session_id, &block_id)
+            })
+            .await
+        }
         other => Err(format!("unsupported tool: {other}")),
     }
 }
@@ -2098,6 +2109,11 @@ pub async fn chat_recall(
                 }
             }
         }
+        // dsh has no rewind: its log is never rewritten, and a local tombstone would leave the pane
+        // disagreeing with the store and with the dsh client.
+        "dsh" => {
+            return Err("dsh 不支持撤回：这个面板只读取它的会话记录，不改写。".into());
+        }
         other => return Err(format!("unsupported tool: {other}")),
     };
     Ok(RecallOutcome { removed })
@@ -2143,6 +2159,14 @@ pub async fn chat_turn_tokens(
                 .ok_or("cannot locate the home directory, so the claude store is unknown")?;
             crate::modules::fs::blocking(move || claude_turn_tokens(&root, &session_id, since_ms))
                 .await
+        }
+        "dsh" => {
+            let root = super::dsh::default_root()
+                .ok_or("cannot locate the home directory, so the dsh store is unknown")?;
+            crate::modules::fs::blocking(move || {
+                super::dsh_history::turn_tokens(&root, &session_id, since_ms)
+            })
+            .await
         }
         "pi" => {
             let root = super::pi::default_root()
@@ -2864,6 +2888,12 @@ pub async fn chat_turns(tool: String, session_id: String) -> Result<Vec<TurnStat
                 .ok_or("cannot locate the home directory, so the pi store is unknown")?;
             crate::modules::fs::blocking(move || pi_turns(&root, &session_id)).await
         }
+        "dsh" => {
+            let root = super::dsh::default_root()
+                .ok_or("cannot locate the home directory, so the dsh store is unknown")?;
+            crate::modules::fs::blocking(move || super::dsh_history::turns(&root, &session_id))
+                .await
+        }
         "opencode" => {
             let service = super::chat_service::endpoint_for_recall()?;
             super::chat_service::turns(&service, &session_id).await
@@ -3142,6 +3172,14 @@ pub async fn agent_conversation(
                 .ok_or("cannot locate the home directory, so the claude store is unknown")?;
             crate::modules::fs::blocking(move || {
                 claude_page(&root, &session_id, cursor.as_deref(), limit)
+            })
+            .await
+        }
+        "dsh" => {
+            let root = super::dsh::default_root()
+                .ok_or("cannot locate the home directory, so the dsh store is unknown")?;
+            crate::modules::fs::blocking(move || {
+                super::dsh_history::page(&root, &session_id, cursor.as_deref(), limit)
             })
             .await
         }

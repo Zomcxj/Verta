@@ -1083,6 +1083,12 @@ pub async fn chat_context(
     if tool.as_deref() == Some("claude") {
         return crate::modules::fs::blocking(move || claude_context(&session_id)).await;
     }
+    if tool.as_deref() == Some("dsh") {
+        let root = super::dsh::default_root()
+            .ok_or("cannot locate the home directory, so the dsh store is unknown")?;
+        return crate::modules::fs::blocking(move || super::dsh_history::context(&root, &session_id))
+            .await;
+    }
     let service = endpoint()?;
     context_usage(&service, &session_id).await
 }

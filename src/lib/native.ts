@@ -1262,7 +1262,7 @@ export const native = {
       attachments: attachments ?? null,
     }),
   /** How much of the model's context this session is using, and how much there is. */
-  chatContext: (sessionId: string, tool?: "opencode" | "claude") =>
+  chatContext: (sessionId: string, tool?: "opencode" | "claude" | "dsh") =>
     invoke<ContextUsage>("chat_context", { sessionId, tool }),
   /** The directory an opencode session lives in, from the service. */
   chatDirectory: (sessionId: string) =>

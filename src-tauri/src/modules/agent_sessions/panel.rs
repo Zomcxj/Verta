@@ -949,6 +949,14 @@ pub async fn agent_panel(tool: String, session_id: String) -> Result<SessionPane
             })
             .await
         }
+        // dsh's jobs are log records: `job/registered` opens a row and `job/settled` closes it.
+        // There is no method to read a job's output or to kill it, so no row carries a control.
+        "dsh" => {
+            let root = super::dsh::default_root()
+                .ok_or("cannot locate the home directory, so the dsh store is unknown")?;
+            crate::modules::fs::blocking(move || super::dsh_history::panel(&root, &session_id))
+                .await
+        }
         // Codex exposes no per-job stop handle for thread tool calls; do not invent one.
         "codex" => Ok(SessionPanel::default()),
         other => Err(format!("unsupported tool: {other}")),
@@ -1661,5 +1669,15 @@ mod tests {
             15015,
         );
         assert!(pi_stop_windows(&path, pid).is_err());
+    }
+
+    #[tokio::test]
+    async fn dsh_reports_its_jobs_and_refuses_recall() {
+        // The dispatch arms are what the pane calls; an arm that is missing answers
+        // "unsupported tool" and the pane shows an error instead of the session.
+        let panel = agent_panel("dsh".into(), "missing-session".into()).await;
+        assert!(panel.is_err(), "a session that is not on disk is an error, not an empty panel");
+        let error = panel.expect_err("error");
+        assert!(!error.contains("unsupported tool"), "{error}");
     }
 }

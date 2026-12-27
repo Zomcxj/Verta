@@ -56,10 +56,6 @@ impl Record {
 /// One turn's blocks: everything the reader sees under a single user message.
 struct Run {
     /// The `seq` of the record that opened the run. It is the page cursor.
-    /// `dead_code` on the field alone, not the struct: the struct itself is read (its `blocks` are),
-    /// and only this one field has no non-test reader yet - the tests' `*_at` twins are compiled out
-    /// of the library build. Delete the allow with the module allows when the commands land.
-    #[allow(dead_code)]
     seq: u64,
     blocks: Vec<Block>,
 }
@@ -522,14 +518,6 @@ fn clamp_json(value: &Value) -> String {
 /// whole messages rather than half of one. `cursor` is the `seq` of the oldest run the pane already
 /// holds; a cursor that no longer names a run (the log was replaced) is refused rather than
 /// guessed at, and the pane resyncs.
-// The readers below are this module's whole reason to exist: Task 8 of plan 1 gives each one its
-// caller (`agent_conversation`, `chat_turns`, `chat_turn_tokens`, `chat_context`, `agent_panel`,
-// `conversation_image`), and until then the tests' `*_at` twins are compiled out of the library
-// build, so a non-test `cargo check` sees no caller for any of them. Each allow is temporary in
-// exactly the way `dsh::session_log`'s was: delete it with plan 2's Task 3 Step 5, when the
-// commands land, so a real later disuse is caught again. `route` and `attachment_root` below name
-// their own livelier date.
-#[allow(dead_code)]
 pub(crate) fn page(
     root: &Path,
     id: &str,
@@ -566,13 +554,11 @@ pub(crate) fn page(
 }
 
 /// One turn per user message, with what the answers under it spent.
-#[allow(dead_code)]
 pub(crate) fn turns(root: &Path, id: &str) -> Result<Vec<TurnStat>, String> {
     Ok(transcript(root, id)?.turns.clone())
 }
 
 /// What the turns after `since_ms` wrote, for the speed of the turn the pane watched.
-#[allow(dead_code)]
 pub(crate) fn turn_tokens(root: &Path, id: &str, since_ms: i64) -> Result<TurnUsage, String> {
     let transcript = transcript(root, id)?;
     let relevant: Vec<&TurnStat> = transcript
@@ -588,13 +574,11 @@ pub(crate) fn turn_tokens(root: &Path, id: &str, since_ms: i64) -> Result<TurnUs
 
 /// The route-matched context figure. A route that does not match reports no window rather than a
 /// wrong denominator, and a session with no selection at all reports nothing.
-#[allow(dead_code)]
 pub(crate) fn context(root: &Path, id: &str) -> Result<ContextUsage, String> {
     Ok(transcript(root, id)?.context.clone())
 }
 
 /// The session's background jobs, as the panel strip draws them.
-#[allow(dead_code)]
 pub(crate) fn panel(root: &Path, id: &str) -> Result<SessionPanel, String> {
     Ok(SessionPanel {
         jobs: transcript(root, id)?.jobs.clone(),
@@ -615,7 +599,6 @@ pub(crate) fn route(root: &Path, id: &str) -> Result<Arc<Transcript>, String> {
 /// a path, and it is checked as 64 hex characters before anything is opened. A block that is not an
 /// image of this session answers `None`, which the pane draws as a missing image rather than an
 /// error.
-#[allow(dead_code)]
 pub(crate) fn image(
     attachments: &Path,
     root: &Path,
@@ -686,7 +669,6 @@ pub(crate) fn image(
 }
 
 /// The `seq` and content index an image block id names.
-#[allow(dead_code)]
 fn image_block(block_id: &str) -> Option<(u64, usize)> {
     let rest = block_id.strip_prefix("dsh:")?;
     let (seq, index) = rest.split_once(':')?;
