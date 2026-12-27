@@ -547,7 +547,7 @@ function DshSettings({ sessionId, visible, running, t }: { sessionId: string; vi
       {usage !== null && percent !== null ? (
         <span className="shrink-0">{contextLabel(usage)}</span>
       ) : null}
-      {error === null ? null : <span className="text-destructive">{error}</span>}
+      {error === null ? null : <span role="alert" className="max-w-full break-words text-destructive">{error}</span>}
     </div>
   );
 }

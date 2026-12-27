@@ -868,6 +868,7 @@ export function ChatPane({
   useEffect(() => {
     if (tab.tool !== "dsh" || !visible) return;
     let cancelled = false;
+    const before = permissionsRef.current;
     void native
       .dshState(tab.sessionId)
       .then((state) => {
@@ -875,7 +876,7 @@ export function ChatPane({
         setLive((current) => ({
           ...current,
           running: state.running,
-          permissions: state.pending,
+          permissions: current.permissions === before ? state.pending : current.permissions,
         }));
       })
       .catch(() => undefined);
@@ -1238,15 +1239,18 @@ export function ChatPane({
         // The first interactive action attaches the runtime; the transcript itself never did.
         await native.dshOpen(tab.sessionId);
         await native.dshSend(tab.sessionId, text, attachments);
-        // dsh reports a prompt as a durable enqueue receipt, so the bubble is drawn here and the
-        // durable copy arrives with the resync the turn's end triggers.
+        setStopped(false);
+        // dsh's `session/query` receipt means the server accepted the prompt, not that the turn
+        // ended. The pane's Stop button and turn clock hang off `running`, so mark the turn in
+        // flight here, as claude's branch does; the runtime's first `session.status` (running or
+        // idle) corrects it, and `dsh://exit` clears it.
         setLive((current) => {
           const already = current.blocks.some(
             (block) => block.role === "user" && block.text === text && !isRecalled(recalled, block),
           );
           return already
-            ? current
-            : { ...current, blocks: [...current.blocks, optimisticUser(text, Date.now())] };
+            ? { ...current, running: true }
+            : { ...current, running: true, blocks: [...current.blocks, optimisticUser(text, Date.now())] };
         });
         return;
       } else {

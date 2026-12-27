@@ -16,6 +16,20 @@ describe("dsh's live path is its own", () => {
     expect(pane).toContain("await native.dshStop(tab.sessionId)");
   });
 
+  it("arms the Stop button for a dsh turn the server accepted", () => {
+    // dsh's acceptance is a prompt receipt, not a `session.status`: the pane's Stop button and
+    // turn clock hang off `running`, so the send marks the turn in flight itself, like claude's.
+    const send = pane.slice(pane.indexOf("const send = useCallback"));
+    const start = send.indexOf('if (tab.tool === "dsh") {');
+    expect(start).toBeGreaterThan(-1);
+    const branch = send.slice(start, send.indexOf("\n      } else {", start));
+    expect(branch).toContain("await native.dshSend(tab.sessionId, text, attachments)");
+    expect(branch).toContain("setStopped(false)");
+    expect(branch).toContain("running: true");
+    // Only after the server took the prompt: a refused send leaves the turn as it was.
+    expect(branch.indexOf("running: true")).toBeGreaterThan(branch.indexOf("native.dshSend("));
+  });
+
   it("answers approvals and questions through their own commands", () => {
     expect(pane).toContain("native.dshPermissionReply(");
     expect(pane).toContain("native.dshAnswerQuestion(");
