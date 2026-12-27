@@ -905,11 +905,10 @@ fn blocks_of(state: &mut Session, event: &Value) -> Option<Vec<Block>> {
                 .get("toolCallId")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let (name, input) = state
-                .calls
-                .get(call)
-                .cloned()
-                .unwrap_or_else(|| ("tool".to_string(), None));
+            // The history reader drops a result whose call it never saw (`tools.get(call)`): a
+            // result with no call, or for a call this generation did not open, settles nothing the
+            // page drew, so no block is reported for it.
+            let (name, input) = state.calls.get(call).cloned()?;
             let failed = message.get("isError").and_then(Value::as_bool) == Some(true);
             let output = match &message["content"] {
                 Value::String(text) => clamp(text, MAX_TOOL),
@@ -981,37 +980,70 @@ fn blocks_of(state: &mut Session, event: &Value) -> Option<Vec<Block>> {
     }
 }
 
+/// Whether this `Shared` may still reach the pane for its session id.
+///
+/// A replaced generation (a leftover stopped and a fresh runtime started in `dsh_open`) must not
+/// reach the pane: its late events and its exit notice belong to a runtime the pane has moved on
+/// from. The comparison is by identity - `Arc::ptr_eq` - so a registry entry for the same id that
+/// is a different session is what silences this one. An id no longer in the registry at all is this
+/// session's own stop or close, and its exit notice is what the pane resyncs on.
+fn current(session: &Shared) -> bool {
+    let session_id = session.lock().expect("dsh session").session_id.clone();
+    let registry = sessions().lock().expect("dsh sessions");
+    match registry.get(&session_id) {
+        Some(entry) => Arc::ptr_eq(entry, session),
+        None => true,
+    }
+}
+
 /// Send one event to whoever is listening: the application, or a test's mailbox.
 fn emit(session: &Shared, events: Vec<DshEvent>) {
     if events.is_empty() {
         return;
     }
-    let state = session.lock().expect("dsh session");
     #[cfg(test)]
-    if let Some(sender) = &state.events {
-        for event in events {
-            let _ = sender.send(event);
+    {
+        let state = session.lock().expect("dsh session");
+        if let Some(sender) = &state.events {
+            for event in events {
+                let _ = sender.send(event);
+            }
+            return;
         }
-        return;
     }
-    let Some(app) = &state.app else {
+    // The app handle is cloned out and the session lock released before the registry is consulted:
+    // `current` takes this same session lock, and re-locking a `Mutex` on the same thread deadlocks.
+    let app = session.lock().expect("dsh session").app.clone();
+    let Some(app) = app else {
         return;
     };
+    if !current(session) {
+        return;
+    }
     for event in events {
         let _ = app.emit("dsh://event", event);
     }
 }
 
 fn emit_exit(session: &Shared, stderr_tail: Vec<String>, expected: bool) {
-    let state = session.lock().expect("dsh session");
-    let payload = DshExit {
-        session_id: state.session_id.clone(),
-        stderr_tail,
-        expected,
+    let (app, payload) = {
+        let state = session.lock().expect("dsh session");
+        (
+            state.app.clone(),
+            DshExit {
+                session_id: state.session_id.clone(),
+                stderr_tail,
+                expected,
+            },
+        )
     };
-    if let Some(app) = &state.app {
-        let _ = app.emit("dsh://exit", payload);
+    let Some(app) = app else {
+        return;
+    };
+    if !current(session) {
+        return;
     }
+    let _ = app.emit("dsh://exit", payload);
 }
 
 /// One request, answered or timed out. A timed-out request keeps running on the server; this only
@@ -1096,6 +1128,12 @@ fn query_over(session: &Shared, text: &str, attachments: &[Attachment]) -> Resul
 
 /// The shutdown ladder: `shutdown` with a short budget, stdin closed, the process waited for, the
 /// tree terminated. There is no cancel RPC, so this is the whole of "stop".
+///
+/// An error from either `launcher_exited` or `terminate` is returned with the session already out
+/// of the registry: nothing reports its cleared `ready`/`running`, and a later `dsh_open` starts a
+/// fresh runtime instead of handing this one back. The process still dies with the job: its
+/// `JobProcess` is a KILL_ON_JOB_CLOSE object, so the last handle to this `Session` closing kills
+/// the tree.
 fn stop_over(session: &Shared) -> Result<(), String> {
     let (child, ready) = {
         let mut state = session.lock().expect("dsh session");
@@ -1421,13 +1459,17 @@ pub async fn dsh_send(
 }
 
 /// Stop this tab's runtime. There is no cancel RPC: the turn ends when the process does.
+///
+/// The session leaves the registry first, so a stop that fails its ladder can never leave a
+/// half-closed session behind for `dsh_state` to misreport or `dsh_open` to hand back.
 #[tauri::command]
 pub async fn dsh_stop(session_id: String) -> Result<(), String> {
     crate::modules::fs::blocking(move || {
-        let session = live(&session_id)?;
-        stop_over(&session)?;
-        sessions().lock().expect("dsh sessions").remove(&session_id);
-        Ok(())
+        let session = sessions().lock().expect("dsh sessions").remove(&session_id);
+        let Some(session) = session else {
+            return Ok(());
+        };
+        stop_over(&session)
     })
     .await
 }
@@ -1971,6 +2013,48 @@ pub(crate) mod tests {
             "sessionId": "another-session", "toolName": "pwsh",
         }));
         assert!(snapshot(&session).expect("state").pending.is_empty());
+    }
+
+    /// A tool result settles the call it names and nothing else: one whose call this generation
+    /// never opened (an empty id, or an id the history page drew under another generation) draws a
+    /// nameless `dsh:tool:` card the page never had, so no block is reported for it.
+    #[test]
+    fn a_tool_result_with_no_matching_call_settles_nothing() {
+        let (session, _events) = peer();
+        let mut state = session.lock().expect("dsh session");
+        let result = |call: &str| {
+            json!({ "type": "tool/result", "seq": 20, "time": 5_000i64, "data": {
+                "message": { "role": "tool", "toolCallId": call, "isError": false,
+                    "content": [{ "type": "text", "text": "ok" }] } } })
+        };
+        assert!(blocks_of(&mut state, &result("never-opened")).is_none());
+        assert!(blocks_of(&mut state, &result("")).is_none());
+        // A call that this generation did open still settles its own block.
+        let call = json!({ "type": "tool/call", "seq": 19, "time": 4_000i64, "data": {
+            "callId": "c-7", "name": "pwsh", "arguments": "{}" } });
+        assert_eq!(blocks_of(&mut state, &call).expect("call block").len(), 1);
+        let settled = blocks_of(&mut state, &result("c-7")).expect("settled block");
+        assert_eq!(settled[0].id, "dsh:tool:c-7");
+        assert_eq!(settled[0].tool.as_ref().expect("tool").status, "completed");
+    }
+
+    /// A replaced generation is silenced: once the registry maps an id to a fresh session, the old
+    /// one's late events and exit notice must not reach the pane. An id no longer in the registry
+    /// is that session's own stop, whose exit notice the pane still reads.
+    #[test]
+    fn a_replaced_generation_is_no_longer_the_one_the_registry_names() {
+        let (old, _events) = peer();
+        let (fresh, _events) = peer();
+        assert!(!Arc::ptr_eq(&old, &fresh));
+        sessions()
+            .lock()
+            .expect("dsh sessions")
+            .insert("session-1".to_string(), fresh.clone());
+        assert!(current(&fresh));
+        assert!(!current(&old));
+        sessions().lock().expect("dsh sessions").remove("session-1");
+        assert!(current(&old), "an id the registry no longer maps is its own stop");
+        // Leave nothing behind for the other tests: the registry is process-wide.
     }
 }
 
