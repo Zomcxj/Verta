@@ -140,10 +140,9 @@ not apply to it. See `docs/architecture.md` for details.
 - [docs/phase-3-remaining.md](docs/phase-3-remaining.md) - the phase 3 backlog: Nerd Font glyph
   placement, lazy loading, key encoding, and the smaller upstream commits still to take.
 - [docs/agent-chat-remaining.md](docs/agent-chat-remaining.md) - what the agent chat panel still owes:
-  the interactive question card over a live agent, multi-card sessions, the Codex pipe-failure
-  boundary.
+  the Codex asynchronous pipe failure, the design drafts, and the Codex question card in Plan mode.
 - [docs/agent-chat-acceptance.md](docs/agent-chat-acceptance.md) - the manual acceptance run for those
-  open items: how to make each agent ask, and what counts as a pass.
+  open items: how to make each agent ask, what counts as a pass, and the run of 2026-12-27.
 
 ## No built-in agent
 

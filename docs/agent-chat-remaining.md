@@ -24,23 +24,27 @@ Each of these is reproducible with the probe or test named beside it.
 
 ## Remaining
 
-The steps and pass conditions for items 1, 2 and 4 are in
-[agent-chat-acceptance.md](agent-chat-acceptance.md).
+The steps and pass conditions for the items below are in
+[agent-chat-acceptance.md](agent-chat-acceptance.md); the run of 2026-12-27 there answers items 1, 2
+and 4 against live agents.
 
-1. **An interactive question card over a real agent, end to end.** Non-interactive CLI modes do not hold
-   a question pending: Claude `-p` never exposes `AskUserQuestion`, Pi's `ask_user` completes itself
-   under `-p`, and Codex `request_user_input` exists only in Plan mode (it answers "unavailable in
-   Default mode"). This needs the full application running with an interactive or Plan-mode agent, to
-   verify real pending registration, the write, the cleanup and the UI.
-2. **Several cards and multi-select inside a real session.** The same question as item 1, with two cards
-   at once and a real multi-select chain.
-3. **Codex asynchronous pipe failure.** The failure case we cover is a synchronous queue-writer
-   rejection, not a pending that survives an asynchronous OS-pipe write failure. We do not claim the
-   latter.
-4. **Several agents open in several panes at once.** Resource and state isolation when more than one
-   agent session exists at the same time in one process.
-5. **Design drafts.** `docs/superpowers/` holds working notes for this round; only the files that came
+1. **Codex asynchronous pipe failure.** Case 3 of the 2026-12-27 run fails. Reproduce it in a
+   throwaway codex home with `sandbox_mode = "workspace-write"` and `approval_policy = "on-request"`
+   (the user's own config is `danger-full-access`, under which codex never asks): prompt for a
+   `require_escalated` `curl` so an `item/commandExecution/requestApproval` card is up, kill the
+   `codex.exe` app-server child, then click 「允许一次」. Seen at 0 ms (100 ms poll) and at about 1 s
+   after the kill: `codex_permission_reply` returns success, the card removes itself, and the rollout
+   holds no `CommandExecution` item - the command never ran. `codex_permission_reply` only queues the
+   line onto the writer thread, so the `cannot write to Codex` error is raised after the reply has
+   already been acknowledged; the panel shows no failure, keeps nothing for retry, and the card cannot
+   be re-answered because the kill's `codex://exit` has already cleared the pending list. Both halves
+   of the pass condition (card stays with a failure message, reply can be retried) are unmet. The
+   automated case still covers the synchronous queue-writer rejection only.
+2. **Design drafts.** `docs/superpowers/` holds working notes for this round; only the files that came
    with `main` are tracked, and the rest is not yet in the repository.
+3. **Codex in Plan mode.** `request_user_input` is only offered in Plan mode and the panel has no
+   Plan-mode switch, so the Codex question card (as opposed to its approval card) is still unverified
+   against a live agent.
 
 ## Constraints
 
