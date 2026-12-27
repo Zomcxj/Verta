@@ -44,7 +44,7 @@ const PI_EFFORT_LEVELS = ["medium", "high", "xhigh", "max"] as const;
 
 type Props = {
   /** Which backend supplies and updates the session settings. */
-  tool: "claude" | "opencode" | "pi" | "codex";
+  tool: "claude" | "opencode" | "pi" | "codex" | "dsh";
   sessionId: string;
   /** The directory an opencode session lives in; its model catalogue is per directory. */
   cwd?: string;
@@ -411,7 +411,7 @@ export function SessionSettings({ tool, sessionId, cwd, reported, running, piSet
     <PiSettings sessionId={sessionId} cwd={cwd} saved={piSettings} visible={visible} refreshVersion={piStateVersion} t={t} />
   ) : tool === "codex" ? (
     <CodexSettings sessionId={sessionId} cwd={cwd} visible={visible} running={running} refreshVersion={codexStateVersion} t={t} />
-  ) : (
+  ) : tool === "opencode" ? (
     <OpencodeSettingsControls
       sessionId={sessionId}
       cwd={cwd}
@@ -419,7 +419,7 @@ export function SessionSettings({ tool, sessionId, cwd, reported, running, piSet
       running={running}
       t={t}
     />
-  );
+  ) : null;
 }
 
 function piUsage(state: PiState | null): ContextUsage | null {

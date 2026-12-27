@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canOpenInChat } from "./tools";
+import { canOpenInChat, canRecall, canUseTerminal, isChatTool } from "./tools";
 
 describe("canOpenInChat", () => {
   it("offers local Codex threads and child threads without crossing environments", () => {
@@ -43,5 +43,38 @@ describe("canOpenInChat", () => {
   it("offers a local Pi session and refuses Pi sessions in a distro", () => {
     expect(canOpenInChat({ tool: "pi", distro: null, parentId: null })).toBe(true);
     expect(canOpenInChat({ tool: "pi", distro: "Ubuntu-22.04", parentId: null })).toBe(false);
+  });
+});
+
+describe("panel-only tools", () => {
+  it("reads a dsh transcript in the panel", () => {
+    expect(isChatTool("dsh")).toBe(true);
+    expect(canOpenInChat({ tool: "dsh", distro: null, parentId: null })).toBe(true);
+  });
+
+  it("refuses a dsh subagent, which session/resume rejects", () => {
+    // `origin: "subagent"` in the log header is the real marker; the session list surfaces it as
+    // parentId, which is what the row carries.
+    expect(canOpenInChat({ tool: "dsh", distro: null, parentId: "parent-1" })).toBe(false);
+    expect(canOpenInChat({ tool: "dsh", distro: "Ubuntu-22.04", parentId: null })).toBe(false);
+  });
+
+  it("gives dsh and zcode no terminal at all", () => {
+    expect(canUseTerminal("dsh")).toBe(false);
+    expect(canUseTerminal("zcode")).toBe(false);
+  });
+
+  it("keeps the terminal for the tools that have one", () => {
+    for (const tool of ["opencode", "claude", "pi", "codex"]) {
+      expect(canUseTerminal(tool)).toBe(true);
+    }
+  });
+
+  it("hides recall for the two tools whose store cannot take a message back", () => {
+    expect(canRecall("dsh")).toBe(false);
+    expect(canRecall("zcode")).toBe(false);
+    for (const tool of ["opencode", "claude", "pi", "codex"]) {
+      expect(canRecall(tool)).toBe(true);
+    }
   });
 });
