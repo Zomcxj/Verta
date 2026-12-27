@@ -50,7 +50,7 @@ import {
 } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { leafIds, useAgentActivityStore } from "@/modules/terminal";
-import { isChatTool } from "@/modules/chat";
+import { canUseTerminal, isChatTool } from "@/modules/chat";
 import { cycleDensity, useDensity } from "@/modules/chat/lib/density";
 import { useChatActivityStore } from "@/modules/chat/lib/activity";
 import { AgentStateDot } from "@/modules/terminal/AgentStateDot";
@@ -463,12 +463,12 @@ export const TabChip = memo(function TabChip({
           ) : null}
           {shellTab || tab.kind === "chat" ? <ContextMenuSeparator /> : null}
           {onToggleView !== undefined &&
-          (tab.kind === "chat" ||
+          ((tab.kind === "chat" && canUseTerminal(tab.tool)) ||
             (tab.kind === "terminal" &&
               tab.sessionId !== undefined &&
               (() => {
                 const agent = tabAgentIcon(tab);
-                return agent !== null && isChatTool(agent);
+                return agent !== null && isChatTool(agent) && canUseTerminal(agent);
               })())) ? (
             <>
               <ContextMenuItem

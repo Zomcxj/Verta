@@ -6,7 +6,7 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import { cn } from "@/lib/utils";
-import { canOpenInChat } from "@/modules/chat";
+import { canOpenInChat, canUseTerminal, isChatTool } from "@/modules/chat";
 import { useLanguage, useT } from "@/modules/i18n";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import type { SessionListDensity } from "@/modules/settings/store";
@@ -377,6 +377,10 @@ const SessionButton = memo(function SessionButton({
   // items are what is left of it - open would leave the mode the list was put in - but "what is this
   // session, and what will I lose" is the question the manage view exists to answer, and it has to be
   // askable from the row itself, including from a subagent's row.
+
+  // A panel-only tool has no CLI: the row opens the transcript and the menu shows that one action,
+  // rather than an "open" item that could only answer "no resume command".
+  const panelOnly = isChatTool(session.tool) && !canUseTerminal(session.tool);
   const body = actions ? (
     <ContextMenuTrigger asChild>{row}</ContextMenuTrigger>
   ) : (
@@ -391,9 +395,11 @@ const SessionButton = memo(function SessionButton({
       <ContextMenuContent className="min-w-44">
         {selectable ? null : (
           <>
-            <ContextMenuItem onSelect={() => actions.onOpen(session)}>
-              {t("launcher.open")}
-            </ContextMenuItem>
+            {panelOnly ? null : (
+              <ContextMenuItem onSelect={() => actions.onOpen(session)}>
+                {t("launcher.open")}
+              </ContextMenuItem>
+            )}
             {actions.onOpenInChat && canOpenInChat(session) ? (
               <ContextMenuItem
                 onSelect={() => actions.onOpenInChat?.(session)}

@@ -49,7 +49,7 @@ import {
   type SearchInlineHandle,
   type SearchTarget,
 } from "@/modules/header";
-import { isChatTool, type ChatTool } from "@/modules/chat";
+import { canUseTerminal, isChatTool, type ChatTool } from "@/modules/chat";
 import { blockedReason, nextView } from "@/modules/chat/lib/viewMode";
 import { useT } from "@/modules/i18n";
 import type { AgentTool } from "@/modules/launcher";
@@ -1157,8 +1157,94 @@ export default function App() {
     (folder: string | null, env: WorkspaceEnv) => void
   >(() => {});
   const switchExistingView = useRef<(tabId: number) => void>(() => {});
+
+  // Keyed by tab *and* leaf: a tab whose terminal was replaced has a new leaf that was never given
+  // a command, and a guard that only knew the tab left that leaf sitting at a bare prompt.
+  const chatTerminalStarted = useRef(new Set<string>());
+  const startChatTerminal = useCallback(
+    (tabId: number, tool: ChatTool, sessionId: string, cwd: string, leafId: number, withOverlay: boolean) => {
+      const key = `${tabId}:${leafId}`;
+      if (chatTerminalStarted.current.has(key)) return;
+      // The last door: no caller may hand a panel-only tool's session to a shell.
+      if (!canUseTerminal(tool)) return;
+      // An id the shell cannot take is refused before anything is attached; the command itself is
+      // built below, once the session's own mode is known.
+      if (!planSessionResume(tool, sessionId, cwd, { kind: "local" })) return;
+      chatTerminalStarted.current.add(key);
+      const opening = withOverlay ? showSessionOpening(leafId, tool) : null;
+      void (async () => {
+        await whenSessionReady(leafId);
+        // A claude terminal starts in the mode the pane is showing: it is a second process on the
+        // same session, and a claude process reads its mode once, when it comes up.
+        const permission = tool === "claude" ? await claudePermissionMode(sessionId) : null;
+        const plan = planSessionResume(tool, sessionId, cwd, { kind: "local" }, permission);
+        if (plan === null) {
+          chatTerminalStarted.current.delete(key);
+          if (opening !== null) hideSessionOpening(opening, "write-failed");
+          return;
+        }
+        await waitForLeafOutput(leafId);
+        const baseBytes = leafOutputBytes(leafId);
+        const baseFrame = leafFrameCount(leafId);
+        if (!(await typeIntoLeaf(leafId, plan.command))) {
+          // Nothing was typed, so this tab is not started: the switch to the terminal asks again
+          // rather than showing a shell nobody gave a command to.
+          chatTerminalStarted.current.delete(key);
+          if (opening !== null) hideSessionOpening(opening, "write-failed");
+          return;
+        }
+        if (opening !== null) {
+          const wait = await waitForAgentUi(leafId, baseBytes, plan.command, baseFrame);
+          hideSessionOpening(opening, "ui-painted", wait);
+        }
+      })();
+    },
+    [hideSessionOpening, showSessionOpening],
+  );
+
+  /**
+   * Open a session's transcript in a pane of this app's own, rather than resuming it in a
+   * terminal. Only the tools whose store holds a readable transcript are offered.
+   */
+  const handleOpenChat = useCallback(
+    (session: AgentSession) => {
+      if (!isChatTool(session.tool)) return;
+      const existing = openTabForSession(tabsRef.current, session.id);
+      if (existing) {
+        setActiveId(existing.id);
+        if (existing.kind === "terminal" || (existing.kind === "chat" && existing.view === "terminal")) switchExistingView.current(existing.id);
+        return;
+      }
+      const tabId = openChatTab(
+        session.tool,
+        session.id,
+        session.title || session.id,
+        session.cwd,
+      );
+      // The pane is attached *and* its session resumed now, not on the first switch: the terminal
+      // is already running behind the transcript, so switching to it shows a session that is
+      // ready rather than a shell that is still being handed its command. Nothing is covered
+      // here - the transcript is on top, and there is nothing to hide the start from.
+      if (!session.cwd || session.tool === "codex") return;
+      // A panel-only tool has no terminal to preload, and no pane to attach: the transcript is the
+      // tab, so opening one must not allocate a PTY for it.
+      if (!canUseTerminal(session.tool)) return;
+      const leafId = attachChatPaneToTab(tabId, session.cwd);
+      if (leafId === null) return;
+      startChatTerminal(tabId, session.tool, session.id, session.cwd, leafId, false);
+    },
+    [attachChatPaneToTab, openChatTab, setActiveId, startChatTerminal],
+  );
+
   const handleOpenSession = useCallback(
     (session: AgentSession) => {
+      // A panel-only tool has no terminal to resume: its row opens the transcript this app reads,
+      // which is the whole of what this app offers for it. `planSessionOpen` would build a shell
+      // command out of a tool that has none.
+      if (isChatTool(session.tool) && !canUseTerminal(session.tool)) {
+        handleOpenChat(session);
+        return;
+      }
       // The session decides both env and command: a local session has to run in a
       // local terminal. Do not let the terminal guess the current env, or a local
       // session started from a WSL terminal gets a local command in a distro shell.
@@ -1226,49 +1312,7 @@ export default function App() {
         hideSessionOpening(opening, "ui-painted", wait);
       })();
     },
-    [newAgentTab, showSessionOpening, hideSessionOpening, setActiveId, t],
-  );
-
-  // Keyed by tab *and* leaf: a tab whose terminal was replaced has a new leaf that was never given
-  // a command, and a guard that only knew the tab left that leaf sitting at a bare prompt.
-  const chatTerminalStarted = useRef(new Set<string>());
-  const startChatTerminal = useCallback(
-    (tabId: number, tool: ChatTool, sessionId: string, cwd: string, leafId: number, withOverlay: boolean) => {
-      const key = `${tabId}:${leafId}`;
-      if (chatTerminalStarted.current.has(key)) return;
-      // An id the shell cannot take is refused before anything is attached; the command itself is
-      // built below, once the session's own mode is known.
-      if (!planSessionResume(tool, sessionId, cwd, { kind: "local" })) return;
-      chatTerminalStarted.current.add(key);
-      const opening = withOverlay ? showSessionOpening(leafId, tool) : null;
-      void (async () => {
-        await whenSessionReady(leafId);
-        // A claude terminal starts in the mode the pane is showing: it is a second process on the
-        // same session, and a claude process reads its mode once, when it comes up.
-        const permission = tool === "claude" ? await claudePermissionMode(sessionId) : null;
-        const plan = planSessionResume(tool, sessionId, cwd, { kind: "local" }, permission);
-        if (plan === null) {
-          chatTerminalStarted.current.delete(key);
-          if (opening !== null) hideSessionOpening(opening, "write-failed");
-          return;
-        }
-        await waitForLeafOutput(leafId);
-        const baseBytes = leafOutputBytes(leafId);
-        const baseFrame = leafFrameCount(leafId);
-        if (!(await typeIntoLeaf(leafId, plan.command))) {
-          // Nothing was typed, so this tab is not started: the switch to the terminal asks again
-          // rather than showing a shell nobody gave a command to.
-          chatTerminalStarted.current.delete(key);
-          if (opening !== null) hideSessionOpening(opening, "write-failed");
-          return;
-        }
-        if (opening !== null) {
-          const wait = await waitForAgentUi(leafId, baseBytes, plan.command, baseFrame);
-          hideSessionOpening(opening, "ui-painted", wait);
-        }
-      })();
-    },
-    [hideSessionOpening, showSessionOpening],
+    [newAgentTab, showSessionOpening, hideSessionOpening, setActiveId, t, handleOpenChat],
   );
 
   /**
@@ -1328,37 +1372,6 @@ export default function App() {
     [restartChatPaneToTab, startChatTerminal],
   );
 
-  /**
-   * Open a session's transcript in a pane of this app's own, rather than resuming it in a
-   * terminal. Only the tools whose store holds a readable transcript are offered.
-   */
-  const handleOpenChat = useCallback(
-    (session: AgentSession) => {
-      if (!isChatTool(session.tool)) return;
-      const existing = openTabForSession(tabsRef.current, session.id);
-      if (existing) {
-        setActiveId(existing.id);
-        if (existing.kind === "terminal" || (existing.kind === "chat" && existing.view === "terminal")) switchExistingView.current(existing.id);
-        return;
-      }
-      const tabId = openChatTab(
-        session.tool,
-        session.id,
-        session.title || session.id,
-        session.cwd,
-      );
-      // The pane is attached *and* its session resumed now, not on the first switch: the terminal
-      // is already running behind the transcript, so switching to it shows a session that is
-      // ready rather than a shell that is still being handed its command. Nothing is covered
-      // here - the transcript is on top, and there is nothing to hide the start from.
-      if (!session.cwd || session.tool === "codex") return;
-      const leafId = attachChatPaneToTab(tabId, session.cwd);
-      if (leafId === null) return;
-      startChatTerminal(tabId, session.tool, session.id, session.cwd, leafId, false);
-    },
-    [attachChatPaneToTab, openChatTab, setActiveId, startChatTerminal],
-  );
-
   const returnCodexToPanel = useCallback(
     async (tab: PaneBearingTab, sessionId: string) => {
       const { id, activeLeafId: leafId, cwd, kind } = tab;
@@ -1388,6 +1401,9 @@ export default function App() {
     async (tabId: number) => {
       const tab = tabsRef.current.find((item) => item.id === tabId);
       if (tab?.kind !== "chat") return;
+      // A panel-only tool has one view. There is nothing to switch to, and the menu does not offer
+      // it; a keyboard path or a restored shortcut must not reach the terminal either.
+      if (!canUseTerminal(tab.tool)) throw new Error(t("chat.terminalUnavailable"));
       const target = nextView(tab.view);
       const reason = blockedReason({ streaming: tab.streaming === true }, target);
       if (reason === "streaming") {
@@ -1470,6 +1486,7 @@ export default function App() {
   useEffect(() => {
     const tab = tabsRef.current.find((item) => item.id === activeId);
     if (tab?.kind !== "chat" || tab.view !== "chat") return;
+    if (!canUseTerminal(tab.tool)) return;
     if (tab.tool === "codex") return;
     if (!tab.cwd || isPaneBearingTab(tab)) return;
     const leafId = attachChatPaneToTab(tab.id, tab.cwd);
@@ -1482,6 +1499,7 @@ export default function App() {
     async (tabId: number) => {
       const tab = tabsRef.current.find((item) => item.id === tabId);
       if (tab?.kind !== "terminal" || !tab.sessionId || !tab.agent || !isChatTool(tab.agent)) return;
+      if (!canUseTerminal(tab.agent)) return;
       if (tab.agent === "codex") return returnCodexToPanel(tab, tab.sessionId);
       // That terminal is already running the agent: it was resumed when the tab opened, so this
       // leaf must never be handed a second command.

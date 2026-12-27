@@ -31,6 +31,7 @@ import {
 } from "@/components/ui/tooltip";
 import { contextLabel, contextPercent } from "./lib/context";
 import { createContextUsageEpoch, readContextUsage, writeContextUsage } from "./lib/settingsCache";
+import type { ChatTool } from "./lib/tools";
 
 /**
  * The levels the effort bar offers.
@@ -44,7 +45,7 @@ const PI_EFFORT_LEVELS = ["medium", "high", "xhigh", "max"] as const;
 
 type Props = {
   /** Which backend supplies and updates the session settings. */
-  tool: "claude" | "opencode" | "pi" | "codex" | "dsh";
+  tool: ChatTool;
   sessionId: string;
   /** The directory an opencode session lives in; its model catalogue is per directory. */
   cwd?: string;

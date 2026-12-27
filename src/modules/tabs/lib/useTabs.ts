@@ -1,7 +1,7 @@
 import { isMarkdownPath } from "@/lib/utils";
 import { type PaneCount, createPanePlan } from "./panePlan";
 import { useT } from "@/modules/i18n";
-import { isChatTool, type ChatTool } from "@/modules/chat/lib/tools";
+import { canUseTerminal, isChatTool, type ChatTool } from "@/modules/chat/lib/tools";
 import type { AgentTool } from "@/modules/launcher/lib/types";
 import type { WorkspaceEnv } from "@/modules/workspace";
 import {
@@ -810,7 +810,7 @@ export function attachChatPane(
   allocId: () => number,
 ): { tabs: Tab[]; leafId: number } | null {
   const tab = tabs.find((t) => t.id === tabId && t.kind === "chat");
-  if (!tab) return null;
+  if (tab?.kind !== "chat" || !canUseTerminal(tab.tool)) return null;
   if (tab.kind === "chat" && isPaneBearingTab(tab)) {
     return { tabs, leafId: tab.activeLeafId };
   }
@@ -850,6 +850,7 @@ export function restartChatPane(
 ): { tabs: Tab[]; leafId: number } | null {
   const tab = tabs.find((t) => t.id === tabId);
   if (tab?.kind !== "chat" || !isPaneBearingTab(tab)) return null;
+  if (!canUseTerminal(tab.tool)) return null;
   if (tab.paneTree.kind !== "leaf") return null;
   const leafId = allocId();
   return {

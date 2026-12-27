@@ -44,10 +44,10 @@ export function canUseTerminal(tool: string): boolean {
 /**
  * Whether a message the reader sent can be taken back out of the agent's own store.
  *
- * dsh and zcode have no rewind this panel can prove: dsh has no RPC at all and its log is never
- * rewritten, zcode's rewind is a different command that forks or edits rather than removing. A
- * local tombstone alone would leave the pane disagreeing with the store, so the control is not
- * offered.
+ * dsh has no rewind RPC at all, and its log is never rewritten within a generation, so there is
+ * nothing this panel could ask it to remove. zcode's rewind forks or edits the conversation rather
+ * than taking a message back out. A local tombstone alone would leave the pane disagreeing with
+ * the store, so the control is not offered.
  */
 export function canRecall(tool: string): boolean {
   return !PANEL_ONLY.includes(tool);
