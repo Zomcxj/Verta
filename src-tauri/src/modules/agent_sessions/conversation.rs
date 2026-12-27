@@ -713,7 +713,7 @@ fn image_uri(file: &Value) -> Option<(&str, &str)> {
     None
 }
 
-fn image_mime(mime: &str) -> bool {
+pub(super) fn image_mime(mime: &str) -> bool {
     mime.strip_prefix("image/").is_some_and(|subtype| {
         !subtype.is_empty()
             && subtype.bytes().all(|byte| {
