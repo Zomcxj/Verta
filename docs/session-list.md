@@ -44,6 +44,10 @@ own leaf, tool and token; the layer is drawn for whichever one belongs to the ta
 (`sessionOpeningOnScreen`), and the covered panes are named by leaf, not by "the tab I am looking at"
 (`coveredLeaves`), which is what keeps them hidden while the reader is away.
 
+A dsh row opens the chat panel, not a terminal. dsh and zcode are panel-only, so there is no resume
+command for them, no CLI action and no "open with" entry in their menus, and the tab's terminal
+switch is hidden. The panel reads the transcript from the store; the first send attaches a runtime.
+
 ## Subagents
 
 An agent's subagent sessions are filed under their parent's id. They are hidden from the list by

@@ -100,6 +100,17 @@ pending work and closes its writer. Returning to the panel requires the terminal
 report no active processes; a shell exit or an ordinary PTY close is not enough. If the job cannot
 be verified (including on non-Windows platforms), the terminal-to-panel handoff is refused.
 
+dsh has no terminal in this app: its transcript is read from its own log under the home
+(`~/.dsh/sessions/<project>/<session>/session*.jsonl[.zstd]`, one streaming zstd decoder),
+and its live path is one `dsh --profile sdk` child per attached tab, spawned on the first
+interactive action and never on opening a transcript. The child speaks newline-delimited
+JSON-RPC on stdio; `initialize` carries the route the log recorded (no catalogue exists, so model
+and effort are read-only), `session/resume` takes only the session id, and a prompt is a durable
+enqueue receipt rather than completion - blocks appear when the runtime commits them, never as
+deltas. Stop closes the process (`shutdown`, stdin close, wait, terminate the tree); there is no
+cancel RPC. Approvals and questions are answered for this tab's session only. Verta never reads
+dsh's profile, credentials or settings: the child authenticates itself and only `DSH_HOME` is set.
+
 **Where the running work comes from.** `agent_panel` answers one `SessionPanel` of `jobs`, and the
 strip above the box draws them. There is no row built from a turn's unanswered tool calls: a call is
 answered at once while the work goes on, and its id is a block id rather than a job. Each store

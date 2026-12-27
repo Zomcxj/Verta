@@ -27,6 +27,11 @@ A cell is `(tool, provider, model, day)` with the token classes split. `events` 
 messages, and it is what the request column in both tables shows: one usage event is one answer the
 agent paid for.
 
+The chat panel's context ring for dsh is not from this report: it is the route-matched
+`request/context` window (a `request/context` on another route does not set it), and its tokens are
+the log's `assistant/message` usage - input plus cache read is the prompt occupancy, and the total
+(with the answer) is not what the window holds.
+
 ## One scope, no switch
 
 Cache reads and cache writes are part of every total. There is no control to take them out:

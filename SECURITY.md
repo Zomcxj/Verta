@@ -50,6 +50,11 @@ Worth knowing before you report, because the boundary is deliberate:
 - **The opencode service credential** (`service.json`) only ever reaches a validated loopback address
   and its one endpoint: the host comes from the parsed URL, `localhost` is normalized, and embedded
   credentials, other paths, proxies and redirects are refused.
+- **dsh's credentials and profile are the child's, not this app's.** Verta never reads, writes or
+  logs dsh's profile, credentials or settings; the `dsh --profile sdk` child it spawns
+  authenticates itself and Verta only sets `DSH_HOME` for it. Approvals and questions are answered
+  only for the tab's own session, and a question answer is validated (each question id once,
+  offered labels only, custom text only where the card allows it) before it is written.
 - **Nothing is uploaded.** The usage window reads local files and writes nothing. There is no
   telemetry.
 
