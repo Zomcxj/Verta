@@ -55,10 +55,6 @@ pub(crate) fn usage_roots() -> Vec<PathBuf> {
 /// Separate from `usage_roots` on purpose. That one reads a home with no `sessions` child as a
 /// sessions directory, which is right for finding logs and wrong for a child process: dsh appends
 /// `/sessions` to this value itself, so handing it the sessions directory moves the store.
-// `session_log` and `log_header` below are called by the transcript reader (`dsh_history`). `home_root`
-// still has no caller: the launch path is what reads it, and it lands in a later task. The lint is
-// silenced only until then, so an accidental later disuse is still caught by deleting this line.
-#[allow(dead_code)]
 pub(crate) fn home_root() -> Option<PathBuf> {
     let home = std::env::var_os("DSH_HOME")
         .filter(|value| !value.is_empty())

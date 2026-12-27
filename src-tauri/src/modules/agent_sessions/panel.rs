@@ -954,13 +954,18 @@ pub async fn agent_panel(tool: String, session_id: String) -> Result<SessionPane
         "dsh" => {
             let root = super::dsh::default_root()
                 .ok_or("cannot locate the home directory, so the dsh store is unknown")?;
-            crate::modules::fs::blocking(move || super::dsh_history::panel(&root, &session_id))
-                .await
+            crate::modules::fs::blocking(move || dsh_panel(&root, &session_id)).await
         }
         // Codex exposes no per-job stop handle for thread tool calls; do not invent one.
         "codex" => Ok(SessionPanel::default()),
         other => Err(format!("unsupported tool: {other}")),
     }
+}
+
+/// dsh's panel for one session, from its log. Split out so a test can point it at a temp store:
+/// `default_root` reads the user's own `~/.dsh`, and a test must not.
+pub(super) fn dsh_panel(root: &Path, session_id: &str) -> Result<SessionPanel, String> {
+    super::dsh_history::panel(root, session_id)
 }
 
 #[cfg(test)]
@@ -1671,13 +1676,34 @@ mod tests {
         assert!(pi_stop_windows(&path, pid).is_err());
     }
 
-    #[tokio::test]
-    async fn dsh_reports_its_jobs_and_refuses_recall() {
-        // The dispatch arms are what the pane calls; an arm that is missing answers
-        // "unsupported tool" and the pane shows an error instead of the session.
-        let panel = agent_panel("dsh".into(), "missing-session".into()).await;
+    #[test]
+    fn dsh_panel_reads_only_the_root_it_is_given() {
+        // A temp root with no sessions: the answer is an error naming the session, not
+        // `unsupported tool`, and nothing outside the temp dir is touched.
+        let root = tempfile::tempdir().expect("temp root");
+        let panel = dsh_panel(root.path(), "missing-session");
         assert!(panel.is_err(), "a session that is not on disk is an error, not an empty panel");
         let error = panel.expect_err("error");
+        assert!(!error.contains("unsupported tool"), "{error}");
+        assert!(error.contains("missing-session"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn dsh_dispatch_reaches_the_dsh_arm_and_not_the_fallback() {
+        // The guard is held across the await, so it is the async-aware lock: a std one would
+        // deadlock against a second test taking it on another runtime worker. The env write
+        // itself is still short: set, dispatch onto the blocking pool, restore.
+        static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _held = ENV.lock().await;
+        let root = tempfile::tempdir().expect("temp root");
+        let previous = std::env::var_os("DSH_HOME");
+        std::env::set_var("DSH_HOME", root.path());
+        let result = agent_panel("dsh".into(), "missing-session".into()).await;
+        match previous {
+            Some(value) => std::env::set_var("DSH_HOME", value),
+            None => std::env::remove_var("DSH_HOME"),
+        }
+        let error = result.expect_err("a missing session is an error");
         assert!(!error.contains("unsupported tool"), "{error}");
     }
 }
