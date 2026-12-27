@@ -16,6 +16,7 @@ Details are collapsed by date: the date itself is the summary of the collapsed b
 
 - `src/modules/chat/BlockView.tsx`, `src/modules/chat/ChatPane.tsx` (+ test): `BlockView` is memoised and the pane hands it one `source` object built with `useMemo` instead of a fresh `{ tool, sessionId }` per render; while an answer streamed, every keystroke re-rendered every `BlockView` on screen because the inline source made each comparison a miss.
 - `src/modules/chat/ChatPane.tsx` (+ test): the `agent_panel` poll runs every eight seconds while the session has no background work and keeps the four-second period once it has some; a session with nothing running can only gain a job with its next turn, which already asks once on its own, so the fast read was reading a transcript on disk twice as often as it could change.
+- `src/modules/chat/Composer.tsx`, `src/modules/chat/PermissionCards.tsx`, `src/modules/chat/QuestionRail.tsx`, `src/modules/chat/ChatPane.tsx` (+ test): the composer, the permission cards and the question rail are memoised, and the pane hands them stable inputs - one `settings` element per change (with a `useCallback` for the terminal-stale callback it carries), one filtered permission array, one `jumpToQuestion` callback - and the recall handler reads the blocks through a ref instead of closing over them; while an answer streamed, each of these was redrawn (or had its memo defeated) on every delta.
 
 </details>
 

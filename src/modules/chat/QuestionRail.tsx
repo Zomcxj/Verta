@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import { useT } from "@/modules/i18n";
 import type { TranscriptQuestion } from "./lib/density";
@@ -10,7 +10,7 @@ import {
 } from "./lib/questionRail";
 
 /** Up to five question dots at rest, with a floating directory on hover or focus. */
-export function QuestionRail({
+export const QuestionRail = memo(function QuestionRail({
   questions,
   activeLine,
   onJump,
@@ -282,4 +282,4 @@ export function QuestionRail({
       )}
     </nav>
   );
-}
+});

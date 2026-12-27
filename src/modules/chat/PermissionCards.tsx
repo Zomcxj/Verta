@@ -1,6 +1,6 @@
 import { useT } from "@/modules/i18n";
 import type { PermissionRequest } from "@/lib/native";
-import { useState } from "react";
+import { memo, useState } from "react";
 
 type Decision = "once" | "always" | "reject" | "allow" | "deny";
 
@@ -21,7 +21,7 @@ type Props = {
  * A tool that needs approval has stopped until one of these is answered, so the card says what
  * would be done and nothing else: the action and the resources, as the service named them.
  */
-export function PermissionCards({ requests, answers, onReply }: Props) {
+export const PermissionCards = memo(function PermissionCards({ requests, answers, onReply }: Props) {
   const t = useT();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -95,4 +95,4 @@ export function PermissionCards({ requests, answers, onReply }: Props) {
       )}
     </div>
   );
-}
+});

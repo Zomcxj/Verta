@@ -12,7 +12,7 @@ import {
   StopIcon,
 } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { droppedFiles, pastedFiles, pickFiles, type PickedFile } from "./lib/attachments";
 import { rememberBox } from "./lib/composerBridge";
 import { composerChipClass, composerListClass, JobsChips } from "./SessionStatus";
@@ -81,7 +81,7 @@ const HINT_MS = 2000;
  * never writes a store. The draft is kept per session and saved on `Ctrl+S`: a half-written thought
  * outlives the tab, the window and a send that failed.
  */
-export function Composer({
+export const Composer = memo(function Composer({
   tool,
   sessionId,
   tabId,
@@ -644,4 +644,4 @@ export function Composer({
       </div>
     </div>
   );
-}
+});

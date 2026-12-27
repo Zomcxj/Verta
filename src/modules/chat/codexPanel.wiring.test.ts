@@ -24,12 +24,15 @@ describe("Codex panel routing", () => {
     // composer was handed no settings because the mount listed claude, opencode and pi, and
     // SessionSettings already answers for codex. A chat tab's tool is one of CHAT_TOOLS, so a list
     // here can only fall behind that one: the mount is not gated on the tool at all.
-    const start = pane.indexOf("settings={");
+    const start = pane.indexOf("settingsElement = useMemo(");
     expect(start).toBeGreaterThan(-1);
     const mount = pane.slice(start, pane.indexOf("/>", start));
     expect(mount).toContain("<SessionSettings");
     expect(mount).toContain("tool={tab.tool}");
     expect(mount).not.toContain("tab.tool ===");
+    // The element is built once per input change and handed to the memoised composer, so a
+    // streaming answer does not re-render the pickers on every delta.
+    expect(pane).toContain("settings={settingsElement}");
     // Codex has its own branch in the shared settings, which is what the mount now reaches.
     expect(settings).toContain('tool === "codex" ?');
   });

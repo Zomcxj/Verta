@@ -31,7 +31,7 @@ import { applyCodexRecord, codexQuestionForm } from "./lib/codexLive";
 import { mountCodexPanel } from "./lib/codexWriter";
 import { useChatActivityStore } from "./lib/activity";
 import { panelKey, useChatPanelSession, useChatPanelStore } from "./lib/panelStore";
-import { transcriptItems, useDensity, userQuestions } from "./lib/density";
+import { transcriptItems, type TranscriptQuestion, useDensity, userQuestions } from "./lib/density";
 import { optimisticUser } from "./lib/optimistic";
 import { mergeOlder, readRecentHistory, shouldStickToBottom } from "./lib/paging";
 import { resolveActiveQuestionLine } from "./lib/questionRail";
@@ -362,6 +362,10 @@ export function ChatPane({
     () => ({ tool: tab.tool, sessionId: tab.sessionId }),
     [tab.tool, tab.sessionId],
   );
+  /** The blocks as they are now, for the recall callback below: read through a ref so the
+   *  callback keeps one identity and the memo on every `BlockView` is not defeated per delta. */
+  const blocksRef = useRef(blocks);
+  blocksRef.current = blocks;
   /**
    * What the transcript draws, which is not one item per block in `hidden` mode: a run of
    * thoughts and calls is folded into one line, so the reader still sees that work happened.
@@ -462,6 +466,24 @@ export function ChatPane({
     });
     setActiveLine((current) => (current === next ? current : next));
   }, [questions, virtualizer]);
+
+  /**
+   * Jump to one of the reader's own messages, from the rail.
+   *
+   * One callback for the pane's life: the rail is memoised, and a fresh arrow per render would
+   * re-render its dots on every streaming delta.
+   */
+  const jumpToQuestion = useCallback(
+    (question: TranscriptQuestion) => {
+      pinnedQuestionRef.current = question.key;
+      stick.current = false;
+      setAway(true);
+      const clickedLine = questions.findIndex((entry) => entry.key === question.key);
+      if (clickedLine >= 0) setActiveLine(clickedLine);
+      virtualizer.scrollToIndex(question.index, { align: "start" });
+    },
+    [questions, virtualizer],
+  );
 
   useLayoutEffect(() => {
     syncActiveQuestion();
@@ -567,7 +589,7 @@ export function ChatPane({
     // store once, and a recall it still shows as an interrupted turn is not a recall. Each backend
     // owns its rewind and process lifecycle; Pi preserves background work, while Claude still closes
     // its process tree.
-    void recallTurn(block, blocks, {
+    void recallTurn(block, blocksRef.current, {
       readLatest: () => readPage(null).then((page) => page.blocks),
       remove: (ids) => native.chatRecall(tab.tool, tab.sessionId, [...ids]),
     })
@@ -599,7 +621,7 @@ export function ChatPane({
       .finally(() => {
         recallBusy.current = false;
       });
-  }, [blocks, readPage, reloadTurns, resync, tab.sessionId, tab.tool]);
+  }, [readPage, reloadTurns, resync, tab.sessionId, tab.tool]);
 
   // Coming back to a pane is not the same as never having left it: the session's store may have
   // moved - another view typed into it, another process wrote to it, an agent recorded a message
@@ -1281,6 +1303,23 @@ export function ChatPane({
     };
   }, [live.permissions]);
 
+  /**
+   * The requests the permission cards draw.
+   *
+   * pi's and codex's question dialogs have their own cards, and claude's question tool has the
+   * question card; a fresh filtered array per render would defeat the memo on the cards.
+   */
+  const permissionRequests = useMemo(
+    () =>
+      live.permissions.filter(
+        (request) =>
+          tab.tool !== "pi" &&
+          request.action !== "item/tool/requestUserInput" &&
+          (tab.tool !== "claude" || request.action !== CLAUDE_QUESTION_TOOL),
+      ),
+    [live.permissions, tab.tool],
+  );
+
   const prompts = useMemo(() => tab.tool === "pi" ? live.permissions.flatMap((request) => {
     const form = piQuestionForm(request);
     return form ? [form] : [];
@@ -1497,6 +1536,49 @@ export function ChatPane({
             : null;
   const unavailable = (tab.tool === "pi" || tab.tool === "codex") && tab.cwd === undefined ? t("chat.cwdUnknown") : claudeUnavailable;
 
+  /**
+   * Tell the app the terminal behind this pane is stale.
+   *
+   * One callback for the pane's life: the settings strip is memoised, and a fresh arrow on every
+   * render would re-render it (and the composer holding it) on every streaming delta.
+   */
+  const onTerminalStale = useCallback(() => storeMovedRef.current(), []);
+  /**
+   * The settings strip, as an element.
+   *
+   * Memoised with the composer around it: rebuilt only when one of its own inputs changes, so a
+   * streaming answer does not re-render the model/effort pickers on every delta.
+   */
+  const settingsElement = useMemo(
+    () => (
+      <SessionSettings
+        tool={tab.tool}
+        sessionId={tab.sessionId}
+        cwd={tab.cwd}
+        reported={live.model}
+        piSettings={piSettings}
+        piStateVersion={piStateVersion}
+        codexStateVersion={codexStateVersion}
+        visible={visible}
+        running={live.running}
+        // The app restarts the terminal behind the transcript, where nobody is watching it.
+        onTerminalStale={onTerminalStale}
+      />
+    ),
+    [
+      codexStateVersion,
+      live.model,
+      live.running,
+      onTerminalStale,
+      piSettings,
+      piStateVersion,
+      tab.cwd,
+      tab.sessionId,
+      tab.tool,
+      visible,
+    ],
+  );
+
   return (
     <div
       // The shared terminal canvas sits outside this container, so a transparent pane leaks TUI pixels.
@@ -1600,7 +1682,7 @@ export function ChatPane({
           </p>
         ) : null}
         <PermissionCards
-          requests={live.permissions.filter((request) => tab.tool !== "pi" && request.action !== "item/tool/requestUserInput" && (tab.tool !== "claude" || request.action !== CLAUDE_QUESTION_TOOL))}
+          requests={permissionRequests}
           answers={tab.tool === "claude" ? "two" : "three"}
           onReply={replyPermission}
         />
@@ -1610,16 +1692,7 @@ export function ChatPane({
           <QuestionRail
             questions={questions}
             activeLine={activeLine}
-            onJump={(question) => {
-              pinnedQuestionRef.current = question.key;
-              stick.current = false;
-              setAway(true);
-              const clickedLine = questions.findIndex(
-                (entry) => entry.key === question.key,
-              );
-              if (clickedLine >= 0) setActiveLine(clickedLine);
-              virtualizer.scrollToIndex(question.index, { align: "start" });
-            }}
+            onJump={jumpToQuestion}
           />
         ) : null}
         {away ? (
@@ -1711,21 +1784,7 @@ export function ChatPane({
         onOpenJob={openJob}
         // Inside the box, on its own row: what the next turn runs with belongs with the message
         // about to be sent, not in the header above the transcript.
-        settings={
-          <SessionSettings
-            tool={tab.tool}
-            sessionId={tab.sessionId}
-            cwd={tab.cwd}
-            reported={live.model}
-            piSettings={piSettings}
-            piStateVersion={piStateVersion}
-            codexStateVersion={codexStateVersion}
-            visible={visible}
-            running={live.running}
-            // The app restarts the terminal behind the transcript, where nobody is watching it.
-            onTerminalStale={() => storeMovedRef.current()}
-          />
-        }
+        settings={settingsElement}
       />
     </div>
   );
