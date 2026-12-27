@@ -77,16 +77,10 @@ pub(crate) struct Transcript {
     jobs: Vec<PanelJob>,
     pub(crate) route: Option<Route>,
     pub(crate) title: Option<String>,
-    // `dead_code` on these three fields alone: `route()` hands the whole transcript to the live
-    // adapter (plan 2), which is what reads them, and it is the only reader that will. The tests
-    // read them, but their `*_at` twins are compiled out of the library build, so the library sees
-    // no reader at all. Delete these the day `route()`'s allow goes - both are plan 2's callers.
-    #[allow(dead_code)]
+    /// The directory the session was started in; the live adapter hands it to `initialize.cwd`.
     pub(crate) cwd: Option<String>,
     /// `Some("subagent")` for a delegated session, which `session/resume` refuses.
-    #[allow(dead_code)]
     pub(crate) origin: Option<String>,
-    #[allow(dead_code)]
     pub(crate) agent_preset: Option<String>,
     pub(crate) permission: Option<String>,
 }
@@ -586,9 +580,6 @@ pub(crate) fn panel(root: &Path, id: &str) -> Result<SessionPanel, String> {
 }
 
 /// The route and header facts the live adapter needs before it spawns anything.
-// The live adapter is plan 2's (`dsh_chat.rs`); until it lands nothing outside the tests calls this,
-// and `-D warnings` fails on that. Delete the allow when `dsh_open` and `dsh_state` call it.
-#[allow(dead_code)]
 pub(crate) fn route(root: &Path, id: &str) -> Result<Arc<Transcript>, String> {
     transcript(root, id)
 }
@@ -699,10 +690,6 @@ fn modified_ms(metadata: &std::fs::Metadata) -> u128 {
 /// The pane polls the panel every four seconds while it is visible, and this machine's largest log
 /// is 9.8 MB of zstd frames: decoding it per poll would be the pane's own cost. A dsh generation is
 /// never rewritten, only appended to, so size and mtime are the whole fingerprint.
-// `dead_code` only because the library build sees no caller yet: `route()` is the one cross-module
-// entry point here, and plan 2 calls it - with its own `#[allow(dead_code)]` on `route`, that
-// allow is what covers this function too, so the pair goes together when plan 2 wires `route`.
-#[allow(dead_code)]
 pub(crate) fn transcript(root: &Path, id: &str) -> Result<Arc<Transcript>, String> {
     let log = log_for(root, id)?;
     let metadata = std::fs::metadata(&log)
@@ -739,10 +726,6 @@ pub(crate) fn transcript(root: &Path, id: &str) -> Result<Arc<Transcript>, Strin
 }
 
 /// The attachment store under one dsh home: `<home>/attachments/v1`.
-// The `conversation_image` command reaches it in plan 2's task, through the live adapter's home
-// lookup, so until then nothing outside the tests calls this one either. Delete the allow with the
-// one on `route` when that command's dsh arm lands.
-#[allow(dead_code)]
 pub(crate) fn attachment_root(home: &Path) -> PathBuf {
     home.join("attachments").join("v1")
 }

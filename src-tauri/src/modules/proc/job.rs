@@ -130,9 +130,6 @@ pub(crate) struct OwnedChild {
     pub reader: std::io::PipeReader,
     /// Present only when the caller asked for stderr. A reader that never drains this pipe blocks a
     /// chatty child, which is why the default sends stderr to NUL.
-    // `dead_code` until the live runtime (plan 2) reads the captured pipe; the library build has no
-    // caller of this field yet, and the test that does read it is not part of that build.
-    #[allow(dead_code)]
     pub errors: Option<std::io::PipeReader>,
 }
 

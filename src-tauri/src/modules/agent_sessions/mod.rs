@@ -13,6 +13,7 @@ mod codex_rollout;
 pub mod conversation;
 mod delete;
 mod dsh;
+pub mod dsh_chat;
 mod dsh_history;
 mod opencode;
 pub mod panel;
