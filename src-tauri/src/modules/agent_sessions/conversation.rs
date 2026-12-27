@@ -2874,7 +2874,7 @@ pub async fn chat_turns(tool: String, session_id: String) -> Result<Vec<TurnStat
 
 /// Folds a run of messages into one turn per message the reader sent.
 #[derive(Default)]
-struct TurnTally {
+pub(super) struct TurnTally {
     user_ms: Option<i64>,
     last_ms: i64,
     active_ms: Option<i64>,
@@ -2893,12 +2893,12 @@ struct TurnTally {
 }
 
 impl TurnTally {
-    fn user(&mut self, at: i64) {
+    pub(super) fn user(&mut self, at: i64) {
         self.flush();
         self.user_ms = Some(at);
     }
 
-    fn assistant(&mut self, at: i64, tokens: u64, active: Option<i64>, model: Option<&str>) {
+    pub(super) fn assistant(&mut self, at: i64, tokens: u64, active: Option<i64>, model: Option<&str>) {
         if self.user_ms.is_none() {
             self.user_ms = Some(at);
         }
@@ -2950,7 +2950,7 @@ impl TurnTally {
         self.last_ms = 0;
     }
 
-    fn finish(mut self) -> Vec<TurnStat> {
+    pub(super) fn finish(mut self) -> Vec<TurnStat> {
         self.flush();
         self.turns
     }

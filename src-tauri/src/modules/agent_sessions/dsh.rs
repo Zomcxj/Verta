@@ -55,9 +55,9 @@ pub(crate) fn usage_roots() -> Vec<PathBuf> {
 /// Separate from `usage_roots` on purpose. That one reads a home with no `sessions` child as a
 /// sessions directory, which is right for finding logs and wrong for a child process: dsh appends
 /// `/sessions` to this value itself, so handing it the sessions directory moves the store.
-// None of the four helpers below has a caller inside this module: the transcript reader reads
-// `session_log` and `log_header`, and the launch path reads `home_root`. The lint is silenced only
-// until those land, so an accidental later disuse is still caught by deleting these lines.
+// `session_log` and `log_header` below are called by the transcript reader (`dsh_history`). `home_root`
+// still has no caller: the launch path is what reads it, and it lands in a later task. The lint is
+// silenced only until then, so an accidental later disuse is still caught by deleting this line.
 #[allow(dead_code)]
 pub(crate) fn home_root() -> Option<PathBuf> {
     let home = std::env::var_os("DSH_HOME")
@@ -68,7 +68,7 @@ pub(crate) fn home_root() -> Option<PathBuf> {
 }
 
 /// The sessions directory under one dsh home. dsh appends `sessions` to `DSH_HOME` itself.
-#[allow(dead_code)]
+#[cfg(test)]
 fn sessions_root_in(home: &Path) -> PathBuf {
     home.join("sessions")
 }
@@ -78,7 +78,6 @@ fn sessions_root_in(home: &Path) -> PathBuf {
 /// A dsh session directory is named after the id in an encoding this reader does not own, so the
 /// id is matched against the log header rather than joined into a path - the same rule `delete_at`
 /// follows.
-#[allow(dead_code)]
 pub(crate) fn session_log(root: &Path, id: &str) -> Option<PathBuf> {
     for (_, directory) in session_directories(root) {
         if read_summary_quiet(&directory).as_deref() == Some(id) {
@@ -91,7 +90,6 @@ pub(crate) fn session_log(root: &Path, id: &str) -> Option<PathBuf> {
 }
 
 /// The first line of a log, for the readers that need the header's own fields.
-#[allow(dead_code)]
 pub(crate) fn log_header(log: &Path) -> Option<serde_json::Value> {
     read_header(log)
 }
@@ -605,11 +603,17 @@ fn read_summary_quiet(directory: &Path) -> Option<String> {
 /// The first line of a log, decompressed just far enough to read it.
 ///
 /// A streaming decoder stops when the reader stops, so a session whose log is 28 MB costs its header
-/// and nothing else.
+/// and nothing else. A v0 log may be written without compression (`session.jsonl`); the extension
+/// says which, exactly as it does in `parse_log`.
 fn read_header(log: &Path) -> Option<serde_json::Value> {
     let file = std::fs::File::open(log).ok()?;
-    let decoder = zstd::stream::read::Decoder::new(file).ok()?;
-    let mut reader = BufReader::new(decoder.take(16 * 1024));
+    let compressed = log.extension().and_then(|ext| ext.to_str()) == Some("zstd");
+    let mut reader: Box<dyn BufRead> = if compressed {
+        let decoder = zstd::stream::read::Decoder::new(file).ok()?;
+        Box::new(BufReader::new(decoder.take(16 * 1024)))
+    } else {
+        Box::new(BufReader::new(file.take(16 * 1024)))
+    };
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
     serde_json::from_str::<serde_json::Value>(line.trim_end()).ok()
@@ -1039,6 +1043,22 @@ mod tests {
         assert_eq!(read["id"], "id-1");
         assert_eq!(read["origin"], "subagent");
         assert_eq!(read["agentPreset"], "standard");
+    }
+
+    #[test]
+    fn an_uncompressed_log_is_found_and_read_like_a_compressed_one() {
+        // A v0 log may be plain `session.jsonl`. The list reads it, so the transcript reader has to
+        // find it too: a header read through the zstd decoder would come back empty.
+        let root = tempfile::tempdir().expect("temp root");
+        let directory = root.path().join("--proj--").join("encoded");
+        std::fs::create_dir_all(&directory).expect("session dir");
+        let mut body = serde_json::to_string(&session_header("plain-id", "F:\\proj", None))
+            .expect("json");
+        body.push('\n');
+        std::fs::write(directory.join("session.jsonl"), body).expect("write log");
+        let log = directory.join("session.jsonl");
+        assert_eq!(log_header(&log).expect("header")["id"], "plain-id");
+        assert_eq!(session_log(root.path(), "plain-id"), Some(log));
     }
 
     fn session_header(id: &str, cwd: &str, parent: Option<&str>) -> serde_json::Value {
