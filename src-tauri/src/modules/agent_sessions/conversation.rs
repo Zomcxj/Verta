@@ -1372,7 +1372,6 @@ fn claude_line_blocks(
         }
         _ => {}
     }
-    drop(push);
     out.extend(nested_images);
     out.sort_by_key(|block| {
         block

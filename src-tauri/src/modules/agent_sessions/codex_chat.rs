@@ -2086,7 +2086,6 @@ requires_openai_auth = false
             .filter_map(Result::ok)
             .map(|entry| entry.file_name())
             .collect();
-        drop(rpc);
         drop(stdin);
         stop_tree_with(&mut child, poll_tree).expect("confirmed whole-job shutdown");
         assert!(child.launcher_exited().unwrap() && child.job_empty().unwrap());
