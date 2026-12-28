@@ -1444,6 +1444,14 @@ pub async fn conversation_image(
             crate::modules::fs::blocking(move || opencode_image(&store, &session_id, &block_id))
                 .await
         }
+        "zcode" => {
+            let store = super::zcode::default_db_path()
+                .ok_or("cannot locate the home directory, so the zcode store is unknown")?;
+            crate::modules::fs::blocking(move || {
+                super::zcode_history::image(&store, &session_id, &block_id)
+            })
+            .await
+        }
         "claude" => {
             let root = dirs::home_dir()
                 .map(|home| home.join(".claude"))
@@ -1465,7 +1473,7 @@ pub async fn conversation_image(
     }
 }
 
-fn opencode_image(
+pub(super) fn opencode_image(
     store: &Path,
     session_id: &str,
     block_id: &str,
@@ -2054,6 +2062,9 @@ pub async fn chat_recall(
     if block_ids.is_empty() {
         return Ok(RecallOutcome { removed: 0 });
     }
+    if let Some(refusal) = recall_refusal(&tool) {
+        return Err(refusal);
+    }
     let removed = match tool.as_str() {
         "codex" => super::codex_chat::recall(app, session_id, block_ids).await?,
         "pi" => {
@@ -2110,13 +2121,25 @@ pub async fn chat_recall(
             }
         }
         // dsh has no rewind: its log is never rewritten, and a local tombstone would leave the pane
-        // disagreeing with the store and with the dsh client.
-        "dsh" => {
-            return Err("dsh 不支持撤回：这个面板只读取它的会话记录，不改写。".into());
-        }
+        // disagreeing with the store and with the dsh client. zcode's rewind forks or edits the
+        // conversation rather than taking a message back out. Both are refused before the match,
+        // by `recall_refusal`, so the pane and the store never tell two different stories.
         other => return Err(format!("unsupported tool: {other}")),
     };
     Ok(RecallOutcome { removed })
+}
+
+/// The pane's own refusal for the tools whose store cannot take a sent message back out.
+///
+/// `None` for every tool that can, so the caller goes on to its own branch. A single place for the
+/// two panel-only tools keeps their message identical and makes the refusal testable without an
+/// `AppHandle`.
+pub(super) fn recall_refusal(tool: &str) -> Option<String> {
+    match tool {
+        "dsh" => Some("dsh 不支持撤回：这个面板只读取它的会话记录，不改写。".to_string()),
+        "zcode" => Some("zcode 不支持撤回：这个面板只读取它的会话记录，不改写。".to_string()),
+        _ => None,
+    }
 }
 
 /// What one turn wrote, and what wrote it.
@@ -2176,6 +2199,14 @@ pub async fn chat_turn_tokens(
         "opencode" => {
             let service = super::chat_service::endpoint_for_recall()?;
             super::chat_service::turn_output_tokens(&service, &session_id, since_ms).await
+        }
+        "zcode" => {
+            let store = super::zcode::default_db_path()
+                .ok_or("cannot locate the home directory, so the zcode store is unknown")?;
+            crate::modules::fs::blocking(move || {
+                super::zcode_history::turn_tokens(&store, &session_id, since_ms)
+            })
+            .await
         }
         other => Err(format!("unsupported tool: {other}")),
     }
@@ -2898,6 +2929,12 @@ pub async fn chat_turns(tool: String, session_id: String) -> Result<Vec<TurnStat
             let service = super::chat_service::endpoint_for_recall()?;
             super::chat_service::turns(&service, &session_id).await
         }
+        "zcode" => {
+            let store = super::zcode::default_db_path()
+                .ok_or("cannot locate the home directory, so the zcode store is unknown")?;
+            crate::modules::fs::blocking(move || super::zcode_history::turns(&store, &session_id))
+                .await
+        }
         other => Err(format!("unsupported tool: {other}")),
     }
 }
@@ -3163,6 +3200,14 @@ pub async fn agent_conversation(
                 .ok_or("cannot locate the home directory, so the opencode store is unknown")?;
             crate::modules::fs::blocking(move || {
                 opencode_page(&store, &session_id, cursor.as_deref(), limit)
+            })
+            .await
+        }
+        "zcode" => {
+            let store = super::zcode::default_db_path()
+                .ok_or("cannot locate the home directory, so the zcode store is unknown")?;
+            crate::modules::fs::blocking(move || {
+                super::zcode_history::page(&store, &session_id, cursor.as_deref(), limit)
             })
             .await
         }
@@ -4737,5 +4782,25 @@ mod tests {
         assert_eq!(next.blocks.len(), 1);
         assert_eq!(next.blocks[0].text.as_deref(), Some("fix the login bug"));
         assert!(!next.has_more, "the prompt is the first message");
+    }
+
+    /// `recall_refusal` names both panel-only tools in the pane's own words: neither store can take
+    /// a sent message back out, and a local tombstone would leave the pane and the store telling
+    /// two different stories.
+    #[test]
+    fn recall_refuses_dsh_and_zcode_with_their_own_message() {
+        for tool in ["dsh", "zcode"] {
+            let refusal = recall_refusal(tool).expect("recall must refuse");
+            assert!(
+                refusal.contains("不支持撤回"),
+                "unexpected refusal for {tool}: {refusal}"
+            );
+        }
+        for tool in ["opencode", "claude", "pi", "codex"] {
+            assert!(
+                recall_refusal(tool).is_none(),
+                "{tool} keeps its recall"
+            );
+        }
     }
 }

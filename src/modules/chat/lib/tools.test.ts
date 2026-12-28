@@ -54,6 +54,17 @@ describe("panel-only tools", () => {
     expect(canOpenInChat({ tool: "dsh", distro: null, parentId: null })).toBe(true);
   });
 
+  it("reads a zcode transcript in the panel", () => {
+    expect(isChatTool("zcode")).toBe(true);
+    expect(canOpenInChat({ tool: "zcode", distro: null, parentId: null })).toBe(true);
+  });
+
+  it("refuses a zcode session in a distro", () => {
+    expect(canOpenInChat({ tool: "zcode", distro: "Ubuntu-22.04", parentId: null })).toBe(
+      false,
+    );
+  });
+
   it("refuses a dsh subagent, which session/resume rejects", () => {
     // `origin: "subagent"` in the log header is the real marker; the session list surfaces it as
     // parentId, which is what the row carries.

@@ -49,7 +49,7 @@ import {
   type SearchInlineHandle,
   type SearchTarget,
 } from "@/modules/header";
-import { canUseTerminal, isChatTool, type ChatTool } from "@/modules/chat";
+import { canOpenInChat, canUseTerminal, isChatTool, type ChatTool } from "@/modules/chat";
 import { blockedReason, nextView } from "@/modules/chat/lib/viewMode";
 import { useT } from "@/modules/i18n";
 import type { AgentTool } from "@/modules/launcher";
@@ -1242,6 +1242,10 @@ export default function App() {
       // which is the whole of what this app offers for it. `planSessionOpen` would build a shell
       // command out of a tool that has none.
       if (isChatTool(session.tool) && !canUseTerminal(session.tool)) {
+        // A panel-only tool still has rows this pane cannot open (a dsh subagent, a session that
+        // lives in a distro); `canOpenInChat` is the same predicate the session list uses, so a
+        // click on such a row does nothing rather than opening an empty pane.
+        if (!canOpenInChat(session)) return;
         handleOpenChat(session);
         return;
       }

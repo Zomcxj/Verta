@@ -111,6 +111,16 @@ deltas. Stop closes the process (`shutdown`, stdin close, wait, terminate the tr
 cancel RPC. Approvals and questions are answered for this tab's session only. Verta never reads
 dsh's profile, credentials or settings: the child authenticates itself and only `DSH_HOME` is set.
 
+zcode has no terminal either, and so far only its history is read: the transcript, turns,
+context, images and panel come from `~/.zcode/cli/db/db.sqlite` through `zcode_history.rs`.
+zcode is an opencode fork and keeps opencode's `message`/`part` schema, so the page and image
+readers are the shared opencode ones pointed at zcode's database. Its turns are cut one per
+prompt from the `message` table, with the tokens taken from the `model_usage` ledger where it
+has rows for the turn and from the answers' own `tokens.total` otherwise; its context figure is
+the newest answer's `tokens.input` plus its cache read, with no window recorded. Recall is
+refused with zcode's own message: its rewind forks or edits the conversation rather than taking
+a message back out.
+
 **Where the running work comes from.** `agent_panel` answers one `SessionPanel` of `jobs`, and the
 strip above the box draws them. There is no row built from a turn's unanswered tool calls: a call is
 answered at once while the work goes on, and its id is a block id rather than a job. Each store

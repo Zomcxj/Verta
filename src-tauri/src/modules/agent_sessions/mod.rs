@@ -29,6 +29,7 @@ pub mod watch;
 mod workbuddy;
 mod wsl;
 mod zcode;
+mod zcode_history;
 
 use std::path::PathBuf;
 

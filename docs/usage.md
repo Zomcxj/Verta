@@ -30,7 +30,9 @@ agent paid for.
 The chat panel's context ring for dsh is not from this report: it is the route-matched
 `request/context` window (a `request/context` on another route does not set it), and its tokens are
 the log's `assistant/message` usage - input plus cache read is the prompt occupancy, and the total
-(with the answer) is not what the window holds.
+(with the answer) is not what the window holds. zcode's context ring is the newest assistant
+message's `tokens.input` plus its cache read, read from `zcode_history.rs`; zcode records no context
+window here, so the ring shows the used figure with no percentage rather than a guessed denominator.
 
 ## One scope, no switch
 

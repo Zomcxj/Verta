@@ -1089,6 +1089,12 @@ pub async fn chat_context(
         return crate::modules::fs::blocking(move || super::dsh_history::context(&root, &session_id))
             .await;
     }
+    if tool.as_deref() == Some("zcode") {
+        let store = super::zcode::default_db_path()
+            .ok_or("cannot locate the home directory, so the zcode store is unknown")?;
+        return crate::modules::fs::blocking(move || super::zcode_history::context(&store, &session_id))
+            .await;
+    }
     let service = endpoint()?;
     context_usage(&service, &session_id).await
 }

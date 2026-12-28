@@ -15,6 +15,7 @@ export const CHAT_TOOLS = [
   "pi",
   "codex",
   "dsh",
+  "zcode",
 ] as const satisfies readonly AgentTool[];
 
 export type ChatTool = (typeof CHAT_TOOLS)[number];

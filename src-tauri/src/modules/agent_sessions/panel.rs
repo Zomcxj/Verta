@@ -918,6 +918,12 @@ pub async fn agent_panel(tool: String, session_id: String) -> Result<SessionPane
                 .ok_or("cannot locate the home directory, so the opencode store is unknown")?;
             crate::modules::fs::blocking(move || opencode_panel(&store, &session_id)).await
         }
+        "zcode" => {
+            let store = super::zcode::default_db_path()
+                .ok_or("cannot locate the home directory, so the zcode store is unknown")?;
+            crate::modules::fs::blocking(move || super::zcode_history::panel(&store, &session_id))
+                .await
+        }
         "claude" => {
             let root = dirs::home_dir()
                 .map(|home| home.join(".claude"))

@@ -172,7 +172,7 @@ fn directory_name(directory: &str) -> String {
 }
 
 /// Read-only and with a busy timeout, because zcode writes this database while it runs.
-fn open_read_only(path: &Path) -> Result<Connection, String> {
+pub(crate) fn open_read_only(path: &Path) -> Result<Connection, String> {
     let conn =
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| {
             format!(
