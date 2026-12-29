@@ -52,9 +52,15 @@ Worth knowing before you report, because the boundary is deliberate:
   credentials, other paths, proxies and redirects are refused.
 - **dsh's credentials and profile are the child's, not this app's.** Verta never reads, writes or
   logs dsh's profile, credentials or settings; the `dsh --profile sdk` child it spawns
-  authenticates itself and Verta only sets `DSH_HOME` for it. Approvals and questions are answered
-  only for the tab's own session, and a question answer is validated (each question id once,
-  offered labels only, custom text only where the card allows it) before it is written.
+  authenticates itself and Verta adds only `DSH_HOME` (the child's environment is otherwise this
+  process's own). Approvals and questions are answered only for the tab's own session, and a
+  question answer is validated (each question id once, offered labels only, custom text only
+  where the card allows it) before it is written.
+- **zcode's credentials and provider configuration are the child's, not this app's.** Verta never
+  reads, writes or logs `~/.zcode`'s provider configuration or credentials; the `zcode.cjs
+  app-server --stdio` child reads its own store, and Verta only points it at the install's bundled
+  provider template (`ZCODE_BUILTIN_PROVIDER_*`). A session another zcode process holds is
+  refused before a child starts, and a subagent session is refused the same way.
 - **Nothing is uploaded.** The usage window reads local files and writes nothing. There is no
   telemetry.
 

@@ -32,7 +32,9 @@ The chat panel's context ring for dsh is not from this report: it is the route-m
 the log's `assistant/message` usage - input plus cache read is the prompt occupancy, and the total
 (with the answer) is not what the window holds. zcode's context ring is the newest assistant
 message's `tokens.input` plus its cache read, read from `zcode_history.rs`; zcode records no context
-window here, so the ring shows the used figure with no percentage rather than a guessed denominator.
+window there, so the ring shows the used figure with no percentage rather than a guessed
+denominator. Once a zcode runtime is attached in the pane, the ring follows the runtime's own
+`usage.contextWindow` (`usedTokens` against `maxTokens`) instead.
 
 ## One scope, no switch
 

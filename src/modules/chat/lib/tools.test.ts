@@ -72,6 +72,11 @@ describe("panel-only tools", () => {
     expect(canOpenInChat({ tool: "dsh", distro: "Ubuntu-22.04", parentId: null })).toBe(false);
   });
 
+  it("offers a zcode subagent's transcript, and leaves the send refusal to the runtime", () => {
+    // Its history opens as cold history; `zcode_open` refuses to attach and says why.
+    expect(canOpenInChat({ tool: "zcode", distro: null, parentId: "parent-1" })).toBe(true);
+  });
+
   it("gives dsh and zcode no terminal at all", () => {
     expect(canUseTerminal("dsh")).toBe(false);
     expect(canUseTerminal("zcode")).toBe(false);

@@ -55,5 +55,8 @@ export function canOpenInChat(session: {
   if (session.tool === "claude" && session.parentId !== null) return false;
   // A dsh subagent is a session, but `session/resume` refuses to resume one directly and tells the
   // caller to resume the root instead, so there is nothing this pane could send into.
-  return !(session.tool === "dsh" && session.parentId !== null);
+  if (session.tool === "dsh" && session.parentId !== null) return false;
+  // A zcode subagent stays readable: the row opens its transcript, and the runtime refuses to
+  // attach to it (the composer is greyed with that sentence), so nothing is sent into it either.
+  return true;
 }
