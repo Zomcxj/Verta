@@ -8,10 +8,11 @@
 //! `session_part`) is simply absent here, and the reader's own table checks fall through to the
 //! v1 path.
 //!
-//! Turns are counted from zcode's own `turn_usage` ledger: one row per turn the reader started,
-//! with the wall clock (`started_at`, `completed_at`), the output and reasoning tokens the model
-//! wrote and the time spent waiting for the first token. The model is not on that row, so it comes
-//! from the newest assistant message under the same turn's user message.
+//! Turns are cut one per prompt from the `message` table: the user message opens the turn, and
+//! the answers under it are the turn's. The tokens come from zcode's `model_usage` ledger (one row
+//! per request, keyed by `parent_user_message_id`) where it has rows for the turn, and from the
+//! answers' own `tokens.total` otherwise - the same cut `zcode.rs` already makes for a session.
+//! The wall clock is the ledger's (`started_at`, `completed_at`, `first_token_at`) where it has it.
 //!
 //! Context is the newest assistant message's prompt occupancy - its `input` plus cache reads -
 //! which is what the next call has to carry. zcode records no context window here, so `window`
