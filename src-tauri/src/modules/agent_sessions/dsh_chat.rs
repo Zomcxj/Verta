@@ -282,6 +282,12 @@ fn answer_batch(questions: &Value, answers: &Value) -> Result<Value, String> {
         };
         let (selected, custom): (Vec<&str>, Vec<&str>) =
             values.into_iter().partition(|value| offered.contains(value));
+        // A blank line is not an answer: the card is still waiting when the reader presses send
+        // on an empty box, and a `custom` of "" would be sent as if it were one.
+        let custom: Vec<&str> = custom
+            .into_iter()
+            .filter(|value| !value.trim().is_empty())
+            .collect();
         if selected.is_empty() && custom.is_empty() {
             return Err(format!("问题 {id} 还没有回答"));
         }
@@ -1380,12 +1386,12 @@ pub async fn dsh_state(session_id: String) -> Result<DshState, String> {
 pub async fn dsh_open(app: AppHandle, session_id: String) -> Result<DshState, String> {
     crate::modules::fs::blocking(move || {
         let _start = start_lock().lock().expect("dsh startup");
-        if let Some(session) = sessions()
+        let existing = sessions()
             .lock()
             .expect("dsh sessions")
             .get(&session_id)
-            .cloned()
-        {
+            .cloned();
+        if let Some(session) = existing {
             let state = snapshot(&session)?;
             if state.ready || state.running {
                 return Ok(state);
@@ -1818,6 +1824,9 @@ pub(crate) mod tests {
             .expect("custom");
         assert_eq!(custom["answers"][0]["selected"], json!([]));
         assert_eq!(custom["answers"][0]["custom"], "something else");
+        // A blank custom answer is not an answer: the card is still waiting.
+        assert!(answer_batch(&questions, &json!({ "one": "   ", "two": ["1"] })).is_err());
+        assert!(answer_batch(&questions, &json!({ "one": "", "two": ["1"] })).is_err());
     }
 
     #[test]

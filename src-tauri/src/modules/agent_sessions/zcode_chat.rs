@@ -1495,12 +1495,12 @@ fn refusal_for(db: &Path, session_id: &str, stored: &StoredSession) -> Result<Op
 pub async fn zcode_open(app: AppHandle, session_id: String) -> Result<ZcodeState, String> {
     crate::modules::fs::blocking(move || {
         let _start = start_lock().lock().expect("zcode startup");
-        if let Some(session) = sessions()
+        let existing = sessions()
             .lock()
             .expect("zcode sessions")
             .get(&session_id)
-            .cloned()
-        {
+            .cloned();
+        if let Some(session) = existing {
             let state = snapshot(&session)?;
             if state.ready || state.running {
                 return Ok(state);
