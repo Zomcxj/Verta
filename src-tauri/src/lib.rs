@@ -720,6 +720,12 @@ pub fn run() {
             agent_sessions::dsh_chat::dsh_cancel_question,
             agent_sessions::dsh_chat::dsh_permission_reply,
             agent_sessions::dsh_chat::dsh_set_permission,
+            agent_sessions::zcode_chat::zcode_state,
+            agent_sessions::zcode_chat::zcode_open,
+            agent_sessions::zcode_chat::zcode_send,
+            agent_sessions::zcode_chat::zcode_stop,
+            agent_sessions::zcode_chat::zcode_close,
+            agent_sessions::zcode_chat::zcode_resolve_interaction,
             agent_sessions::codex_chat::codex_state,
             agent_sessions::codex_chat::codex_send,
             agent_sessions::codex_chat::codex_interrupt,
@@ -828,6 +834,7 @@ pub fn run() {
                     agent_sessions::pi_chat::kill_all();
                     agent_sessions::codex_chat::kill_all();
                     agent_sessions::dsh_chat::kill_all();
+                    agent_sessions::zcode_chat::kill_all();
                 }
                 // macOS delivers "Open With" files here, not as argv (cold and
                 // warm start, several at once). Seed the drain-once state and

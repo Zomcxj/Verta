@@ -2,7 +2,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown01Icon, Copy01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { listen } from "@tauri-apps/api/event";
-import { type Attachment, type ConversationBlock, type ConversationPage, type DshEvent, type DshExit, native, type QuestionAnswer, type SessionForm, type SessionPanel, type TurnStat } from "@/lib/native";
+import { type Attachment, type ConversationBlock, type ConversationPage, type DshEvent, type DshExit, native, type QuestionAnswer, type SessionForm, type SessionPanel, type TurnStat, type ZcodeEvent, type ZcodeExit } from "@/lib/native";
 import { cn } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";
 import { useT } from "@/modules/i18n";
@@ -127,6 +127,8 @@ export function ChatPane({
     installed: boolean;
     busy: boolean;
   } | null>(null);
+  /** Why this zcode session cannot be sent to (a subagent, a live owner), from zcode_state. */
+  const [zcodeRefusal, setZcodeRefusal] = useState<string | null>(null);
   /** A stop the reader asked for. The transcript has no such marker, so this screen owns it. */
   const [stopped, setStopped] = useState(false);
   /** Whether thoughts and tool calls are one grey line, gone, or opened. */
@@ -772,6 +774,7 @@ export function ChatPane({
       // Closing the pane closes the turn: a process left behind keeps spending quota.
       if (tab.tool === "claude") void native.claudeClose(tab.sessionId).catch(() => undefined);
       else if (tab.tool === "dsh") void native.dshClose(tab.sessionId).catch(() => undefined);
+      else if (tab.tool === "zcode") void native.zcodeClose(tab.sessionId).catch(() => undefined);
       else void native.piClose(tab.sessionId).catch((failure: unknown) => toast.error(String(failure)));
     };
   }, [tab.tool, tab.sessionId, resync]);
@@ -852,6 +855,54 @@ export function ChatPane({
     };
   }, [resync, tab.sessionId, tab.tool, t]);
 
+  // zcode's runtime: blocks arrive as its conversation topic is applied, and a card appears when
+  // the snapshot or a state patch names an interaction this tab has not been shown yet.
+  useEffect(() => {
+    if (tab.tool !== "zcode") return;
+    let disposed = false;
+    const subscriptions = [
+      listen<ZcodeEvent>("zcode://event", (event) => {
+        if (disposed || event.payload.sessionId !== tab.sessionId) return;
+        const payload = event.payload;
+        setLive((current) => {
+          let blocks = current.blocks;
+          for (const block of payload.blocks) {
+            const at = blocks.findIndex((item) => item.id === block.id);
+            blocks = at < 0 ? [...blocks, block] : blocks.map((item, index) => (index === at ? block : item));
+          }
+          let permissions = current.permissions;
+          if (payload.card !== null) {
+            permissions = permissions.some((item) => item.id === payload.card?.id)
+              ? permissions
+              : [...permissions, payload.card];
+          }
+          if (payload.withdrawn !== null) {
+            permissions = permissions.filter((item) => item.id !== payload.withdrawn);
+          }
+          return {
+            ...current,
+            blocks,
+            permissions,
+            running: payload.running ?? current.running,
+          };
+        });
+      }),
+      listen<ZcodeExit>("zcode://exit", (event) => {
+        if (disposed || event.payload.sessionId !== tab.sessionId) return;
+        setLive((current) => ({ ...current, running: false, permissions: [] }));
+        if (!event.payload.expected) {
+          const tail = event.payload.stderrTail.join("\n");
+          setError(tail === "" ? t("chat.zcodeExited") : `${t("chat.zcodeExited")}\n${tail}`);
+        }
+        resync();
+      }),
+    ];
+    return () => {
+      disposed = true;
+      for (const subscription of subscriptions) void subscription.then((off) => off());
+    };
+  }, [resync, tab.sessionId, tab.tool, t]);
+
   useEffect(() => {
     if (tab.tool !== "codex" || !visible || !tab.cwd) return;
     let cancelled = false;
@@ -873,6 +924,27 @@ export function ChatPane({
       .dshState(tab.sessionId)
       .then((state) => {
         if (cancelled) return;
+        setLive((current) => ({
+          ...current,
+          running: state.running,
+          permissions: current.permissions === before ? state.pending : current.permissions,
+        }));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [tab.sessionId, tab.tool, visible]);
+
+  useEffect(() => {
+    if (tab.tool !== "zcode" || !visible) return;
+    let cancelled = false;
+    const before = permissionsRef.current;
+    void native
+      .zcodeState(tab.sessionId)
+      .then((state) => {
+        if (cancelled) return;
+        setZcodeRefusal(state.refusal);
         setLive((current) => ({
           ...current,
           running: state.running,
@@ -1253,6 +1325,25 @@ export function ChatPane({
             : { ...current, running: true, blocks: [...current.blocks, optimisticUser(text, Date.now())] };
         });
         return;
+      }
+      if (tab.tool === "zcode") {
+        if (tab.cwd === undefined) throw new Error(t("chat.cwdUnknown"));
+        // The first interactive action attaches the runtime; the transcript itself never did.
+        await native.zcodeOpen(tab.sessionId);
+        await native.zcodeSend(tab.sessionId, text);
+        setStopped(false);
+        // The command's ACK is the command's verdict, not the end of the turn. `running` hangs
+        // off the turn clock and Stop button; the runtime's state patches correct it, and
+        // `zcode://exit` clears it.
+        setLive((current) => {
+          const already = current.blocks.some(
+            (block) => block.role === "user" && block.text === text && !isRecalled(recalled, block),
+          );
+          return already
+            ? { ...current, running: true }
+            : { ...current, running: true, blocks: [...current.blocks, optimisticUser(text, Date.now())] };
+        });
+        return;
       } else {
         await native.chatSend(tab.sessionId, text, attachments);
       }
@@ -1288,6 +1379,12 @@ export function ChatPane({
       // There is no cancel RPC: the turn ends when this tab's runtime does, and an uncommitted
       // answer is lost with it. The transcript re-reads once the process is gone.
       await native.dshStop(tab.sessionId);
+      setStopped(true);
+      return;
+    }
+    if (tab.tool === "zcode") {
+      // zcode's stop is a command: the turn ends and the runtime stays for the next message.
+      await native.zcodeStop(tab.sessionId);
       setStopped(true);
       return;
     }
@@ -1375,6 +1472,16 @@ export function ChatPane({
             : null;
         if (outcome === null) return;
         await native.dshPermissionReply(tab.sessionId, requestId, outcome);
+        setLive((current) => ({
+          ...current,
+          permissions: current.permissions.filter((request) => request.id !== requestId),
+        }));
+        return;
+      }
+      if (tab.tool === "zcode") {
+        // zcode's card is an interaction answered by the option the pane's decision maps to:
+        // `allow`/`once` grants the call once, `deny`/`reject` refuses it.
+        await native.zcodeResolveInteraction(tab.sessionId, requestId, decision);
         setLive((current) => ({
           ...current,
           permissions: current.permissions.filter((request) => request.id !== requestId),
@@ -1675,7 +1782,7 @@ export function ChatPane({
           : claude?.busy === true && !live.running
             ? t("chat.claudeBusy")
             : null;
-  const unavailable = (tab.tool === "pi" || tab.tool === "codex") && tab.cwd === undefined ? t("chat.cwdUnknown") : claudeUnavailable;
+  const unavailable = (tab.tool === "pi" || tab.tool === "codex") && tab.cwd === undefined ? t("chat.cwdUnknown") : tab.tool === "zcode" && zcodeRefusal !== null ? zcodeRefusal : claudeUnavailable;
 
   /**
    * Tell the app the terminal behind this pane is stale.
@@ -1824,7 +1931,7 @@ export function ChatPane({
         ) : null}
         <PermissionCards
           requests={permissionRequests}
-          answers={tab.tool === "claude" || tab.tool === "dsh" ? "two" : "three"}
+          answers={tab.tool === "claude" || tab.tool === "dsh" || tab.tool === "zcode" ? "two" : "three"}
           onReply={replyPermission}
         />
         </div>
@@ -1921,6 +2028,9 @@ export function ChatPane({
         onSend={unavailable === null ? send : undefined}
         onStop={live.running ? stop : undefined}
         unavailable={unavailable}
+        // zcode's attachment upload needs SHA-256, which this build has no crate for; v1 sends
+        // text only and the button is off until the upload lands.
+        attachmentsDisabled={tab.tool === "zcode"}
         onCancelJob={cancelJob}
         onOpenJob={openJob}
         // Inside the box, on its own row: what the next turn runs with belongs with the message

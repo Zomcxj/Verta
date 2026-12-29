@@ -10,6 +10,16 @@ file upstream already had** must name that file (which file, what changed). No l
 Details are collapsed by date: the date itself is the summary of the collapsed block (`
 
 <details open>
+<summary><strong>2026-12-29</strong></summary>
+
+**zcode gets a live runtime in the chat panel, on the V4 conversation protocol**
+
+- `src-tauri/src/modules/agent_sessions/zcode_chat.rs` (new), `mod.rs`, `src-tauri/src/lib.rs`: zcode's live runtime - one `node .../glm/zcode.cjs app-server --stdio` child per attached tab, started through `spawn_owned_with` with the bundled provider template pointed at the install and stderr captured, speaking newline-delimited JSON-RPC 2.0 on stdio. The child is pointed at the bundled provider template only; zcode's own `~/.zcode` store and credentials are read by zcode itself and never by this process. The conversation arrives on a V4 topic subscription as wire frames (`complete` or `fragment`, fragments reassembled and CRC-32 checked), a snapshot rebuilds the pane's blocks and every later delta (row append/upsert/remove, text append, key-level state patch) is applied in order; the rows map to the pane's block vocabulary (user input, assistant text, reasoning, tool calls, subagents). Writes go through `v4/command` (`sendText`, `stop`, `resolveInteraction`) with their own ACK verdict; a permission or question card is answered by the pane's decision mapped to the option id the card named. Refusals happen before a process exists: an unknown session, a subagent session, a session another process holds (read from `session_runtime_presence`, a dead owner's row does not count) and a build whose zcode cannot be launched; a session with a live owner is still readable as cold history. Six commands are registered (`zcode_state`, `zcode_open`, `zcode_send`, `zcode_stop`, `zcode_close`, `zcode_resolve_interaction`) and `kill_all` runs on exit.
+- `src/lib/native.ts`, `src/modules/chat/ChatPane.tsx`, `Composer.tsx`, `SessionSettings.tsx`, `src/modules/i18n/messages.ts`: the pane's zcode live path (attach before the first send, send, stop, close, permission cards, the event and exit listeners, the turn marked running on send), zcode's settings strip (model, effort, context ring, read from the runtime state), and the messages in both languages. Image upload is disabled in v1: matching zcode's attachment upload needs SHA-256, which this build has no crate for and does not add one; the attach button is off for zcode and the composer ignores a drop or paste until the upload lands.
+
+</details>
+
+<details open>
 <summary><strong>2026-12-27</strong></summary>
 
 **zcode's history is read in the chat panel from its own database**

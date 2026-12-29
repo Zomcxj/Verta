@@ -1108,6 +1108,36 @@ export type DshExit = {
   expected: boolean;
 };
 
+/** What one zcode tab's runtime is doing, or what the store says when nothing is attached. */
+export type ZcodeState = {
+  installed: boolean;
+  running: boolean;
+  ready: boolean;
+  provider: string | null;
+  model: string | null;
+  effort: string | null;
+  contextUsage: ContextUsage | null;
+  pending: PermissionRequest[];
+  error: string | null;
+  /** Why this session cannot be sent to (a subagent, a live owner); the composer shows this. */
+  refusal: string | null;
+};
+
+/** One record the zcode runtime reported, in the pane's own block vocabulary. */
+export type ZcodeEvent = {
+  sessionId: string;
+  blocks: ConversationBlock[];
+  running: boolean | null;
+  card: PermissionRequest | null;
+  withdrawn: string | null;
+};
+
+export type ZcodeExit = {
+  sessionId: string;
+  stderrTail: string[];
+  expected: boolean;
+};
+
 export type PiExtensionRequest = {
   id: string;
   method: "select" | "confirm" | "input" | "editor";
@@ -1686,6 +1716,21 @@ export const native = {
     invoke<void>("dsh_permission_reply", { sessionId, requestId, decision }),
   dshSetPermission: (sessionId: string, preset: string) =>
     invoke<void>("dsh_set_permission", { sessionId, preset }),
+  /** What a zcode tab's runtime is doing; reads the store when nothing is attached. */
+  zcodeState: (sessionId: string) => invoke<ZcodeState>("zcode_state", { sessionId }),
+  /**
+   * Attach the runtime. The first interactive action does this; opening a transcript never does.
+   * A refusal (subagent, a live owner in another process) is the tool's own sentence.
+   */
+  zcodeOpen: (sessionId: string) => invoke<ZcodeState>("zcode_open", { sessionId }),
+  zcodeSend: (sessionId: string, text: string) =>
+    invoke<void>("zcode_send", { sessionId, text }),
+  /** Stop the turn in flight; the runtime stays for the next message. */
+  zcodeStop: (sessionId: string) => invoke<void>("zcode_stop", { sessionId }),
+  zcodeClose: (sessionId: string) => invoke<void>("zcode_close", { sessionId }),
+  /** Answer one pending card by the option id it named. */
+  zcodeResolveInteraction: (sessionId: string, interactionId: string, optionId: string) =>
+    invoke<void>("zcode_resolve_interaction", { sessionId, interactionId, optionId }),
   /** Find git repos up to `depth` levels below root (default 2). */
   projectsScan: (root: string, depth?: number) =>
     invoke<string[]>("projects_scan", {

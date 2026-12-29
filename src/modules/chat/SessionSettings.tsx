@@ -10,6 +10,7 @@ import {
   type PiState,
   type CodexState,
   type DshState,
+  type ZcodeState,
   native,
 } from "@/lib/native";
 import { cn } from "@/lib/utils";
@@ -423,6 +424,8 @@ export function SessionSettings({ tool, sessionId, cwd, reported, running, piSet
     />
   ) : tool === "dsh" ? (
     <DshSettings sessionId={sessionId} visible={visible} running={running} t={t} />
+  ) : tool === "zcode" ? (
+    <ZcodeSettings sessionId={sessionId} visible={visible} running={running} t={t} />
   ) : null;
 }
 
@@ -544,6 +547,43 @@ function DshSettings({ sessionId, visible, running, t }: { sessionId: string; vi
       </span>
       {state?.effort ? <span className="shrink-0">{state.effort}</span> : null}
       {state?.permission ? <span className="shrink-0">{state.permission}</span> : null}
+      {usage !== null && percent !== null ? (
+        <span className="shrink-0">{contextLabel(usage)}</span>
+      ) : null}
+      {error === null ? null : <span role="alert" className="max-w-full break-words text-destructive">{error}</span>}
+    </div>
+  );
+}
+
+function ZcodeSettings({ sessionId, visible, running, t }: { sessionId: string; visible: boolean; running: boolean; t: Labels }) {
+  const [state, setState] = useState<ZcodeState | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: A turn starting or ending moves what the runtime reports, so the read follows it.
+  useEffect(() => {
+    if (!visible) return;
+    let cancelled = false;
+    void native
+      .zcodeState(sessionId)
+      .then((next) => {
+        if (cancelled) return;
+        setState(next);
+        setError(null);
+      })
+      .catch((failure: unknown) => {
+        if (!cancelled) setError(String(failure));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, visible, running]);
+  const usage = state?.contextUsage ?? null;
+  const percent = usage === null ? null : contextPercent(usage);
+  return (
+    <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+      <span className="truncate" title={state?.provider ?? undefined}>
+        {state?.model ?? t("chat.zcodeModelUnknown")}
+      </span>
+      {state?.effort ? <span className="shrink-0">{state.effort}</span> : null}
       {usage !== null && percent !== null ? (
         <span className="shrink-0">{contextLabel(usage)}</span>
       ) : null}

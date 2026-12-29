@@ -45,6 +45,8 @@ type Props = {
   onStop?: () => Promise<void>;
   /** Why sending is unavailable, shown as the disabled button's own explanation. */
   unavailable?: string | null;
+  /** True for a tool whose protocol cannot take attachments yet: the attach button is off. */
+  attachmentsDisabled?: boolean;
   /** Drawn along the box's bottom row, beside the attach button: a session's model and effort. */
   settings?: React.ReactNode;
   /** Why the running-jobs strip could not be read, when it could not be. */
@@ -88,6 +90,7 @@ export const Composer = memo(function Composer({
   onSend,
   onStop,
   unavailable,
+  attachmentsDisabled = false,
   settings,
   panel = null,
   panelError = null,
@@ -260,7 +263,7 @@ export const Composer = memo(function Composer({
    * the far side would bill for it twice.
    */
   const attach = useCallback(async (picked: PickedFile[]) => {
-    if (picked.length === 0) return;
+    if (picked.length === 0 || attachmentsDisabled) return;
     setError(null);
     for (const file of picked) {
       try {
@@ -278,7 +281,7 @@ export const Composer = memo(function Composer({
         );
       }
     }
-  }, []);
+  }, [attachmentsDisabled]);
 
   // A folder cannot be read by the webview's HTML5 drop: only Tauri's own drag-drop reports its
   // path. The listener is the window's, so it only acts when the pointer is over this box.
@@ -569,7 +572,7 @@ export const Composer = memo(function Composer({
         <div className="mt-1 flex items-center gap-1.5">
           <button
             type="button"
-            disabled={onSend === undefined}
+            disabled={onSend === undefined || attachmentsDisabled}
             title={t("chat.attach")}
             aria-label={t("chat.attach")}
             onClick={() => {
