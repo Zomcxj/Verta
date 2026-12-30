@@ -62,15 +62,88 @@ struct Launch {
 
 /// The launch plan for this machine, or a sentence saying there is none.
 ///
-/// Order: the launcher on PATH, then the package entry under a global `node_modules` on PATH. A
-/// missing runtime is an error - never a terminal, never a one-shot headless run.
+/// Order: the launcher on PATH, then the runtime bundled with DeepSeek Harness Desktop, then the
+/// package entry under a global `node_modules` on PATH. The desktop runtime comes before the npm
+/// one because that is the copy DeepSeek Harness keeps current for its own app: a global install is
+/// a second, separately versioned copy that can be stale or half-installed while the desktop still
+/// works. A missing runtime is an error - never a terminal, never a one-shot headless run.
 fn launch_plan() -> Result<Launch, String> {
     let launcher = which::which("dsh").ok();
     let node = which::which("node").ok();
     let path: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|value| std::env::split_paths(&value).collect())
         .unwrap_or_default();
-    launch_plan_in(launcher.as_deref(), node.as_deref(), &path)
+    let desktop = desktop_launcher();
+    launch_plan_with(launcher.as_deref(), desktop.as_deref(), node.as_deref(), &path)
+}
+
+/// The `dsh` shim inside a DeepSeek Harness Desktop install, if one is installed.
+///
+/// The installer lets the user pick any folder and records it in the uninstall key, so the
+/// registry is asked first; the two default folders are the fallback. The shim runs the desktop's
+/// own Electron binary as node (`ELECTRON_RUN_AS_NODE`), so it needs no `node` on PATH and no
+/// global npm package.
+fn desktop_launcher() -> Option<PathBuf> {
+    let shim = if cfg!(windows) {
+        "resources/runtime/cli/bin/dsh.cmd"
+    } else if cfg!(target_os = "macos") {
+        "Contents/Resources/runtime/cli/bin/dsh"
+    } else {
+        "resources/runtime/cli/bin/dsh"
+    };
+    desktop_install_dirs()
+        .into_iter()
+        .map(|dir| dir.join(shim))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Folders DeepSeek Harness Desktop may be installed in, the registry's answer first.
+#[cfg(windows)]
+fn desktop_install_dirs() -> Vec<PathBuf> {
+    // electron-builder's key for this app: UUID v5 of `com.deepseek.dsh`, the identifier its
+    // installer registers under. Read with `reg` rather than a registry crate, so the lookup adds
+    // no dependency and cannot fail the build on a machine without the app.
+    const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{1bf39983-50d0-5fe0-9ef4-cece76f67c5e}";
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for hive in ["HKCU", "HKLM"] {
+        let output = std::process::Command::new("reg")
+            .args(["query", &format!("{hive}\\{KEY}"), "/v", "InstallLocation"])
+            .output();
+        let Ok(output) = output else { continue };
+        let text = String::from_utf8_lossy(&output.stdout);
+        // `    InstallLocation    REG_SZ    C:\path\to\app`
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() >= 3 && fields[0] == "InstallLocation" && fields[1] == "REG_SZ" {
+                let value = line
+                    .split_once("REG_SZ")
+                    .map(|(_, rest)| rest.trim())
+                    .filter(|value| !value.is_empty());
+                if let Some(value) = value {
+                    dirs.push(PathBuf::from(value));
+                }
+            }
+        }
+    }
+    dirs.extend(
+        dirs::data_local_dir()
+            .map(|dir| dir.join("Programs").join("DeepSeek Harness")),
+    );
+    dirs.extend(
+        std::env::var_os("ProgramFiles").map(|dir| PathBuf::from(dir).join("DeepSeek Harness")),
+    );
+    dirs
+}
+
+#[cfg(not(windows))]
+fn desktop_install_dirs() -> Vec<PathBuf> {
+    // macOS keeps the app bundle in /Applications or the user's own Applications folder.
+    let mut dirs = Vec::new();
+    if cfg!(target_os = "macos") {
+        dirs.push(PathBuf::from("/Applications/DeepSeek Harness.app"));
+        dirs.extend(dirs::home_dir().map(|home| home.join("Applications/DeepSeek Harness.app")));
+    }
+    dirs
 }
 
 /// The plan with the `--patch` overlays added after `--profile sdk`. Each overlay is quoted the way
@@ -104,20 +177,40 @@ fn with_patches(launch: &Launch, patches: &[&Path]) -> Result<Launch, String> {
     Ok(launch)
 }
 
-fn launch_plan_in(
+/// The plan from an explicit set of candidates: the PATH launcher first, then the desktop shim,
+/// then the package entry under a global `node_modules`. Split out so a unit test can name each
+/// without this machine's PATH deciding the answer.
+fn launch_plan_with(
     launcher: Option<&Path>,
+    desktop: Option<&Path>,
     node: Option<&Path>,
     path: &[PathBuf],
 ) -> Result<Launch, String> {
     if let Some(launcher) = launcher {
-        return Ok(Launch {
-            kind: LaunchKind::Shim,
-            application: PathBuf::from("cmd.exe"),
-            // `/D` skips AutoRun, `/S` makes the quoting the one written here, and the launcher's
-            // own flags come before any app argument - the app takes none.
-            command_line: format!("cmd.exe /D /S /C \"\"{}\" --profile sdk\"", launcher.display()),
-        });
+        return shim_launch(launcher);
     }
+    if let Some(shim) = desktop {
+        return shim_launch(shim);
+    }
+    launch_plan_in(node, path)
+}
+
+/// A shim launched through `cmd.exe`, with its own flags before any app argument.
+fn shim_launch(shim: &Path) -> Result<Launch, String> {
+    Ok(Launch {
+        kind: LaunchKind::Shim,
+        application: PathBuf::from("cmd.exe"),
+        // `/D` skips AutoRun, `/S` makes the quoting the one written here, and the launcher's
+        // own flags come before any app argument - the app takes none.
+        command_line: format!("cmd.exe /D /S /C \"\"{}\" --profile sdk\"", shim.display()),
+    })
+}
+
+/// The node entry under a global `node_modules` on PATH, or a sentence saying there is none.
+fn launch_plan_in(
+    node: Option<&Path>,
+    path: &[PathBuf],
+) -> Result<Launch, String> {
     let node = node.ok_or_else(|| {
         "找不到 dsh：PATH 上既没有 dsh 命令，也没有 node 可以运行它的入口脚本".to_string()
     })?;
@@ -162,7 +255,8 @@ pub(crate) struct DesktopRoutes {
     /// The SDK profile does not read the Desktop profile; a `--patch` overlay is how the SDK
     /// runtime is given the same providers without touching any dsh file.
     pub patch: Option<PathBuf>,
-    /// The profile's `agent-default-model` (provider, model), when it names one.
+    /// The profile's `agent-default-model` (provider, model), else the first model the profile
+    /// declares, else `None` (the built-in account route).
     pub default: Option<(String, String)>,
     /// Every route the user can pick: the built-in DeepSeek routes, then the profile's.
     pub models: Vec<DshModel>,
@@ -199,6 +293,10 @@ fn builtin_models() -> Vec<DshModel> {
 /// Only the profile rows that configure model routes (`agent-default-model` and any `llm-*` row)
 /// are kept; everything else in the profile stays private to dsh. Key material is never read: a
 /// provider names its key by `apiKeyEnv`, and the child resolves that reference itself.
+///
+/// `default` is the profile's `agent-default-model` when it names one, else the first model the
+/// profile declares: the built-in account route needs a DeepSeek sign-in the SDK profile does not
+/// carry, so a route the user actually configured is the better starting point when there is one.
 fn desktop_routes(home: &Path, overlay: &Path) -> DesktopRoutes {
     let mut routes = DesktopRoutes {
         patch: None,
@@ -215,6 +313,7 @@ fn desktop_routes(home: &Path, overlay: &Path) -> DesktopRoutes {
     if std::fs::create_dir_all(overlay.parent().unwrap_or(overlay)).is_err() {
         return routes;
     }
+    let mut first_profile: Option<(String, String)> = None;
     for row in &rows {
         if row.id == "agent-default-model" {
             let provider = value_of(row, "provider");
@@ -225,6 +324,9 @@ fn desktop_routes(home: &Path, overlay: &Path) -> DesktopRoutes {
         }
         for (provider, models) in providers_of(row) {
             for (model, name, efforts) in models {
+                if first_profile.is_none() {
+                    first_profile = Some((provider.clone(), model.clone()));
+                }
                 routes.models.push(DshModel {
                     provider: provider.clone(),
                     model,
@@ -233,6 +335,9 @@ fn desktop_routes(home: &Path, overlay: &Path) -> DesktopRoutes {
                 });
             }
         }
+    }
+    if routes.default.is_none() {
+        routes.default = first_profile;
     }
     let rows = resolved_rows(&rows);
     let text = format!(
@@ -1892,7 +1997,8 @@ fn new_session_id() -> Result<String, String> {
 }
 
 /// The route a new session starts on: the Desktop profile's `agent-default-model`, else the
-/// built-in account route.
+/// profile's first model (a route the user configured, which the SDK profile can actually use),
+/// else the built-in account route.
 fn default_route(routes: &DesktopRoutes) -> Route {
     let (provider, model) = routes
         .default
@@ -2254,12 +2360,34 @@ pub(crate) mod tests {
 
     #[test]
     fn the_launch_plan_uses_the_launcher_when_it_is_on_path() {
-        let plan = launch_plan_in(Some(Path::new("C:\\tools\\dsh.cmd")), None, &[]).expect("plan");
+        let plan = launch_plan_with(Some(Path::new("C:\\tools\\dsh.cmd")), None, None, &[])
+            .expect("plan");
         assert_eq!(plan.kind, LaunchKind::Shim);
         assert!(plan.command_line.contains("--profile sdk"), "{}", plan.command_line);
         // The app takes no arguments: launcher flags first, then nothing.
         assert!(!plan.command_line.contains("--session"));
         assert!(!plan.command_line.contains("--prompt"));
+    }
+
+    #[test]
+    fn the_desktop_shim_is_used_before_a_global_package() {
+        // DeepSeek Harness Desktop ships its own runtime; a global npm copy is a second, separately
+        // versioned one that can be broken while the desktop still works.
+        let root = tempfile::tempdir().expect("temp");
+        let global = root.path().join("npm-global");
+        let entry = global.join("node_modules/@deepseek-ai/dsh/lib/bin.js");
+        std::fs::create_dir_all(entry.parent().expect("dir")).expect("dirs");
+        std::fs::write(&entry, b"// entry").expect("entry");
+        let node = root.path().join("node.exe");
+        let shim = Path::new("C:\\Programs\\DeepSeek Harness\\resources\\runtime\\cli\\bin\\dsh.cmd");
+        let plan = launch_plan_with(None, Some(shim), Some(&node), &[global]).expect("plan");
+        assert_eq!(plan.kind, LaunchKind::Shim);
+        assert!(plan.command_line.contains("DeepSeek Harness"), "{}", plan.command_line);
+        assert!(!plan.command_line.contains("bin.js"), "{}", plan.command_line);
+        // The PATH launcher still wins over the desktop's copy.
+        let plan = launch_plan_with(Some(Path::new("C:\\tools\\dsh.cmd")), Some(shim), None, &[])
+            .expect("plan");
+        assert!(plan.command_line.contains("C:\\tools\\dsh.cmd"), "{}", plan.command_line);
     }
 
     #[test]
@@ -2270,7 +2398,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(entry.parent().expect("dir")).expect("dirs");
         std::fs::write(&entry, b"// entry").expect("entry");
         let node = root.path().join("node.exe");
-        let plan = launch_plan_in(None, Some(&node), &[global]).expect("plan");
+        let plan = launch_plan_with(None, None, Some(&node), &[global]).expect("plan");
         assert_eq!(plan.kind, LaunchKind::Node);
         assert!(plan.command_line.contains("bin.js"), "{}", plan.command_line);
         assert!(plan.command_line.contains("--profile sdk"), "{}", plan.command_line);
@@ -2278,7 +2406,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_missing_runtime_is_an_error_not_a_terminal() {
-        let error = launch_plan_in(None, None, &[]).expect_err("no runtime");
+        let error = launch_plan_with(None, None, None, &[]).expect_err("no runtime");
         assert!(error.contains("dsh"), "{error}");
     }
 
@@ -2766,10 +2894,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_profile_with_models_and_no_default_starts_on_its_first_model() {
+        // The built-in account route needs a DeepSeek sign-in the SDK profile does not carry, so a
+        // profile that names models but no `agent-default-model` starts on its first model.
+        let home = tempfile::tempdir().expect("temp");
+        let profile = home.path().join("profiles/desktop/cordis.patch.yml");
+        std::fs::create_dir_all(profile.parent().expect("dir")).expect("dirs");
+        std::fs::write(
+            &profile,
+            "- id: \"llm-pi-ai\"\n  config:\n    providers:\n      relay:\n        apiKeyEnv: \"RELAY_KEY\"\n        models:\n          - id: \"auto\"\n            name: \"Relay Auto\"\n          - id: \"big\"\n            name: \"Relay Big\"\n",
+        )
+        .expect("profile");
+        let overlay = home.path().join("cache/desktop-routes.patch.yml");
+        let routes = desktop_routes(home.path(), &overlay);
+        assert_eq!(routes.default, Some(("relay".to_string(), "auto".to_string())));
+        let route = default_route(&routes);
+        assert_eq!(route.provider, "relay");
+        assert_eq!(route.model, "auto");
+        assert_eq!(route.effort, None);
+    }
+
+    #[test]
     fn the_launch_adds_the_overlay_after_the_profile_flag() {
         // Both kinds of launch must carry the overlay: the PATH shim's command line is one quoted
         // `cmd.exe /C "..."`, the node entry's is a plain argument list.
-        let shim = launch_plan_in(Some(Path::new("C:\\tools\\dsh.cmd")), None, &[]).expect("plan");
+        let shim = launch_plan_with(Some(Path::new("C:\\tools\\dsh.cmd")), None, None, &[])
+            .expect("plan");
         let quoted = with_patches(&shim, &[Path::new("C:\\cache\\verta\\dsh\\desktop-routes.patch.yml")])
             .expect("patched");
         assert!(
@@ -2785,7 +2935,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(entry.parent().expect("dir")).expect("dirs");
         std::fs::write(&entry, b"// entry").expect("entry");
         let node = root.path().join("node.exe");
-        let node_plan = launch_plan_in(None, Some(&node), &[global]).expect("plan");
+        let node_plan = launch_plan_with(None, None, Some(&node), &[global]).expect("plan");
         let quoted = with_patches(&node_plan, &[Path::new("C:\\cache\\desktop-routes.patch.yml")])
             .expect("patched");
         assert!(

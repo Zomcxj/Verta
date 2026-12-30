@@ -115,7 +115,15 @@ the tree); there is no cancel RPC. Approvals and questions are answered for this
 only. The SDK profile has no providers of its own, so Verta copies the model rows
 (`agent-default-model`, `llm-*`) from the user's Desktop profile into a Verta-owned overlay patch
 and passes it as `--patch`; the rest of the profile is never read, no dsh file is written, and
-key material is never touched (a provider's `apiKeyEnv` is resolved by the child).
+key material is never touched (a provider's `apiKeyEnv` is resolved by the child). The child is
+looked up in three places: `dsh` on PATH, then the runtime bundled with DeepSeek Harness Desktop
+(`resources/runtime/cli/bin/dsh.cmd`, found through the uninstall key's `InstallLocation` or the
+default install folders), then the package entry under a global `node_modules` - the desktop copy
+is preferred over a global npm install because it is the one DeepSeek Harness keeps current for
+its own app. A new session starts on the profile's `agent-default-model`, else the first model
+the profile declares, else the built-in `deepseek-account` route: the account route needs a
+DeepSeek sign-in the SDK profile does not carry, so a configured profile route is the better
+default when the user has one.
 
 zcode has no terminal either. Its histories are cold-read from `~/.zcode/cli/db/db.sqlite`
 through `zcode_history.rs`: zcode is an opencode fork and keeps opencode's `message`/`part`
