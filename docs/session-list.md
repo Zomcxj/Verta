@@ -45,11 +45,12 @@ own leaf, tool and token; the layer is drawn for whichever one belongs to the ta
 (`coveredLeaves`), which is what keeps them hidden while the reader is away.
 
 A dsh or zcode row opens the chat panel, not a terminal. dsh and zcode are panel-only, so there is no
-resume command for them, no CLI action and no "open with" entry in their menus, and the tab's
-terminal switch is hidden. The panel reads the transcript from the store; the first send attaches a
-runtime for each (dsh starts one `--profile sdk` child, zcode a `zcode.cjs app-server --stdio`
-child). A session another process holds is refused before a child starts, and its transcript stays
-readable.
+resume command for them and no CLI action, and the tab's terminal switch is hidden. Either can start
+a new session in a folder from the folder's "open with" menu: zcode asks its app-server to create
+one, dsh gets a `session-<uuid>` id from `dsh_new` and creates its agent on the first prompt. The
+panel reads the transcript from the store; the first send attaches a runtime for each (dsh starts
+one `--profile sdk` child, zcode a `zcode.cjs app-server --stdio` child). A session another process
+holds is refused before a child starts, and its transcript stays readable.
 
 ## Subagents
 

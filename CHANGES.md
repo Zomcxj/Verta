@@ -10,6 +10,19 @@ file upstream already had** must name that file (which file, what changed). No l
 Details are collapsed by date: the date itself is the summary of the collapsed block (`
 
 <details open>
+<summary><strong>2026-12-30</strong></summary>
+
+**dsh can start new sessions and switch models; zcode can start new sessions too**
+
+- `src-tauri/src/modules/agent_sessions/dsh_chat.rs`, `src-tauri/src/lib.rs`: dsh gets a model catalogue and a route switch. The SDK profile has no providers of its own, so Verta reads the user's Desktop profile (`~/.dsh/profiles/desktop/cordis.patch.yml`) and copies only its model rows (`agent-default-model` and any `llm-*` row) into a Verta-owned overlay patch under the cache directory, passed to the child as `--patch`; the rest of the profile is never read and no dsh file is written, and a provider's key stays an `apiKeyEnv` reference the child resolves. The catalogue is the four built-in DeepSeek routes (`deepseek-account`/`deepseek-official` x `deepseek-flash`/`deepseek-v4-pro`) plus the profile's models with their `reasoningEfforts`. dsh's wire has no model setter, so `dsh_set_route` restarts the runtime on the same session id and resumes the log when there is one; `dsh_new` makes a `session-<uuid>` id and initializes without a resume (the first prompt creates the agent); `dsh_models` returns the catalogue; `dsh_open` carries the overlay too. The default route is the profile's `agent-default-model`, else `deepseek-account/deepseek-flash`. The three new commands are registered.
+- `src-tauri/src/modules/agent_sessions/zcode_chat.rs`, `src-tauri/src/lib.rs`: zcode gets a new session. `zcode_new` reads the provider zcode's own configuration picks first (`providerOrder`, then the first enabled model in that provider's rule) - ids only, never a key - and asks the app-server for a `createSession` carrying the folder as its workspace and that model selection; the session then attaches like an opened one. `provider_config.json` is read for ids and nothing else is kept.
+- `src/modules/launcher/lib/tools.ts`, `src/modules/explorer/lib/agentActions.ts` (+ test), `src/app/App.tsx`: a folder's "open with" menu now offers zcode and dsh through the new panel-owned new-session path (`PANEL_SESSION_TOOLS`, `canStartPanelSession`); the handler creates the session through the tool's own runtime and opens the chat tab on it. Both remain panel-only: no CLI, no terminal, no PTY.
+- `src/modules/chat/SessionSettings.tsx`, `src/modules/chat/dshLive.wiring.test.ts`, `src/lib/native.ts`, `src/modules/i18n/messages.ts`: dsh's settings strip gets a model picker (built-in plus Desktop routes) and an effort bar, both through `dsh_set_route` (a restart), replacing the read-only route text; the native wrappers and types for the three commands are added.
+- `SECURITY.md`, `docs/architecture.md`, `docs/session-list.md`, `CHANGES.md`: the dsh profile statement is updated - the Desktop profile's model rows are read and copied into Verta's own overlay, no dsh file is written and no key material is read - and the panel-only paragraph notes that both tools can now start a new session from the folder menu.
+
+</details>
+
+<details open>
 <summary><strong>2026-12-29</strong></summary>
 
 **zcode gets a live runtime in the chat panel, on the V4 conversation protocol**

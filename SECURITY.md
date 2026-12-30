@@ -50,12 +50,16 @@ Worth knowing before you report, because the boundary is deliberate:
 - **The opencode service credential** (`service.json`) only ever reaches a validated loopback address
   and its one endpoint: the host comes from the parsed URL, `localhost` is normalized, and embedded
   credentials, other paths, proxies and redirects are refused.
-- **dsh's credentials and profile are the child's, not this app's.** Verta never reads, writes or
-  logs dsh's profile, credentials or settings; the `dsh --profile sdk` child it spawns
-  authenticates itself and Verta adds only `DSH_HOME` (the child's environment is otherwise this
-  process's own). Approvals and questions are answered only for the tab's own session, and a
-  question answer is validated (each question id once, offered labels only, custom text only
-  where the card allows it) before it is written.
+- **dsh's credentials and profile are the child's, not this app's.** Verta never writes or logs dsh's
+  profile, credentials or settings, and never reads key material: a provider names its key by
+  `apiKeyEnv`, and the child resolves that reference itself. To let a session start on one of the
+  user's model routes, Verta reads the Desktop profile's `cordis.patch.yml` and copies only its
+  model rows (`agent-default-model` and `llm-*`) into a Verta-owned overlay patch, passed to the
+  child as `--patch`; the rest of the profile stays private to dsh, and the overlay is a cache
+  rebuilt on every read. The `dsh --profile sdk` child authenticates itself and Verta adds only
+  `DSH_HOME` and (when there is an overlay) the `--patch` argument. Approvals and questions are
+  answered only for the tab's own session, and a question answer is validated (each question id
+  once, offered labels only, custom text only where the card allows it) before it is written.
 - **zcode's credentials and provider configuration are the child's, not this app's.** Verta never
   reads, writes or logs `~/.zcode`'s provider configuration or credentials; the `zcode.cjs
   app-server --stdio` child reads its own store, and Verta only points it at the install's bundled

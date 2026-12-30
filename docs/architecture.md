@@ -104,12 +104,18 @@ dsh has no terminal in this app: its transcript is read from its own log under t
 (`~/.dsh/sessions/<project>/<session>/session*.jsonl[.zstd]`, one streaming zstd decoder),
 and its live path is one `dsh --profile sdk` child per attached tab, spawned on the first
 interactive action and never on opening a transcript. The child speaks newline-delimited
-JSON-RPC on stdio; `initialize` carries the route the log recorded (no catalogue exists, so model
-and effort are read-only), `session/resume` takes only the session id, and a prompt is a durable
-enqueue receipt rather than completion - blocks appear when the runtime commits them, never as
-deltas. Stop closes the process (`shutdown`, stdin close, wait, terminate the tree); there is no
-cancel RPC. Approvals and questions are answered for this tab's session only. Verta never reads
-dsh's profile, credentials or settings: the child authenticates itself and only `DSH_HOME` is set.
+JSON-RPC on stdio; `initialize` carries the route the session runs on (read from the log for an
+existing session, chosen from the model list for a new one), `session/resume` takes only the
+session id, and a prompt is a durable enqueue receipt rather than completion - blocks appear when
+the runtime commits them, never as deltas. dsh's wire has no model setter: switching model or
+effort restarts the runtime on the same session id (`dsh_set_route`), the way the Desktop app
+does. A new session (`dsh_new`) gets a Verta-made `session-<uuid>` id and no resume: dsh creates
+the agent on the first prompt. Stop closes the process (`shutdown`, stdin close, wait, terminate
+the tree); there is no cancel RPC. Approvals and questions are answered for this tab's session
+only. The SDK profile has no providers of its own, so Verta copies the model rows
+(`agent-default-model`, `llm-*`) from the user's Desktop profile into a Verta-owned overlay patch
+and passes it as `--patch`; the rest of the profile is never read, no dsh file is written, and
+key material is never touched (a provider's `apiKeyEnv` is resolved by the child).
 
 zcode has no terminal either. Its histories are cold-read from `~/.zcode/cli/db/db.sqlite`
 through `zcode_history.rs`: zcode is an opencode fork and keeps opencode's `message`/`part`
