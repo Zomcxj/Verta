@@ -62,9 +62,12 @@ describe("panel-only tools never reach a terminal", () => {
     expect(settings).toContain(') : tool === "opencode" ? (');
   });
 
-  it("offers no new session for a panel-only tool", () => {
-    // Both menus are built from AGENT_TOOLS; the predicate is what keeps dsh and zcode out of them.
-    expect(read("../explorer/lib/agentActions.ts")).toContain("AGENT_TOOLS.filter(canUseTerminal)");
+    it("offers every tool with a way to start a session, and no other", () => {
+    // Both menus are built from AGENT_TOOLS; the two predicates are the two ways a tool starts.
+    // A panel-only tool has no terminal, so its entry comes from `canStartPanelSession` alone.
+    expect(read("../explorer/lib/agentActions.ts")).toContain(
+      "canUseTerminal(tool) || canStartPanelSession(tool)",
+    );
     expect(read("../projects/ProjectsView.tsx")).toContain("...AGENT_TOOLS.filter(canUseTerminal)");
   });
 });

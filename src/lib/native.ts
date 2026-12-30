@@ -1079,6 +1079,14 @@ export type CodexState = {
   catalogueError: string | null;
 };
 
+/** One route a dsh session can run on: the provider route, model id, display name and efforts. */
+export type DshModel = {
+  provider: string;
+  model: string;
+  name: string;
+  efforts: string[];
+};
+
 /** What one dsh tab's runtime is doing, or what its log recorded when nothing is attached. */
 export type DshState = {
   installed: boolean;
@@ -1106,6 +1114,12 @@ export type DshExit = {
   sessionId: string;
   stderrTail: string[];
   expected: boolean;
+};
+
+/** A freshly created dsh session: the id its runtime will create the agent under, and the state. */
+export type DshNew = {
+  sessionId: string;
+  state: DshState;
 };
 
 /** What one zcode tab's runtime is doing, or what the store says when nothing is attached. */
@@ -1709,6 +1723,30 @@ export const native = {
    * A refusal (subagent, no recorded route, an unknown preset) is the tool's own sentence.
    */
   dshOpen: (sessionId: string) => invoke<DshState>("dsh_open", { sessionId }),
+  /**
+   * Start a new dsh session in `workspace` on a route (the Desktop profile's default when none is
+   * given). The agent itself is created by the first prompt.
+   */
+  dshNew: (workspace: string, provider?: string, model?: string, effort?: string) =>
+    invoke<DshNew>("dsh_new", {
+      workspace,
+      provider: provider ?? null,
+      model: model ?? null,
+      effort: effort ?? null,
+    }),
+  /** Every model route a dsh session can be started on: built-in routes plus the Desktop ones. */
+  dshModels: () => invoke<DshModel[]>("dsh_models"),
+  /**
+   * Switch this session's model. dsh has no model setter: the runtime restarts on the new route
+   * and resumes the session's log.
+   */
+  dshSetRoute: (sessionId: string, provider: string, model: string, effort?: string) =>
+    invoke<DshState>("dsh_set_route", {
+      sessionId,
+      provider,
+      model,
+      effort: effort ?? null,
+    }),
   dshSend: (sessionId: string, text: string, attachments: Attachment[]) =>
     invoke<void>("dsh_send", { sessionId, text, attachments }),
   /** Stop this tab's runtime. dsh has no cancel: the turn ends when the process does. */

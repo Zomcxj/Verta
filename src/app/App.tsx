@@ -1736,9 +1736,10 @@ export default function App() {
         // workspace and creates the session, and the tab opens straight on the transcript.
         void (async () => {
           try {
-            const { sessionId } = await native.zcodeNew(path);
+            const { sessionId } =
+              tool === "dsh" ? await native.dshNew(path) : await native.zcodeNew(path);
             const { title } = folderSessionTarget(path, workspaceEnv);
-            openChatTab("zcode", sessionId, title, path);
+            openChatTab(tool, sessionId, title, path);
           } catch (failure) {
             toast.error(String(failure));
           }

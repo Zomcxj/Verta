@@ -9,6 +9,7 @@ import {
   type OpencodeSessionModel,
   type PiState,
   type CodexState,
+  type DshModel,
   type DshState,
   type ZcodeState,
   native,
@@ -510,16 +511,19 @@ function PiSettings({ sessionId, cwd, saved, visible, refreshVersion, t }: { ses
 type Labels = ReturnType<typeof useT>;
 
 /**
- * dsh's settings, as the log and the runtime report them.
+ * dsh's settings.
  *
- * dsh has no model catalogue and no setter: the route a session runs on is the one its log records,
- * and changing it means restarting the runtime with another route, which rewrites the session's
- * stored selection. So the route is shown read-only, the permission preset is shown as the runtime
- * last reported it, and the context ring is the route-matched figure the reader produced.
+ * dsh has no model setter on its wire: the route is fixed for the lifetime of one runtime, and
+ * changing it means restarting the runtime on the same session id (`dsh_set_route`), which is what
+ * the Desktop app does too. The picker offers the built-in DeepSeek routes plus whatever the
+ * user's Desktop profile declares; the effort bar follows the levels the chosen model declares,
+ * and the permission preset is shown as the runtime last reported it.
  */
 function DshSettings({ sessionId, visible, running, t }: { sessionId: string; visible: boolean; running: boolean; t: Labels }) {
   const [state, setState] = useState<DshState | null>(null);
+  const [models, setModels] = useState<DshModel[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   // biome-ignore lint/correctness/useExhaustiveDependencies: A turn starting or ending moves what the runtime reports, so the read follows it.
   useEffect(() => {
     if (!visible) return;
@@ -538,20 +542,73 @@ function DshSettings({ sessionId, visible, running, t }: { sessionId: string; vi
       cancelled = true;
     };
   }, [sessionId, visible, running]);
+  // The catalogue is the same for every tab, so it is read once when the strip first shows.
+  useEffect(() => {
+    if (!visible || models.length > 0) return;
+    let cancelled = false;
+    void native
+      .dshModels()
+      .then((next) => {
+        if (!cancelled) setModels(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, models.length]);
+
+  const provider = state?.provider ?? "";
+  const model = state?.model ?? "";
+  const picked = models.find((entry) => entry.provider === provider && entry.model === model);
+  const efforts = picked?.efforts ?? [];
+  const pickerModels = models.map((entry) => ({ providerID: entry.provider, id: entry.model }));
+  if (model && !pickerModels.some((entry) => entry.providerID === provider && entry.id === model)) {
+    pickerModels.unshift({ providerID: provider || "dsh", id: model });
+  }
+
+  const setRoute = async (nextProvider: string, nextModel: string, nextEffort: string | null) => {
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      setState(await native.dshSetRoute(sessionId, nextProvider, nextModel, nextEffort ?? undefined));
+    } catch (failure) {
+      setError(String(failure));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const usage = state?.contextUsage ?? null;
-  const percent = usage === null ? null : contextPercent(usage);
   return (
-    <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
-      <span className="truncate" title={state?.provider ?? undefined}>
-        {state?.model ?? t("chat.dshModelUnknown")}
-      </span>
-      {state?.effort ? <span className="shrink-0">{state.effort}</span> : null}
-      {state?.permission ? <span className="shrink-0">{state.permission}</span> : null}
-      {usage !== null && percent !== null ? (
-        <span className="shrink-0">{contextLabel(usage)}</span>
-      ) : null}
+    <>
+      <ModelPicker
+        model={model}
+        provider={provider}
+        models={pickerModels}
+        disabled={saving || pickerModels.length === 0}
+        label={t("chat.model")}
+        onPick={(nextProvider, nextModel) => {
+          // The effort carries over only when the new model declares it: a level another model
+          // offers is not a level this one has.
+          const next = models.find((entry) => entry.provider === nextProvider && entry.model === nextModel);
+          const effort = state?.effort && next?.efforts.includes(state.effort) ? state.effort : null;
+          void setRoute(nextProvider, nextModel, effort);
+        }}
+      />
+      <EffortPicker
+        value={state?.effort ?? ""}
+        levels={efforts}
+        disabled={saving}
+        hint={t("chat.effort")}
+        onPick={(effort) => {
+          if (provider !== "" && model !== "") void setRoute(provider, model, effort);
+        }}
+      />
+      {state?.permission ? <span className="shrink-0 text-[11px] text-muted-foreground">{state.permission}</span> : null}
+      {usage !== null ? <ContextUsageLabel usage={usage} /> : null}
       {error === null ? null : <span role="alert" className="max-w-full break-words text-destructive">{error}</span>}
-    </div>
+    </>
   );
 }
 

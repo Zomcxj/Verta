@@ -50,11 +50,12 @@ export function canUseTerminal(tool: string): boolean {
  * Whether this tool can start a new session through its own runtime rather than a terminal.
  *
  * zcode's app-server takes a `createSession` command carrying the folder as its workspace and a
- * provider/model from zcode's own provider configuration, so the pane can open a fresh session
- * with no terminal involved. dsh has no equivalent: its SDK `initialize` needs a provider/model
- * the client would have to read out of dsh's own profile, so it stays out of the menus.
+ * provider/model from zcode's own provider configuration. dsh's SDK runtime starts with
+ * `initialize`, whose route comes from the models the Desktop profile declares (read-only, copied
+ * into a Verta-owned patch overlay) plus the built-in DeepSeek routes; `dsh_new` makes the id and
+ * the first prompt creates the agent.
  */
-export const PANEL_SESSION_TOOLS: readonly AgentTool[] = ["zcode"];
+export const PANEL_SESSION_TOOLS: readonly AgentTool[] = ["zcode", "dsh"];
 
 export function canStartPanelSession(tool: string): boolean {
   return (PANEL_SESSION_TOOLS as readonly string[]).includes(tool);

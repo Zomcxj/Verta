@@ -73,6 +73,37 @@ fn launch_plan() -> Result<Launch, String> {
     launch_plan_in(launcher.as_deref(), node.as_deref(), &path)
 }
 
+/// The plan with the `--patch` overlays added after `--profile sdk`. Each overlay is quoted the way
+/// the launcher's own command line is quoted: an argument is one double-quoted token.
+fn launch_with_patches(patches: &[&Path]) -> Result<Launch, String> {
+    let launch = launch_plan()?;
+    with_patches(&launch, patches)
+}
+
+/// The same plan with `--patch` overlays appended. Each overlay is one quoted argument; the PATH
+/// shim's whole command line sits inside one `cmd.exe /C "..."`, so the flag joins the inner text
+/// and the closing quote stays where it was.
+fn with_patches(launch: &Launch, patches: &[&Path]) -> Result<Launch, String> {
+    let mut launch = launch.clone();
+    for patch in patches {
+        // A quote inside a path would end the argument; none appears on a real drive path here.
+        let quoted = patch.display().to_string().replace('"', "");
+        let flag = format!(" --patch \"{quoted}\"");
+        if launch.kind == LaunchKind::Shim {
+            // `cmd.exe /D /S /C ""<launcher>" --profile sdk"`: the overlay goes just before the
+            // outer closing quote, not after it.
+            if let Some(inner) = launch.command_line.strip_suffix('"') {
+                launch.command_line = format!("{inner}{flag}\"");
+            } else {
+                launch.command_line.push_str(&flag);
+            }
+        } else {
+            launch.command_line.push_str(&flag);
+        }
+    }
+    Ok(launch)
+}
+
 fn launch_plan_in(
     launcher: Option<&Path>,
     node: Option<&Path>,
@@ -112,6 +143,357 @@ fn launch_plan_in(
             entry.display()
         ),
     })
+}
+
+/// A model a dsh session can be started on: the provider route, the model id, its display name and
+/// the reasoning efforts the model declares.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DshModel {
+    pub provider: String,
+    pub model: String,
+    pub name: String,
+    pub efforts: Vec<String>,
+}
+
+/// What the user's DeepSeek Harness Desktop profile says about model routes.
+pub(crate) struct DesktopRoutes {
+    /// A Verta-owned patch overlay carrying only the profile's model rows, when there are any.
+    /// The SDK profile does not read the Desktop profile; a `--patch` overlay is how the SDK
+    /// runtime is given the same providers without touching any dsh file.
+    pub patch: Option<PathBuf>,
+    /// The profile's `agent-default-model` (provider, model), when it names one.
+    pub default: Option<(String, String)>,
+    /// Every route the user can pick: the built-in DeepSeek routes, then the profile's.
+    pub models: Vec<DshModel>,
+}
+
+/// The DeepSeek routes dsh ships with, shown alongside the user's own: `deepseek-account` uses the
+/// account signed in through DeepSeek Harness, `deepseek-official` an API key.
+fn builtin_models() -> Vec<DshModel> {
+    let efforts = ["off", "low", "high", "max"]
+        .iter()
+        .map(|effort| effort.to_string())
+        .collect::<Vec<_>>();
+    let mut models = Vec::new();
+    for provider in ["deepseek-account", "deepseek-official"] {
+        for (model, name) in [
+            ("deepseek-flash", "DeepSeek-V4.1-Flash"),
+            ("deepseek-v4-pro", "DeepSeek-V4-Pro"),
+        ] {
+            models.push(DshModel {
+                provider: provider.to_string(),
+                model: model.to_string(),
+                name: name.to_string(),
+                efforts: efforts.clone(),
+            });
+        }
+    }
+    models
+}
+
+/// The model routes the user's DeepSeek Harness Desktop profile names, copied into a
+/// Verta-owned patch so the SDK runtime can use the same providers and stored credentials
+/// without any dsh file being touched.
+///
+/// Only the profile rows that configure model routes (`agent-default-model` and any `llm-*` row)
+/// are kept; everything else in the profile stays private to dsh. Key material is never read: a
+/// provider names its key by `apiKeyEnv`, and the child resolves that reference itself.
+fn desktop_routes(home: &Path, overlay: &Path) -> DesktopRoutes {
+    let mut routes = DesktopRoutes {
+        patch: None,
+        default: None,
+        models: builtin_models(),
+    };
+    let Ok(text) = std::fs::read_to_string(home.join("profiles/desktop/cordis.patch.yml")) else {
+        return routes;
+    };
+    let rows = model_rows(&text);
+    if rows.is_empty() {
+        return routes;
+    }
+    if std::fs::create_dir_all(overlay.parent().unwrap_or(overlay)).is_err() {
+        return routes;
+    }
+    for row in &rows {
+        if row.id == "agent-default-model" {
+            let provider = value_of(row, "provider");
+            let model = value_of(row, "model");
+            if let (Some(provider), Some(model)) = (provider, model) {
+                routes.default = Some((provider, model));
+            }
+        }
+        for (provider, models) in providers_of(row) {
+            for (model, name, efforts) in models {
+                routes.models.push(DshModel {
+                    provider: provider.clone(),
+                    model,
+                    name,
+                    efforts,
+                });
+            }
+        }
+    }
+    let rows = resolved_rows(&rows);
+    let text = format!(
+        "# Generated by Verta from the DeepSeek Harness Desktop profile; model rows only.\n{rows}"
+    );
+    if std::fs::write(overlay, text).is_ok() {
+        routes.patch = Some(overlay.to_path_buf());
+    }
+    routes
+}
+
+/// One top-level patch row that configures a model route, kept as its original text: the rows are
+/// written to the overlay verbatim, so comments and `!!js` expressions stay intact.
+struct ModelRow {
+    id: String,
+    text: String,
+}
+
+/// The top-level rows whose `id` is `agent-default-model` or starts with `llm-`.
+fn model_rows(text: &str) -> Vec<ModelRow> {
+    let mut rows = Vec::new();
+    let mut current: Option<Vec<&str>> = None;
+    for line in text.lines() {
+        let is_top = !line.starts_with(' ') && !line.starts_with('\t');
+        if line.starts_with("- ") {
+            if let Some(done) = current.take() {
+                push_row(&mut rows, &done);
+            }
+            current = Some(vec![line]);
+        } else if is_top {
+            // A comment or a blank line outside any row, or a new top-level document key.
+            if let Some(done) = current.take() {
+                push_row(&mut rows, &done);
+            }
+        } else if let Some(ref mut body) = current {
+            body.push(line);
+        }
+    }
+    if let Some(done) = current {
+        push_row(&mut rows, &done);
+    }
+    rows
+}
+
+fn push_row(rows: &mut Vec<ModelRow>, lines: &[&str]) {
+    let text = lines.join("\n");
+    // A row's own `id` is on its first line, `- id: ...`; a nested item's `id` is indented under
+    // `models:`, so only the row's first line is read for the id.
+    let first = lines.first().unwrap_or(&"");
+    let Some(id) = first.trim_start().strip_prefix("- ").and_then(|rest| rest.strip_prefix("id:")) else {
+        return;
+    };
+    let Some(id) = unquote(id) else {
+        return;
+    };
+    if id == "agent-default-model" || id.starts_with("llm-") {
+        rows.push(ModelRow { id, text });
+    }
+}
+
+/// The kept rows' original text, one per top-level entry, joined for the overlay file.
+fn resolved_rows(rows: &[ModelRow]) -> String {
+    rows.iter()
+        .map(|row| row.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The value of a top-level `key: value` line in one row text.
+fn value_of(row: &ModelRow, key: &str) -> Option<String> {
+    value_of_text(&row.text, key)
+}
+
+fn value_of_text(text: &str, key: &str) -> Option<String> {
+    // A row's `provider`/`model` sit under `config:` (indented), so every line is searched. The
+    // plural keys (`providers:`, `models:`) do not match a singular prefix, and a nested field is
+    // only ever found in a row whose id is `agent-default-model`, which has no nested providers.
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix(&format!("{key}:")) {
+            return unquote(rest.trim());
+        }
+    }
+    None
+}
+
+/// Strip the YAML quoting a scalar may carry.
+fn unquote(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value == "[]" || value == "{}" {
+        return None;
+    }
+    let value = value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| {
+            value
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+        })
+        .unwrap_or(value);
+    Some(value.to_string())
+}
+
+/// One model inside a provider: (model id, display name, the reasoning efforts it declares).
+type ModelEntry = (String, String, Vec<String>);
+
+/// The provider blocks one `llm-*` row names: provider -> its models.
+fn providers_of(row: &ModelRow) -> Vec<(String, Vec<ModelEntry>)> {
+    let mut providers = Vec::new();
+    let lines: Vec<&str> = row.text.lines().collect();
+    let mut index = 0;
+    while index < lines.len() {
+        let trimmed = lines[index].trim_start();
+        if trimmed == "providers:" {
+            let base_indent = lines[index].len() - trimmed.len();
+            index += 1;
+            while index < lines.len() {
+                let line = lines[index];
+                let indent = line.len() - line.trim_start().len();
+                if !line.trim().is_empty() && indent <= base_indent {
+                    break;
+                }
+                if let Some(name) = line
+                    .trim_start()
+                    .strip_suffix(':')
+                    .filter(|name| !name.is_empty())
+                {
+                    let provider_indent = indent;
+                    let mut models = Vec::new();
+                    index += 1;
+                    while index < lines.len() {
+                        let inner = lines[index];
+                        let inner_indent = inner.len() - inner.trim_start().len();
+                        if !inner.trim().is_empty() && inner_indent <= provider_indent {
+                            break;
+                        }
+                        if inner.trim_start() == "models:" {
+                            let models_indent = inner_indent;
+                            index += 1;
+                            while index < lines.len() {
+                                let item = lines[index];
+                                let item_indent = item.len() - item.trim_start().len();
+                                if !item.trim().is_empty() && item_indent <= models_indent {
+                                    break;
+                                }
+                                if item.trim_start().starts_with("- ") {
+                                    let mut block = Vec::new();
+                                    block.push(item.to_string());
+                                    index += 1;
+                                    while index < lines.len() {
+                                        let field = lines[index];
+                                        let field_indent =
+                                            field.len() - field.trim_start().len();
+                                        if field.trim().is_empty() {
+                                            index += 1;
+                                            continue;
+                                        }
+                                        if field_indent <= item_indent {
+                                            break;
+                                        }
+                                        block.push(field.to_string());
+                                        index += 1;
+                                    }
+                                    if let Some(entry) = model_block(&block) {
+                                        models.push(entry);
+                                    }
+                                    continue;
+                                }
+                                index += 1;
+                            }
+                        } else {
+                            index += 1;
+                        }
+                    }
+                    providers.push((name.to_string(), models));
+                    continue;
+                }
+                index += 1;
+            }
+            break;
+        }
+        index += 1;
+    }
+    providers
+}
+
+/// One model block from a `- id: ...` list item: (id, name, reasoning effort names).
+///
+/// The block's lines keep their original indentation, because `reasoningEfforts` comes in two
+/// shapes: an inline map (`{ "high": "high", ... }`) and a nested block (`high: high` on the next
+/// lines). The nested form ends where the indentation returns to the key's own level.
+fn model_block(block: &[String]) -> Option<ModelEntry> {
+    let mut id = None;
+    let mut name = None;
+    let mut efforts = Vec::new();
+    let mut index = 0;
+    while index < block.len() {
+        let raw = &block[index];
+        let trimmed = raw.trim_start();
+        let indent = raw.len() - trimmed.len();
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            if let Some(value) = rest.strip_prefix("id:") {
+                id = unquote(value);
+            }
+        } else if let Some(value) = trimmed.strip_prefix("name:") {
+            name = unquote(value);
+        } else if let Some(value) = trimmed.strip_prefix("reasoningEfforts:") {
+            let inline = effort_names(value);
+            if !inline.is_empty() {
+                efforts = inline;
+            } else {
+                index += 1;
+                while index < block.len() {
+                    let field = &block[index];
+                    let field_trimmed = field.trim_start();
+                    let field_indent = field.len() - field_trimmed.len();
+                    if field_trimmed.is_empty() {
+                        index += 1;
+                        continue;
+                    }
+                    if field_indent <= indent {
+                        break;
+                    }
+                    if let Some(key) = field_trimmed.split(':').next().and_then(unquote) {
+                        efforts.push(key);
+                    }
+                    index += 1;
+                }
+                continue;
+            }
+        }
+        index += 1;
+    }
+    let id = id?;
+    let name = name.unwrap_or_else(|| id.clone());
+    Some((id, name, efforts))
+}
+
+/// The key names of an inline `{ "medium": "medium", ... }` effort map.
+fn effort_names(value: &str) -> Vec<String> {
+    let Some(inner) = value.trim().strip_prefix('{').and_then(|v| v.strip_suffix('}')) else {
+        return Vec::new();
+    };
+    inner
+        .split(',')
+        .filter_map(|pair| {
+            let key = pair.split(':').next()?.trim();
+            unquote(key)
+        })
+        .collect()
+}
+
+/// Where this app keeps its dsh overlay: a cache, rebuilt from the Desktop profile on every read.
+fn overlay_path() -> Option<PathBuf> {
+    Some(
+        dirs::cache_dir()?
+            .join("verta")
+            .join("dsh")
+            .join("desktop-routes.patch.yml"),
+    )
 }
 
 /// The `initialize` parameters. `approvalRequests` and `capabilities.userQuestions` are what make
@@ -493,6 +875,9 @@ struct Session {
     model: String,
     effort: Option<String>,
     permission: Option<String>,
+    /// The directory this tab's session runs in: `initialize.cwd` on every runtime start for it
+    /// (a route switch restarts the runtime on the same session).
+    cwd: String,
     ready: bool,
     running: bool,
     context: Option<ContextUsage>,
@@ -546,8 +931,10 @@ fn start_session(
     cwd: &str,
     route: &Route,
     home: &Path,
+    patch: Option<&Path>,
 ) -> Result<Shared, String> {
-    let launch = launch_plan()?;
+    let patches: Vec<&Path> = patch.into_iter().collect();
+    let launch = launch_with_patches(&patches)?;
     let directory = usable_cwd(cwd);
     // `spawn_owned_with` layers this over this process's own environment, but `vars_os` never
     // forwards the `=`-prefixed hidden names (`=C:` and the like): they are only cmd's drive
@@ -580,6 +967,7 @@ fn start_session(
         model: route.model.clone(),
         effort: route.effort.clone(),
         permission: None,
+        cwd: cwd.to_string(),
         ready: false,
         running: false,
         context: None,
@@ -1090,8 +1478,16 @@ fn request(session: &Shared, method: &str, params: Value, timeout: Duration) -> 
     }
 }
 
-/// The handshake and the resume, in that order, with the route the log recorded.
-fn open_over(session: &Shared, session_id: &str, cwd: &str, route: &Route) -> Result<bool, String> {
+/// The handshake, then the resume - when `resume` is set. A brand-new session has no log to
+/// restore: its agent is created lazily by the first prompt (`session/query`), so the resume would
+/// fail on an unknown id.
+fn open_over(
+    session: &Shared,
+    session_id: &str,
+    cwd: &str,
+    route: &Route,
+    resume: bool,
+) -> Result<bool, String> {
     let initialize = request(
         session,
         "initialize",
@@ -1101,7 +1497,9 @@ fn open_over(session: &Shared, session_id: &str, cwd: &str, route: &Route) -> Re
     if initialize.get("serverInfo").is_none() {
         return Err("dsh 的 initialize 回答里没有 serverInfo".into());
     }
-    request(session, "session/resume", resume_params(session_id), STARTUP_TIMEOUT)?;
+    if resume {
+        request(session, "session/resume", resume_params(session_id), STARTUP_TIMEOUT)?;
+    }
     let mut state = session.lock().expect("dsh session");
     // The route the handshake asked for is the route `dsh_state` reports until a `model/selection`
     // record of the resumed session replaces it (`blocks_of`).
@@ -1324,6 +1722,7 @@ fn spawn_peer_for_test(session_id: &str) -> Result<(Shared, mpsc::Receiver<DshEv
         model: String::new(),
         effort: None,
         permission: None,
+        cwd: String::new(),
         ready: false,
         running: false,
         context: None,
@@ -1425,12 +1824,264 @@ pub async fn dsh_open(app: AppHandle, session_id: String) -> Result<DshState, St
             .cwd
             .clone()
             .ok_or("这条 dsh 会话的记录里没有工作目录")?;
-        let session = start_session(Some(app), &session_id, &cwd, &route, &home)?;
-        if let Err(error) = open_over(&session, &session_id, &cwd, &route) {
+        let patch = routes().patch;
+        let session = start_session(
+            Some(app),
+            &session_id,
+            &cwd,
+            &route,
+            &home,
+            patch.as_deref(),
+        )?;
+        if let Err(error) = open_over(&session, &session_id, &cwd, &route, true) {
             let _ = stop_over(&session);
             return Err(error);
         }
         let state = snapshot(&session)?;
+        sessions()
+            .lock()
+            .expect("dsh sessions")
+            .insert(session_id, session);
+        Ok(state)
+    })
+    .await
+}
+
+/// The route overlay this app generates from the user's Desktop profile. Rebuilt on every read:
+/// the profile can change while the app runs, and the file is a cache, not a document.
+fn routes() -> DesktopRoutes {
+    let Some(home) = super::dsh::home_root() else {
+        return DesktopRoutes {
+            patch: None,
+            default: None,
+            models: builtin_models(),
+        };
+    };
+    let overlay = overlay_path().unwrap_or_else(|| {
+        std::env::temp_dir()
+            .join("verta-dsh")
+            .join("desktop-routes.patch.yml")
+    });
+    desktop_routes(&home, &overlay)
+}
+
+/// What a new dsh session came back as: the id the runtime will create its agent under, and the
+/// pane's state.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DshNew {
+    pub session_id: String,
+    pub state: DshState,
+}
+
+/// A random UUID v4, the shape dsh names its sessions with.
+fn new_session_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| format!("无法生成会话 id：{error}"))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    Ok(format!(
+        "session-{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+/// The route a new session starts on: the Desktop profile's `agent-default-model`, else the
+/// built-in account route.
+fn default_route(routes: &DesktopRoutes) -> Route {
+    let (provider, model) = routes
+        .default
+        .clone()
+        .unwrap_or_else(|| ("deepseek-account".to_string(), "deepseek-flash".to_string()));
+    Route {
+        provider,
+        model,
+        effort: None,
+    }
+}
+
+/// Start a new dsh session in `workspace` on `route` (the default route when none is given).
+///
+/// dsh creates the agent lazily on the first prompt for an unknown session id, so no resume is
+/// sent here. The runtime is attached and initialized; the pane's first send is the prompt that
+/// creates the session.
+#[tauri::command]
+pub async fn dsh_new(
+    app: AppHandle,
+    workspace: String,
+    provider: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<DshNew, String> {
+    crate::modules::fs::blocking(move || {
+        let _start = start_lock().lock().expect("dsh startup");
+        let directory = PathBuf::from(&workspace);
+        if !directory.is_dir() {
+            return Err(format!("不是文件夹：{workspace}"));
+        }
+        let home = super::dsh::home_root()
+            .ok_or("cannot locate the home directory, so the dsh store is unknown")?;
+        let routes = routes();
+        let route = match (provider, model) {
+            (Some(provider), Some(model)) => Route {
+                provider,
+                model,
+                effort: effort.filter(|value| !value.is_empty()),
+            },
+            _ => default_route(&routes),
+        };
+        let session_id = new_session_id()?;
+        let session = start_session(
+            Some(app),
+            &session_id,
+            &workspace,
+            &route,
+            &home,
+            routes.patch.as_deref(),
+        )?;
+        // `open_over` writes the route that actually took into the session, so only the refusal
+        // is worth keeping here: a fallback is reported as the route the session is on.
+        let (_, route_error) = match open_on_route(&session, &session_id, &workspace, &route, false) {
+            Ok(opened) => opened,
+            Err(error) => {
+                let _ = stop_over(&session);
+                return Err(error);
+            }
+        };
+        let mut state = snapshot(&session)?;
+        // The refusal is reported with the state, not as an error: the tab is usable on the
+        // fallback route, and refusing it would leave the user with no session at all.
+        state.error = route_error;
+        sessions()
+            .lock()
+            .expect("dsh sessions")
+            .insert(session_id.clone(), session);
+        Ok(DshNew { session_id, state })
+    })
+    .await
+}
+
+/// An `initialize` refusal that names the route rather than the runtime: the profile's provider
+/// has no adapter in the SDK profile, or the model is not configured under it.
+///
+/// dsh's Desktop app answers a bad route with the same sort of sentence. A new session falls back
+/// to the built-in account route in that case and reports the failure to the pane, rather than
+/// leaving an empty tab that cannot even be talked to.
+fn is_route_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("no adapter registered")
+        || lower.contains("has no configured model")
+        || lower.contains("unknown provider")
+}
+
+/// Initialize on `route`, falling back to the built-in account route when the route itself was
+/// what dsh refused. Returns the route actually in use and the refusal that caused the fallback.
+fn open_on_route(
+    session: &Shared,
+    session_id: &str,
+    cwd: &str,
+    route: &Route,
+    resume: bool,
+) -> Result<(Route, Option<String>), String> {
+    match open_over(session, session_id, cwd, route, resume) {
+        Ok(_) => Ok((route.clone(), None)),
+        Err(error) if is_route_error(&error) => {
+            let fallback = Route {
+                provider: "deepseek-account".to_string(),
+                model: "deepseek-flash".to_string(),
+                effort: None,
+            };
+            if fallback.provider == route.provider && fallback.model == route.model {
+                return Err(error);
+            }
+            open_over(session, session_id, cwd, &fallback, resume)?;
+            Ok((fallback, Some(error)))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The model routes a new session can be started on: the built-in DeepSeek routes and the ones
+/// the user's Desktop profile declares.
+#[tauri::command]
+pub async fn dsh_models() -> Result<Vec<DshModel>, String> {
+    crate::modules::fs::blocking(move || Ok(routes().models)).await
+}
+
+/// Switch this session's model: restart its runtime on the new route, then resume the log when
+/// there is one. dsh's wire has no model setter - `initialize` fixes the route for the whole
+/// process - so a switch is a fresh runtime on the same session id, the way the Desktop app's
+/// own model picker works.
+#[tauri::command]
+pub async fn dsh_set_route(
+    app: AppHandle,
+    session_id: String,
+    provider: String,
+    model: String,
+    effort: Option<String>,
+) -> Result<DshState, String> {
+    crate::modules::fs::blocking(move || {
+        let _start = start_lock().lock().expect("dsh startup");
+        let old = sessions()
+            .lock()
+            .expect("dsh sessions")
+            .remove(&session_id);
+        if let Some(old) = &old {
+            let _ = stop_over(old);
+        }
+        let home = super::dsh::home_root()
+            .ok_or("cannot locate the home directory, so the dsh store is unknown")?;
+        let route = Route {
+            provider,
+            model,
+            effort: effort.filter(|value| !value.is_empty()),
+        };
+        // A blank session has no log yet: its agent is created on the first prompt, under the new
+        // route, and it keeps the directory its runtime was started in. A session with a log
+        // resumes on the new route.
+        let logged = dsh_history::route(
+            &super::dsh::default_root()
+                .ok_or("cannot locate the home directory, so the dsh store is unknown")?,
+            &session_id,
+        )
+        .ok()
+        .and_then(|transcript| transcript.cwd.clone());
+        let running_cwd = old
+            .as_ref()
+            .map(|session| session.lock().expect("dsh session").cwd.clone())
+            .filter(|cwd| !cwd.is_empty());
+        let (cwd, resume) = match (logged, running_cwd) {
+            (Some(cwd), _) => (cwd, true),
+            (None, Some(cwd)) => (cwd, false),
+            (None, None) => {
+                return Err("不知道这条 dsh 会话在哪个目录里：请重新打开它再切模型".to_string());
+            }
+        };
+        let patch = routes().patch;
+        let session = start_session(
+            Some(app),
+            &session_id,
+            &cwd,
+            &route,
+            &home,
+            patch.as_deref(),
+        )?;
+        // The state carries the route that actually took: `open_over` writes it, so a fallback is
+        // reported as the route the session is on.
+        let (_, route_error) = match open_on_route(&session, &session_id, &cwd, &route, resume) {
+            Ok(opened) => opened,
+            Err(error) => {
+                let _ = stop_over(&session);
+                return Err(error);
+            }
+        };
+        let mut state = snapshot(&session)?;
+        state.error = route_error;
         sessions()
             .lock()
             .expect("dsh sessions")
@@ -1901,7 +2552,7 @@ pub(crate) mod tests {
     #[test]
     fn open_initializes_with_the_route_and_resumes_with_only_the_id() {
         let (session, _events) = peer();
-        assert!(open_over(&session, "session-1", "F:\\proj", &route()).expect("open"));
+        assert!(open_over(&session, "session-1", "F:\\proj", &route(), true).expect("open"));
         let state = snapshot(&session).expect("state");
         assert!(state.ready, "{state:?}");
         assert_eq!(state.model.as_deref(), Some("deepseek-flash"));
@@ -1911,7 +2562,7 @@ pub(crate) mod tests {
     #[test]
     fn a_committed_answer_and_a_tool_call_reach_the_pane_as_blocks() {
         let (session, events) = peer();
-        open_over(&session, "session-1", "F:\\proj", &route()).expect("open");
+        open_over(&session, "session-1", "F:\\proj", &route(), true).expect("open");
         let mut blocks: Vec<Block> = Vec::new();
         let mut running = None;
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1948,7 +2599,7 @@ pub(crate) mod tests {
     #[test]
     fn a_prompt_is_a_receipt_and_not_a_completed_turn() {
         let (session, _events) = peer();
-        open_over(&session, "session-1", "F:\\proj", &route()).expect("open");
+        open_over(&session, "session-1", "F:\\proj", &route(), true).expect("open");
         let receipt = query_over(&session, "hello", &[]).expect("receipt");
         assert_eq!(receipt["kind"], "prompt");
         assert_eq!(receipt["messageId"], "m-1");
@@ -1966,7 +2617,7 @@ pub(crate) mod tests {
     #[test]
     fn stop_closes_the_process_and_leaves_the_session_unattached() {
         let (session, _events) = peer();
-        open_over(&session, "session-1", "F:\\proj", &route()).expect("open");
+        open_over(&session, "session-1", "F:\\proj", &route(), true).expect("open");
         stop_over(&session).expect("stop");
         let state = snapshot(&session).expect("state");
         assert!(!state.running, "{state:?}");
@@ -1976,7 +2627,7 @@ pub(crate) mod tests {
     #[test]
     fn a_question_is_held_until_it_is_answered_and_a_second_answer_is_refused() {
         let (session, _events) = peer();
-        open_over(&session, "session-1", "F:\\proj", &route()).expect("open");
+        open_over(&session, "session-1", "F:\\proj", &route(), true).expect("open");
         hold_question(&session, &json!("server-2"), &json!({
             "requestId": "q-1", "sessionId": "session-1",
             "questions": [{ "id": "one", "question": "which?", "options": [{ "label": "A" }] }],
@@ -1991,7 +2642,7 @@ pub(crate) mod tests {
     #[test]
     fn a_cancelled_question_leaves_the_card_and_refuses_a_late_answer() {
         let (session, _events) = peer();
-        open_over(&session, "session-1", "F:\\proj", &route()).expect("open");
+        open_over(&session, "session-1", "F:\\proj", &route(), true).expect("open");
         hold_question(&session, &json!("server-3"), &json!({
             "requestId": "q-2", "sessionId": "session-1",
             "questions": [{ "id": "one", "question": "which?", "options": [{ "label": "A" }] }],
@@ -2004,7 +2655,7 @@ pub(crate) mod tests {
     #[test]
     fn an_approval_is_answered_with_one_of_the_three_outcomes_and_nothing_else() {
         let (session, _events) = peer();
-        open_over(&session, "session-1", "F:\\proj", &route()).expect("open");
+        open_over(&session, "session-1", "F:\\proj", &route(), true).expect("open");
         hold_approval(&session, &json!("server-4"), &json!({
             "sessionId": "session-1", "toolName": "pwsh", "callId": "c-9", "reason": "run",
         }));
@@ -2017,7 +2668,7 @@ pub(crate) mod tests {
     #[test]
     fn a_server_request_for_another_session_is_not_this_panes_to_answer() {
         let (session, _events) = peer();
-        open_over(&session, "session-1", "F:\\proj", &route()).expect("open");
+        open_over(&session, "session-1", "F:\\proj", &route(), true).expect("open");
         hold_approval(&session, &json!("server-5"), &json!({
             "sessionId": "another-session", "toolName": "pwsh",
         }));
@@ -2064,6 +2715,141 @@ pub(crate) mod tests {
         sessions().lock().expect("dsh sessions").remove("session-1");
         assert!(current(&old), "an id the registry no longer maps is its own stop");
         // Leave nothing behind for the other tests: the registry is process-wide.
+    }
+
+    /// The Desktop profile as this machine has it: two rows that configure model routes, a
+    /// `agent-default-model` that names one of them, an unrelated row, and the header comments.
+    const DESKTOP_PATCH: &str = "# profile patch\n- id: \"llm-pi-ai\"\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n    providers:\n      agent2api:\n        apiKeyEnv: \"AGENT2API_API_KEY\"\n        api: \"openai-completions\"\n        baseURL: \"http://127.0.0.1:3065/v1\"\n        models:\n          - id: \"deepseek-v4.1-flash\"\n            name: \"deepseek-v4.1-flash\"\n            contextWindow: 320000\n            reasoningEfforts: { \"medium\": \"medium\", \"high\": \"high\", \"xhigh\": \"xhigh\", \"max\": \"max\" }\n          - id: \"hy4.1-flash\"\n            name: \"hy4.1-flash\"\n            reasoningEfforts: { \"medium\": \"medium\", \"high\": \"high\" }\n          - id: \"relay-auto\"\n            name: \"Relay Auto\"\n            reasoningEfforts:\n              high: high\n              low: low\n- id: \"agent-default-model\"\n  config:\n    provider: \"agent2api\"\n    model: \"deepseek-v4.1-flash\"\n- id: \"something-else\"\n  config:\n    provider: \"not-a-route\"\n";
+
+    #[test]
+    fn desktop_routes_copies_only_the_model_rows_into_its_own_overlay() {
+        let home = tempfile::tempdir().expect("temp");
+        let profile = home.path().join("profiles/desktop/cordis.patch.yml");
+        std::fs::create_dir_all(profile.parent().expect("dir")).expect("dirs");
+        std::fs::write(&profile, DESKTOP_PATCH).expect("profile");
+        let overlay = home.path().join("cache/verta/dsh/desktop-routes.patch.yml");
+        let routes = desktop_routes(home.path(), &overlay);
+        assert_eq!(
+            routes.default,
+            Some(("agent2api".to_string(), "deepseek-v4.1-flash".to_string()))
+        );
+        assert!(routes.models.iter().any(|model| model.provider == "agent2api"
+            && model.model == "hy4.1-flash"
+            && model.efforts == vec!["medium", "high"]));
+        // A block-map `reasoningEfforts` (one `key: value` per line) reads the same as an inline one.
+        assert!(routes.models.iter().any(|model| model.provider == "agent2api"
+            && model.model == "relay-auto"
+            && model.name == "Relay Auto"
+            && model.efforts == vec!["high", "low"]));
+        // The built-in routes are always there, in front of the profile's.
+        assert!(routes.models.iter().any(|model| model.provider == "deepseek-account"
+            && model.model == "deepseek-flash"));
+        let patch = routes.patch.expect("patch written");
+        assert_eq!(patch, overlay);
+        let written = std::fs::read_to_string(&overlay).expect("overlay");
+        assert!(written.contains("llm-pi-ai"), "{written}");
+        assert!(written.contains("agent-default-model"), "{written}");
+        assert!(written.contains("AGENT2API_API_KEY"), "{written}");
+        assert!(!written.contains("something-else"), "{written}");
+        assert!(!written.contains("not-a-route"), "{written}");
+    }
+
+    #[test]
+    fn a_profile_with_no_model_rows_leaves_the_builtin_routes_alone() {
+        let home = tempfile::tempdir().expect("temp");
+        let overlay = home.path().join("cache/desktop-routes.patch.yml");
+        let routes = desktop_routes(home.path(), &overlay);
+        assert!(routes.patch.is_none());
+        assert!(routes.default.is_none());
+        assert_eq!(routes.models, builtin_models());
+        assert!(!overlay.exists());
+    }
+
+    #[test]
+    fn the_launch_adds_the_overlay_after_the_profile_flag() {
+        // Both kinds of launch must carry the overlay: the PATH shim's command line is one quoted
+        // `cmd.exe /C "..."`, the node entry's is a plain argument list.
+        let shim = launch_plan_in(Some(Path::new("C:\\tools\\dsh.cmd")), None, &[]).expect("plan");
+        let quoted = with_patches(&shim, &[Path::new("C:\\cache\\verta\\dsh\\desktop-routes.patch.yml")])
+            .expect("patched");
+        assert!(
+            quoted.command_line.contains("--profile sdk --patch \"C:\\cache\\verta\\dsh\\desktop-routes.patch.yml\""),
+            "{}",
+            quoted.command_line
+        );
+        assert!(quoted.command_line.ends_with("\""), "{}", quoted.command_line);
+
+        let root = tempfile::tempdir().expect("temp");
+        let global = root.path().join("npm-global");
+        let entry = global.join("node_modules/@deepseek-ai/dsh/lib/bin.js");
+        std::fs::create_dir_all(entry.parent().expect("dir")).expect("dirs");
+        std::fs::write(&entry, b"// entry").expect("entry");
+        let node = root.path().join("node.exe");
+        let node_plan = launch_plan_in(None, Some(&node), &[global]).expect("plan");
+        let quoted = with_patches(&node_plan, &[Path::new("C:\\cache\\desktop-routes.patch.yml")])
+            .expect("patched");
+        assert!(
+            quoted
+                .command_line
+                .ends_with("--profile sdk --patch \"C:\\cache\\desktop-routes.patch.yml\""),
+            "{}",
+            quoted.command_line
+        );
+        // No overlay, no flag.
+        let plain = with_patches(&shim, &[]).expect("plain");
+        assert_eq!(plain.command_line, shim.command_line);
+    }
+
+    #[test]
+    fn a_new_session_id_is_a_uuid_v4() {
+        let id = new_session_id().expect("uuid");
+        assert!(id.starts_with("session-"), "{id}");
+        let rest = id.trim_start_matches("session-");
+        let parts: Vec<&str> = rest.split('-').collect();
+        assert_eq!(parts.len(), 5, "{id}");
+        assert_eq!(parts[0].len(), 8);
+        assert_eq!(parts[1].len(), 4);
+        assert_eq!(parts[2].len(), 4);
+        assert_eq!(parts[3].len(), 4);
+        assert_eq!(parts[4].len(), 12);
+        assert!(parts[2].starts_with('4'), "{id}");
+        assert!(
+            parts[3].starts_with('8') || parts[3].starts_with('9')
+                || parts[3].starts_with('a') || parts[3].starts_with('b'),
+            "{id}"
+        );
+        assert_ne!(id, new_session_id().expect("uuid"), "two ids must differ");
+    }
+
+    #[test]
+    fn only_a_route_refusal_is_worth_falling_back_from() {
+        // dsh's own sentences for a provider the SDK profile cannot reach.
+        assert!(is_route_error("no adapter registered for provider agent2api"));
+        assert!(is_route_error("provider agent2api has no configured model x"));
+        assert!(is_route_error("Unknown provider: relay"));
+        // Anything else is a real failure: a bad cwd or a dead runtime must not be retried on
+        // another route, which would hide it.
+        assert!(!is_route_error("dsh 的 initialize 回答里没有 serverInfo"));
+        assert!(!is_route_error("dsh 已经关闭，需要重新连接"));
+    }
+
+    #[test]
+    fn the_default_route_is_the_profiles_or_the_builtin_account_route() {
+        let routes = DesktopRoutes {
+            patch: None,
+            default: Some(("agent2api".into(), "deepseek-v4.1-flash".into())),
+            models: builtin_models(),
+        };
+        assert_eq!(default_route(&routes).provider, "agent2api");
+        assert_eq!(default_route(&routes).model, "deepseek-v4.1-flash");
+        let routes = DesktopRoutes {
+            patch: None,
+            default: None,
+            models: builtin_models(),
+        };
+        assert_eq!(default_route(&routes).provider, "deepseek-account");
+        assert_eq!(default_route(&routes).model, "deepseek-flash");
+        assert_eq!(default_route(&routes).effort, None);
     }
 }
 

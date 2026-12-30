@@ -40,9 +40,11 @@ describe("dsh's live path is its own", () => {
     expect(native).toContain('invoke<void>("dsh_cancel_question"');
   });
 
-  it("shows the route the log recorded, and offers no model picker", () => {
+  it("shows the route the log recorded and lets the user switch models", () => {
     expect(settings).toContain('tool === "dsh"');
     expect(settings).toContain("dshState");
+      expect(settings).toContain(".dshModels(");
+      expect(settings).toContain("native.dshSetRoute(");
   });
 
   it("never routes a dsh record through another agent's reducer", () => {

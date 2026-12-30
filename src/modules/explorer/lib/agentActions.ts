@@ -27,9 +27,9 @@ export type AgentOpenAction = {
  * the caller never has to remember to check before drawing them.
  *
  * There are two ways a tool starts: a terminal command line (`canUseTerminal`) or a panel-owned
- * new session (`canStartPanelSession`). zcode is the second kind: its app-server creates the
- * session itself, with the folder as its workspace and the route taken from zcode's own
- * provider configuration.
+ * new session (`canStartPanelSession`). zcode and dsh are the second kind: zcode's app-server and
+ * dsh's SDK runtime each create the session themselves, with the folder as its workspace and the
+ * route taken from the tool's own configuration.
  */
 export function agentOpenActions(
   t: (key: MessageKey, values?: Record<string, string | number>) => string,

@@ -31,12 +31,9 @@ describe("agentOpenActions", () => {
     expect(tools).toContain("zcode");
   });
 
-  it("offers no entry for a tool that has no new session of its own", () => {
-    // dsh's SDK creates a session on first `session/query`, but its route has to come from
-    // dsh's own profile, which this app does not read; "open with dsh" used to open a plain cmd
-    // shell named after it.
+  it("offers dsh, whose SDK runtime creates its agent on the first prompt", () => {
     const tools = agentOpenActions(zh, () => undefined).map((action) => action.tool);
-    expect(tools).not.toContain("dsh");
+    expect(tools).toContain("dsh");
   });
 
   it("gives nothing at all when nobody is listening", () => {
