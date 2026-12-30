@@ -1,7 +1,7 @@
 import type { AgentTool } from "@/modules/launcher/lib/types";
-import { canUseTerminal } from "@/modules/launcher/lib/tools";
+import { canStartPanelSession, canUseTerminal } from "@/modules/launcher/lib/tools";
 
-export { canUseTerminal };
+export { canStartPanelSession, canUseTerminal };
 
 /**
  * The tools whose stored transcript this app can read.

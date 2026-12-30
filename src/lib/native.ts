@@ -1138,6 +1138,12 @@ export type ZcodeExit = {
   expected: boolean;
 };
 
+/** A freshly created zcode session: the id zcode assigned and the pane's starting state. */
+export type ZcodeNew = {
+  sessionId: string;
+  state: ZcodeState;
+};
+
 export type PiExtensionRequest = {
   id: string;
   method: "select" | "confirm" | "input" | "editor";
@@ -1723,6 +1729,12 @@ export const native = {
    * A refusal (subagent, a live owner in another process) is the tool's own sentence.
    */
   zcodeOpen: (sessionId: string) => invoke<ZcodeState>("zcode_open", { sessionId }),
+  /**
+   * Start a new zcode session in `workspace`, with an optional first message. zcode assigns the
+   * id; the runtime is attached and subscribed before this returns.
+   */
+  zcodeNew: (workspace: string, firstText?: string) =>
+    invoke<ZcodeNew>("zcode_new", { workspace, firstText: firstText ?? null }),
   zcodeSend: (sessionId: string, text: string) =>
     invoke<void>("zcode_send", { sessionId, text }),
   /** Stop the turn in flight; the runtime stays for the next message. */

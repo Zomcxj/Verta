@@ -721,6 +721,7 @@ pub fn run() {
             agent_sessions::dsh_chat::dsh_permission_reply,
             agent_sessions::dsh_chat::dsh_set_permission,
             agent_sessions::zcode_chat::zcode_state,
+            agent_sessions::zcode_chat::zcode_new,
             agent_sessions::zcode_chat::zcode_open,
             agent_sessions::zcode_chat::zcode_send,
             agent_sessions::zcode_chat::zcode_stop,

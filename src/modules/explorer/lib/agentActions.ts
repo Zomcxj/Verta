@@ -1,6 +1,6 @@
 import type { MessageKey } from "@/modules/i18n/messages";
 import type { AgentTool } from "@/modules/launcher/lib/types";
-import { AGENT_TOOLS, canUseTerminal } from "@/modules/launcher/lib/tools";
+import { AGENT_TOOLS, canStartPanelSession, canUseTerminal } from "@/modules/launcher/lib/tools";
 import { basename } from "@/modules/projects/lib/paths";
 import { envForPath, type WorkspaceEnv } from "@/modules/workspace";
 
@@ -26,15 +26,19 @@ export type AgentOpenAction = {
  * surface that cannot start a session gets no entries rather than entries that do nothing, so
  * the caller never has to remember to check before drawing them.
  *
- * A tool with no new session of its own is not offered: `canUseTerminal` is what keeps zcode and
- * dsh out of this menu, the same predicate that keeps them out of every terminal path.
+ * There are two ways a tool starts: a terminal command line (`canUseTerminal`) or a panel-owned
+ * new session (`canStartPanelSession`). zcode is the second kind: its app-server creates the
+ * session itself, with the folder as its workspace and the route taken from zcode's own
+ * provider configuration.
  */
 export function agentOpenActions(
   t: (key: MessageKey, values?: Record<string, string | number>) => string,
   open: ((tool: AgentTool) => void) | undefined,
 ): AgentOpenAction[] {
   if (!open) return [];
-  return AGENT_TOOLS.filter(canUseTerminal).map((tool) => ({
+  return AGENT_TOOLS.filter(
+    (tool) => canUseTerminal(tool) || canStartPanelSession(tool),
+  ).map((tool) => ({
     tool,
     label: t("projects.action.openWith", { tool }),
     onSelect: () => open(tool),

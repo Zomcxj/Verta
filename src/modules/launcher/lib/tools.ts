@@ -21,13 +21,13 @@ export const AGENT_TOOLS: AgentTool[] = [
 ];
 
 /**
- * The tools this app only reads sessions of: no CLI mode, no terminal, no PTY, and no new session
- * of their own.
+ * The tools this app only reads sessions of: no CLI mode, no terminal, no PTY.
  *
  * zcode's agent is a bundled runtime its Electron app speaks to over stdio, and dsh's resume flag
  * belongs to a one-shot profile, so neither has a command line this app could sit in front of.
  * `resumeCommand` refuses both for the same reason, and `newSessionCommand`'s `cmd` answer for them
- * is unreachable through the menus: this list keeps them out of every new-session action.
+ * is unreachable through the menus: this list keeps them out of every terminal action. A new
+ * session for either comes from `PANEL_SESSION_TOOLS`, not from a shell.
  *
  * The list lives here, in the tool registry, and not in the chat module: the launcher, projects and
  * explorer modules build their menus from `AGENT_TOOLS`, and a second list in another module is how
@@ -44,4 +44,18 @@ export const PANEL_ONLY_TOOLS: readonly AgentTool[] = ["zcode", "dsh"];
  */
 export function canUseTerminal(tool: string): boolean {
   return !(PANEL_ONLY_TOOLS as readonly string[]).includes(tool);
+}
+
+/**
+ * Whether this tool can start a new session through its own runtime rather than a terminal.
+ *
+ * zcode's app-server takes a `createSession` command carrying the folder as its workspace and a
+ * provider/model from zcode's own provider configuration, so the pane can open a fresh session
+ * with no terminal involved. dsh has no equivalent: its SDK `initialize` needs a provider/model
+ * the client would have to read out of dsh's own profile, so it stays out of the menus.
+ */
+export const PANEL_SESSION_TOOLS: readonly AgentTool[] = ["zcode"];
+
+export function canStartPanelSession(tool: string): boolean {
+  return (PANEL_SESSION_TOOLS as readonly string[]).includes(tool);
 }

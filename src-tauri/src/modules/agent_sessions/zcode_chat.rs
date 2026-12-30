@@ -1432,6 +1432,153 @@ fn ack_error(ack: &Value) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// New sessions in a folder
+// ---------------------------------------------------------------------------
+
+/// The provider and model a new zcode session starts on: the first usable route zcode's own
+/// provider configuration names.
+///
+/// zcode's registry is built from `~/.zcode/v2/provider_config.json` (the provider rules and the
+/// per-provider model rules). Only ids are read - no key, no secret material; the child reads the
+/// file itself again when a turn runs. `providerOrder` is zcode's own preference order, so the
+/// first entry with an enabled model is the route the desktop would pick first too. No usable
+/// entry is an error rather than a guess: a session created on a route the registry does not
+/// know is refused by zcode with `modelUnavailable`.
+fn provider_selection() -> Result<(String, String), String> {
+    let path = dirs::home_dir()
+        .map(|home| home.join(".zcode").join("v2").join("provider_config.json"))
+        .ok_or("找不到用户主目录，无法定位 zcode 的 provider 配置")?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("读不到 zcode 的 provider 配置 {}：{error}", path.display()))?;
+    let config: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("zcode 的 provider 配置不是 JSON：{error}"))?;
+    let config = config.get("config").unwrap_or(&config);
+    let order: Vec<String> = config
+        .get("providerOrder")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let rules: Vec<&Value> = config
+        .pointer("/modelConfigRules/providerModelRules")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().collect())
+        .unwrap_or_default();
+    for provider in &order {
+        let model = rules
+            .iter()
+            .find(|rule| {
+                rule.get("providerId").and_then(Value::as_str) == Some(provider.as_str())
+                    && rule
+                        .pointer("/config/enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true)
+                    && rule.get("modelId").and_then(Value::as_str).is_some()
+            })
+            .and_then(|rule| rule.get("modelId").and_then(Value::as_str));
+        if let Some(model) = model {
+            return Ok((provider.clone(), model.to_string()));
+        }
+    }
+    Err("zcode 的 provider 配置里没有可用的 provider/model：先在 zcode 里配好一个再新建".to_string())
+}
+
+/// What a new session came back as: the id zcode assigned it, and the pane's state.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZcodeNew {
+    pub session_id: String,
+    pub state: ZcodeState,
+}
+
+/// Start a new zcode session in `workspace`, with `first_text` as its first user message when one
+/// is given (the composer's "new session in this folder" sends nothing and leaves the session
+/// empty).
+///
+/// zcode assigns the session id itself on `createSession`, so the process is started with a
+/// placeholder id, the command is sent with `sessionId: null` and the workspace envelope, and the
+/// state is renamed to the id zcode returned before the subscription is opened. A refusal from
+/// zcode (an unknown workspace, a model the registry does not hold) becomes an error, and no
+/// session is registered for a create that was not accepted.
+fn new_session_over(workspace: &str, first_text: Option<&str>) -> Result<ZcodeNew, String> {
+    let directory = usable_cwd(workspace);
+    if !Path::new(&directory).is_dir() {
+        return Err(format!("不是文件夹：{workspace}"));
+    }
+    let (provider, model) = provider_selection()?;
+    let placeholder = "pending";
+    let session = start_session(None, placeholder, &directory.to_string_lossy())?;
+    let workspace_envelope = json!({
+        "workspacePath": directory,
+        "workspaceKey": directory,
+    });
+    {
+        let mut state = session.lock().expect("zcode session");
+        state.workspace = Some(workspace_envelope.clone());
+        state.session_id = String::new();
+    }
+    let mut payload = json!({
+        "workspaceId": directory,
+        "config": {
+            "modelSelection": {
+                "providerId": provider,
+                "modelId": model,
+            }
+        },
+    });
+    if let Some(text) = first_text.filter(|text| !text.trim().is_empty()) {
+        payload["firstInput"] = json!({
+            "text": text,
+            "modelSelection": {
+                "providerId": provider,
+                "modelId": model,
+            },
+        });
+    }
+    let envelope = {
+        let state = session.lock().expect("zcode session");
+        let mut envelope = command_envelope(&state, "createSession", payload, None);
+        envelope["sessionId"] = Value::Null;
+        envelope["workspace"] = workspace_envelope;
+        envelope
+    };
+    let ack = match request(&session, "v4/command", envelope, COMMAND_TIMEOUT) {
+        Ok(ack) => ack,
+        Err(error) => {
+            let _ = stop_over(&session);
+            return Err(error);
+        }
+    };
+    if let Some(error) = ack_error(&ack) {
+        let _ = stop_over(&session);
+        return Err(format!("zcode 没有新建会话：{error}"));
+    }
+    let session_id = ack
+        .pointer("/result/result/sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let Some(session_id) = session_id else {
+        let _ = stop_over(&session);
+        return Err("zcode 没有返回新会话的 id".into());
+    };
+    session.lock().expect("zcode session").session_id = session_id.clone();
+    if let Err(error) = subscribe_over(&session, &session_id, &directory.to_string_lossy()) {
+        let _ = stop_over(&session);
+        return Err(error);
+    }
+    let state = snapshot(&session)?;
+    sessions()
+        .lock()
+        .expect("zcode sessions")
+        .insert(session_id.clone(), session);
+    Ok(ZcodeNew { session_id, state })
+}
+
+// ---------------------------------------------------------------------------
 // Commands exposed to the pane
 // ---------------------------------------------------------------------------
 
@@ -1485,6 +1632,32 @@ fn refusal_for(db: &Path, session_id: &str, stored: &StoredSession) -> Result<Op
         ));
     }
     Ok(None)
+}
+
+/// Start a new zcode session in `workspace`, with an optional first message.
+#[tauri::command]
+pub async fn zcode_new(
+    app: AppHandle,
+    workspace: String,
+    first_text: Option<String>,
+) -> Result<ZcodeNew, String> {
+    crate::modules::fs::blocking(move || {
+        let _start = start_lock().lock().expect("zcode startup");
+        let mut created = new_session_over(&workspace, first_text.as_deref())?;
+        // The pane's state is what the tab renders: attach the app handle now so live events reach
+        // it. `start_session` already wired the reader, which holds its own `app` clone.
+        if let Some(session) = sessions()
+            .lock()
+            .expect("zcode sessions")
+            .get(&created.session_id)
+            .cloned()
+        {
+            session.lock().expect("zcode session").app = Some(app);
+            created.state = snapshot(&session)?;
+        }
+        Ok(created)
+    })
+    .await
 }
 
 /// Attach the runtime, or hand back the one this tab already has.

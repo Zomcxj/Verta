@@ -49,7 +49,7 @@ import {
   type SearchInlineHandle,
   type SearchTarget,
 } from "@/modules/header";
-import { canOpenInChat, canUseTerminal, isChatTool, type ChatTool } from "@/modules/chat";
+import { canOpenInChat, canStartPanelSession, canUseTerminal, isChatTool, type ChatTool } from "@/modules/chat";
 import { blockedReason, nextView } from "@/modules/chat/lib/viewMode";
 import { useT } from "@/modules/i18n";
 import type { AgentTool } from "@/modules/launcher";
@@ -1731,6 +1731,20 @@ export default function App() {
    */
   const handleNewFolderSession = useCallback(
     (path: string, tool: AgentTool) => {
+      if (canStartPanelSession(tool)) {
+        // A panel-only tool has no terminal to type into: its own runtime takes the folder as a
+        // workspace and creates the session, and the tab opens straight on the transcript.
+        void (async () => {
+          try {
+            const { sessionId } = await native.zcodeNew(path);
+            const { title } = folderSessionTarget(path, workspaceEnv);
+            openChatTab("zcode", sessionId, title, path);
+          } catch (failure) {
+            toast.error(String(failure));
+          }
+        })();
+        return;
+      }
       if (!canUseTerminal(tool)) return;
       const { cwd, title, workspace } = folderSessionTarget(path, workspaceEnv);
       const distro = workspace.kind === "wsl" ? workspace.distro : null;
@@ -1757,7 +1771,7 @@ export default function App() {
         hideSessionOpening(opening, "ui-painted", wait);
       })();
     },
-    [newAgentTab, showSessionOpening, hideSessionOpening, workspaceEnv],
+    [newAgentTab, openChatTab, showSessionOpening, hideSessionOpening, workspaceEnv],
   );
 
   /** "Open in terminal" on a project row: just opens a plain terminal tab there. */

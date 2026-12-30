@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { translate } from "@/modules/i18n/messages";
-import { AGENT_TOOLS, canUseTerminal } from "@/modules/launcher/lib/tools";
+import { AGENT_TOOLS, canStartPanelSession, canUseTerminal } from "@/modules/launcher/lib/tools";
 import { LOCAL_WORKSPACE, type WorkspaceEnv } from "@/modules/workspace";
 import { agentOpenActions, folderSessionTarget } from "./agentActions";
 
@@ -15,20 +15,28 @@ describe("agentOpenActions", () => {
     const opened: string[] = [];
     const actions = agentOpenActions(zh, (tool) => opened.push(tool));
     // Built from the list rather than written out, so a third tool cannot be missing here.
-    expect(actions.map((action) => action.tool)).toEqual(AGENT_TOOLS.filter(canUseTerminal));
+    const expected = AGENT_TOOLS.filter(
+      (tool) => canUseTerminal(tool) || canStartPanelSession(tool),
+    );
+    expect(actions.map((action) => action.tool)).toEqual(expected);
     expect(actions.map((action) => action.label)).toEqual(
-      AGENT_TOOLS.filter(canUseTerminal).map((tool) => `用 ${tool} 打开`),
+      expected.map((tool) => `用 ${tool} 打开`),
     );
     actions[0].onSelect();
-    expect(opened).toEqual([AGENT_TOOLS.filter(canUseTerminal)[0]]);
+    expect(opened).toEqual([expected[0]]);
+  });
+
+  it("offers zcode, whose own runtime can create a session in the folder", () => {
+    const tools = agentOpenActions(zh, () => undefined).map((action) => action.tool);
+    expect(tools).toContain("zcode");
   });
 
   it("offers no entry for a tool that has no new session of its own", () => {
-    // zcode and dsh are read from their own stores; neither has a command line that starts a
-    // session, and "open with dsh" used to open a plain cmd shell named after it.
+    // dsh's SDK creates a session on first `session/query`, but its route has to come from
+    // dsh's own profile, which this app does not read; "open with dsh" used to open a plain cmd
+    // shell named after it.
     const tools = agentOpenActions(zh, () => undefined).map((action) => action.tool);
     expect(tools).not.toContain("dsh");
-    expect(tools).not.toContain("zcode");
   });
 
   it("gives nothing at all when nobody is listening", () => {

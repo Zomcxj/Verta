@@ -2,6 +2,7 @@ export { ChatStack } from "./ChatStackLazy";
 export {
   canOpenInChat,
   canRecall,
+  canStartPanelSession,
   canUseTerminal,
   isChatTool,
   type ChatTool,
